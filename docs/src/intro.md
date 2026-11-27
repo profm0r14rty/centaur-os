@@ -8,8 +8,11 @@ The project is organised as a cargo workspace:
 
 - `kernel/` — the Chiron kernel crate.
 - `crates/` — host-testable `no_std` logic crates: `centaur-abi`,
-  `centaur-font` (PSF parsing), `centaur-lock` (spin and IRQ locks),
-  `centaur-log` (levels and record formatting), and `centaur-term` (ANSI SGR).
+  `centaur-acpi` (static ACPI tables), `centaur-cpu` (GDT/TSS/IDT encodings,
+  trap frames, CPUID decoding), `centaur-font` (PSF parsing), `centaur-lock`
+  (spin and IRQ locks), `centaur-log` (levels and record formatting),
+  `centaur-rand` (ChaCha20 CSPRNG), `centaur-term` (ANSI SGR), and
+  `centaur-time` (monotonic clock arithmetic).
 - `xtask/` — build, test, run, and symbolization tooling.
 
 This book documents the design decisions, architecture, and behaviour of the

@@ -1,0 +1,376 @@
+//! Time sources and periodic timer.
+//!
+//! The TSC is the monotonic system clock. Its frequency comes from
+//! `CPUID.0x15`, a calibration loop against the HPET, or (last resort)
+//! `CPUID.0x16`. The LAPIC timer is calibrated in the same window and then runs
+//! periodically at [`DEFAULT_TICK_HZ`]. The HPET is only a calibration
+//! reference; the PIT channel 2 is the fallback when no HPET exists.
+//!
+//! `now_ns` clamps to the previous value so the clock is non-decreasing even if
+//! two reads observe the TSC out of order on a future SMP system.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use centaur_cpu::{tsc_hz_from_leaf15, tsc_hz_from_leaf16, TscFrequency, TscSource};
+use centaur_log::{info, warn};
+use centaur_time::{
+    hz_from_calibration, ns_from_hpet_ticks, ns_from_ticks, reload_for_rate, NS_PER_SEC,
+};
+
+use crate::acpi::AcpiInfo;
+use crate::apic;
+use crate::cpu;
+
+/// Interrupt vector used by the periodic LAPIC timer.
+pub const TIMER_VECTOR: u8 = 0x40;
+/// Default tick rate.
+pub const DEFAULT_TICK_HZ: u32 = 1000;
+/// Calibration interval in nanoseconds.
+const CALIBRATION_NS: u64 = 10_000_000;
+/// Interval proven by the gate.
+pub const SELF_TEST_NS: u64 = 100_000_000;
+/// Minimum number of ticks expected in [`SELF_TEST_NS`] (allowing TCG jitter).
+const SELF_TEST_MIN_TICKS: u64 = 50;
+
+/// HPET register offsets.
+const HPET_GCAP: u64 = 0x00;
+const HPET_GCONF: u64 = 0x10;
+const HPET_MAIN_COUNTER: u64 = 0xF0;
+/// HPET general-config enable bit.
+const HPET_ENABLE: u64 = 1;
+
+/// PIT input frequency.
+const PIT_HZ: u64 = 1_193_182;
+/// PIT channel 2 count for a 10 ms delay.
+const PIT_10MS_COUNT: u16 = (PIT_HZ * CALIBRATION_NS / NS_PER_SEC) as u16;
+
+/// TSC frequency in hertz.
+static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+/// TSC value captured when the clock was initialised.
+static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
+/// Last value returned by [`now_ns`], for monotonic clamping.
+static LAST_NS: AtomicU64 = AtomicU64::new(0);
+/// Number of periodic ticks delivered.
+static TICKS: AtomicU64 = AtomicU64::new(0);
+/// Configured tick rate.
+static TICK_HZ: AtomicU32 = AtomicU32::new(DEFAULT_TICK_HZ);
+/// Whether the TSC clock is ready.
+static READY: AtomicBool = AtomicBool::new(false);
+/// Virtual base of the HPET main counter, or zero.
+static HPET_BASE: AtomicU64 = AtomicU64::new(0);
+/// HPET counter period in femtoseconds.
+static HPET_PERIOD_FS: AtomicU32 = AtomicU32::new(0);
+/// Calibrated LAPIC timer frequency.
+static LAPIC_HZ: AtomicU64 = AtomicU64::new(0);
+
+/// Bring up the HPET reference, the TSC clock, and the periodic LAPIC timer.
+///
+/// Returns `false` when no calibration reference or LAPIC timer is available.
+pub fn init(acpi: &AcpiInfo) -> bool {
+    let hpet = setup_hpet(acpi);
+
+    // One calibration window supplies both the LAPIC and (when CPUID cannot)
+    // the TSC frequency.
+    let Some(calibration) = calibrate(hpet) else {
+        warn!(target: "time", "timer calibration failed");
+        return false;
+    };
+
+    let tsc = detect_tsc_frequency(calibration);
+    let Some(tsc) = tsc else {
+        warn!(target: "time", "cannot determine the TSC frequency");
+        return false;
+    };
+
+    let lapic_hz = LAPIC_HZ.load(Ordering::Acquire);
+    if lapic_hz == 0 {
+        warn!(target: "time", "cannot determine the LAPIC timer frequency");
+        return false;
+    }
+
+    TSC_HZ.store(tsc.hz, Ordering::Release);
+    BOOT_TSC.store(cpu::rdtsc(), Ordering::Release);
+    LAST_NS.store(0, Ordering::Release);
+    READY.store(true, Ordering::Release);
+
+    if !set_tick_hz(DEFAULT_TICK_HZ) {
+        warn!(target: "time", "cannot program the periodic timer");
+        READY.store(false, Ordering::Release);
+        return false;
+    }
+
+    info!(
+        target: "time",
+        "TSC {} Hz ({}), invariant={}, LAPIC {} Hz, tick {} Hz, HPET {}",
+        tsc.hz,
+        tsc.source.as_str(),
+        crate::features::features().invariant_tsc,
+        lapic_hz,
+        TICK_HZ.load(Ordering::Acquire),
+        if hpet { "enabled" } else { "unavailable" },
+    );
+    true
+}
+
+/// Set the periodic tick rate and restart the LAPIC timer.
+///
+/// Returns `false` for zero or unrepresentable rates.
+pub fn set_tick_hz(hz: u32) -> bool {
+    if hz == 0 {
+        return false;
+    }
+    let lapic_hz = LAPIC_HZ.load(Ordering::Acquire);
+    let Some(reload) = reload_for_rate(lapic_hz, u64::from(hz)) else {
+        return false;
+    };
+    TICK_HZ.store(hz, Ordering::Release);
+    apic::timer_start_periodic(reload);
+    true
+}
+
+/// Increment the tick counter. Called from the trap dispatcher.
+pub fn on_tick() {
+    TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Return the number of periodic ticks since boot.
+pub fn ticks() -> u64 {
+    TICKS.load(Ordering::Acquire)
+}
+
+/// Return nanoseconds since boot, monotonically.
+pub fn now_ns() -> u64 {
+    if !READY.load(Ordering::Acquire) {
+        return 0;
+    }
+    let tsc = cpu::rdtsc();
+    let boot = BOOT_TSC.load(Ordering::Acquire);
+    let hz = TSC_HZ.load(Ordering::Acquire);
+    let ns = ns_from_ticks(tsc.saturating_sub(boot), hz);
+
+    let mut last = LAST_NS.load(Ordering::Relaxed);
+    loop {
+        if ns <= last {
+            return last;
+        }
+        match LAST_NS.compare_exchange_weak(last, ns, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return ns,
+            Err(previous) => last = previous,
+        }
+    }
+}
+
+/// Result of the 100 ms timer gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelfTest {
+    /// Clock value at the start.
+    pub start_ns: u64,
+    /// Clock value at the end.
+    pub end_ns: u64,
+    /// Ticks observed during the interval.
+    pub tick_delta: u64,
+    /// Whether every sample was non-decreasing.
+    pub monotonic: bool,
+    /// Whether the clock advanced by at least [`SELF_TEST_NS`].
+    pub advanced: bool,
+}
+
+impl SelfTest {
+    /// Return `true` when every acceptance condition holds.
+    pub fn passed(&self) -> bool {
+        self.advanced && self.monotonic && self.tick_delta >= SELF_TEST_MIN_TICKS
+    }
+}
+
+/// Busy-wait for 100 ms while checking that ticks advance and time never moves
+/// backwards. Interrupts must be enabled before calling.
+pub fn self_test() -> SelfTest {
+    let start_ns = now_ns();
+    let start_ticks = ticks();
+    let mut last = start_ns;
+    let mut monotonic = true;
+    let mut now = start_ns;
+    while now.saturating_sub(start_ns) < SELF_TEST_NS {
+        now = now_ns();
+        if now < last {
+            monotonic = false;
+        }
+        last = now;
+        core::hint::spin_loop();
+    }
+    let end_ns = now_ns();
+    SelfTest {
+        start_ns,
+        end_ns,
+        tick_delta: ticks().saturating_sub(start_ticks),
+        monotonic,
+        advanced: end_ns.saturating_sub(start_ns) >= SELF_TEST_NS,
+    }
+}
+
+/// Enable the HPET main counter and return whether it is usable.
+fn setup_hpet(acpi: &AcpiInfo) -> bool {
+    let Some(hpet) = acpi.hpet else {
+        warn!(target: "time", "no HPET table; falling back to the PIT");
+        return false;
+    };
+    if !hpet.base_address.is_memory() || hpet.base_address.address == 0 {
+        warn!(target: "time", "HPET is not in memory space; falling back to the PIT");
+        return false;
+    }
+    let Some(base) = crate::mmio::phys_to_virt(hpet.base_address.address) else {
+        warn!(target: "time", "HPET address is outside the MMIO window");
+        return false;
+    };
+    let capabilities = hpet_read64(base, HPET_GCAP);
+    let period_fs = (capabilities >> 32) as u32;
+    if period_fs == 0 {
+        warn!(target: "time", "HPET reports a zero period");
+        return false;
+    }
+    let config = hpet_read64(base, HPET_GCONF);
+    hpet_write64(base, HPET_GCONF, config | HPET_ENABLE);
+    HPET_BASE.store(base, Ordering::Release);
+    HPET_PERIOD_FS.store(period_fs, Ordering::Release);
+    info!(
+        target: "time",
+        "HPET enabled at {:#x}, period {} fs",
+        hpet.base_address.address,
+        period_fs
+    );
+    true
+}
+
+/// Read the HPET main counter as nanoseconds.
+fn hpet_now_ns() -> Option<u64> {
+    let base = HPET_BASE.load(Ordering::Acquire);
+    let period = HPET_PERIOD_FS.load(Ordering::Acquire);
+    if base == 0 || period == 0 {
+        return None;
+    }
+    let ticks = hpet_read64(base, HPET_MAIN_COUNTER);
+    Some(ns_from_hpet_ticks(ticks, period))
+}
+
+/// Read a 64-bit HPET register.
+fn hpet_read64(base: u64, offset: u64) -> u64 {
+    // SAFETY: `base` is the HHDM mapping of the HPET register page and the
+    // offsets used here are the architecture-defined 64-bit registers.
+    unsafe { core::ptr::read_volatile((base + offset) as *const u64) }
+}
+
+/// Write a 64-bit HPET register.
+fn hpet_write64(base: u64, offset: u64, value: u64) {
+    // SAFETY: as in `hpet_read64`; the caller writes a documented register.
+    unsafe {
+        core::ptr::write_volatile((base + offset) as *mut u64, value);
+    }
+}
+
+/// The result of one calibration window.
+struct Calibration {
+    elapsed_ns: u64,
+    tsc_delta: u64,
+}
+
+/// Run the LAPIC timer for one calibration window and measure the TSC delta.
+fn calibrate(hpet: bool) -> Option<Calibration> {
+    apic::timer_init_masked();
+    let start_tsc = cpu::rdtsc();
+    apic::timer_start_one_shot(u32::MAX);
+
+    let elapsed_ns = if hpet {
+        wait_10ms_hpet()?
+    } else {
+        wait_10ms_pit()
+    };
+
+    let end_tsc = cpu::rdtsc();
+    let current = apic::timer_current();
+    apic::timer_stop();
+    if current == 0 {
+        warn!(target: "time", "LAPIC timer expired during calibration");
+        return None;
+    }
+    let elapsed_ticks = u32::MAX - current;
+    let lapic_hz = hz_from_calibration(u64::from(elapsed_ticks), elapsed_ns)?;
+    LAPIC_HZ.store(lapic_hz, Ordering::Release);
+    Some(Calibration {
+        elapsed_ns,
+        tsc_delta: end_tsc.saturating_sub(start_tsc),
+    })
+}
+
+/// Busy-wait for 10 ms using the HPET, returning the measured interval.
+fn wait_10ms_hpet() -> Option<u64> {
+    let start = hpet_now_ns()?;
+    let mut now = start;
+    while now.saturating_sub(start) < CALIBRATION_NS {
+        now = hpet_now_ns()?;
+    }
+    Some(now - start)
+}
+
+/// Fall back to PIT channel 2 for a 10 ms delay.
+fn wait_10ms_pit() -> u64 {
+    // Gate channel 2 on, speaker off.
+    let value = cpu::inb(0x61) & !0x02;
+    cpu::outb(0x61, value | 0x01);
+    // Channel 2, mode 0 (interrupt on terminal count), binary, lobyte/hibyte.
+    cpu::outb(0x43, 0xB0);
+    cpu::outb(0x42, PIT_10MS_COUNT as u8);
+    cpu::outb(0x42, (PIT_10MS_COUNT >> 8) as u8);
+    // Wait for the output pin to go high.
+    while cpu::inb(0x61) & 0x20 == 0 {
+        core::hint::spin_loop();
+    }
+    CALIBRATION_NS
+}
+
+/// Choose the TSC frequency from CPUID or the calibration window.
+///
+/// A CPUID frequency is only trusted when it agrees with the direct
+/// measurement within a factor of four. Some hypervisors report a nominal
+/// crystal-clock-derived value that has nothing to do with the emulated TSC;
+/// using it would make `now_ns` advance far too quickly.
+fn detect_tsc_frequency(calibration: Calibration) -> Option<TscFrequency> {
+    let measured = hz_from_calibration(calibration.tsc_delta, calibration.elapsed_ns);
+    let leaf15 = cpu::cpuid(0x15, 0);
+    if let Some(hz) = tsc_hz_from_leaf15(leaf15) {
+        if hz > 0 {
+            match measured {
+                Some(measured)
+                    if hz.saturating_mul(4) >= measured && measured.saturating_mul(4) >= hz =>
+                {
+                    return Some(TscFrequency {
+                        hz,
+                        source: TscSource::Cpuid15,
+                    });
+                }
+                Some(measured) => warn!(
+                    target: "time",
+                    "CPUID 0x15 reports {} Hz but calibration measured {} Hz; using calibration",
+                    hz,
+                    measured
+                ),
+                None => {
+                    return Some(TscFrequency {
+                        hz,
+                        source: TscSource::Cpuid15,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(hz) = measured {
+        return Some(TscFrequency {
+            hz,
+            source: TscSource::Calibration,
+        });
+    }
+    let leaf16 = cpu::cpuid(0x16, 0);
+    tsc_hz_from_leaf16(leaf16).map(|hz| TscFrequency {
+        hz,
+        source: TscSource::Cpuid16,
+    })
+}

@@ -6,16 +6,22 @@ license.workspace = true
 description = "The Chiron kernel for CentaurOS"
 
 [dependencies]
+centaur-acpi = { path = "../crates/centaur-acpi" }
+centaur-cpu = { path = "../crates/centaur-cpu" }
 centaur-font = { path = "../crates/centaur-font" }
 centaur-lock = { path = "../crates/centaur-lock" }
 centaur-log = { path = "../crates/centaur-log" }
+centaur-rand = { path = "../crates/centaur-rand" }
 centaur-term = { path = "../crates/centaur-term" }
+centaur-time = { path = "../crates/centaur-time" }
 limine = "0.6.5"
 
 [features]
 # Deliberately panic during boot so `cargo xtask qtest` can exercise the panic
 # path (expected QEMU exit code 35).
 qtest-panic = []
+# Deliberately corrupt the stack so the #DF/IST path runs (expected exit 37).
+qtest-double-fault = []
 
 [lints]
 workspace = true

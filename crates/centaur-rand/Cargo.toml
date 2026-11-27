@@ -1,0 +1,9 @@
+[package]
+name = "centaur-rand"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ChaCha20 CSPRNG with fast-key-erasure for Chiron"
+
+[lints]
+workspace = true

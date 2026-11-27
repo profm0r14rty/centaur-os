@@ -11,13 +11,23 @@
 #![no_std]
 #![no_main]
 
+mod acpi;
+mod apic;
 mod console;
 mod cpu;
 mod fb;
+mod features;
+mod gdt;
+mod idt;
 mod log;
+mod mmio;
 mod panic;
+mod rand;
 mod serial;
+mod sync;
 mod time;
+mod timer;
+mod trap;
 
 use core::fmt::Write;
 
@@ -120,8 +130,9 @@ fn kmain() -> ! {
         );
     }
 
-    if let Some(resp) = HHDM.response() {
-        info!(target: "mm", "HHDM offset: {:#x}", resp.offset);
+    let hhdm = HHDM.response().map_or(0, |resp| resp.offset);
+    if hhdm != 0 {
+        info!(target: "mm", "HHDM offset: {:#x}", hhdm);
     }
 
     if let Some(resp) = MEMORY_MAP.response() {
@@ -149,6 +160,85 @@ fn kmain() -> ! {
         info!(target: "serial", "RX: {:#04x}", byte);
     }
 
+    // CPU features, descriptor tables, and the interrupt entry path come up
+    // before any device work. Interrupts stay disabled until the timer is ready.
+    let cpu_features = features::init();
+    gdt::init();
+    idt::init();
+    info!(target: "cpu", "GDT, TSS, and IDT loaded (256 gates)");
+
+    // Limine's HHDM covers RAM, not the MMIO holes below 4 GiB. Install the
+    // small fixed window used by the APIC, I/O APIC, and HPET.
+    let (exec_physical, exec_virtual) = EXECUTABLE_ADDRESS.response().map_or((0, 0), |response| {
+        (response.physical_base, response.virtual_base)
+    });
+    if !mmio::init(hhdm, exec_physical, exec_virtual) {
+        warn!(target: "mmio", "MMIO window unavailable; APIC and HPET cannot be used");
+    }
+
+    // ACPI static tables describe the APIC topology and the HPET. There is no
+    // AML interpreter; see the module documentation for that limitation.
+    let acpi = match RSDP.response() {
+        Some(response) => acpi::init(response.address as u64, hhdm),
+        None => {
+            warn!(target: "acpi", "bootloader did not provide an RSDP");
+            None
+        }
+    };
+
+    let mut timer_ready = false;
+    if let Some(acpi) = &acpi {
+        if apic::init(acpi) {
+            timer_ready = timer::init(acpi);
+        } else {
+            warn!(target: "apic", "APIC bring-up failed; timer stays off");
+        }
+    } else {
+        warn!(target: "boot", "no ACPI tables; APIC and timer are unavailable");
+    }
+
+    rand::init(&cpu_features);
+    if rand::self_test() {
+        crate::kprintln!("QTEST: rng ok");
+    } else {
+        warn!(target: "rng", "CSPRNG self-test failed");
+    }
+
+    if !trap::self_test() {
+        panic!("trap self-test failed");
+    }
+
+    if timer_ready {
+        cpu::enable_interrupts();
+        let result = timer::self_test();
+        info!(
+            target: "time",
+            "self-test: ticks={} delta={} start={} end={} monotonic={}",
+            timer::ticks(),
+            result.tick_delta,
+            result.start_ns,
+            result.end_ns,
+            result.monotonic,
+        );
+        if result.passed() {
+            crate::kprintln!("QTEST: ticks ok delta={}", result.tick_delta);
+            crate::kprintln!(
+                "QTEST: monotonic ok start={} end={}",
+                result.start_ns,
+                result.end_ns
+            );
+        } else {
+            warn!(target: "time", "timer self-test failed: {:?}", result);
+        }
+    }
+
+    #[cfg(feature = "qtest-double-fault")]
+    {
+        info!(target: "qtest", "double-fault: corrupting the stack pointer");
+        crate::kprintln!("QTEST: double-fault triggering");
+        trap::raise_double_fault();
+    }
+
     #[cfg(feature = "qtest-panic")]
     {
         info!(target: "qtest", "panic-expected: triggering");
@@ -156,7 +246,7 @@ fn kmain() -> ! {
         panic!("qtest panic-expected");
     }
 
-    #[cfg(not(feature = "qtest-panic"))]
+    #[cfg(not(any(feature = "qtest-panic", feature = "qtest-double-fault")))]
     {
         // QTEST marker, then exit QEMU via isa-debug-exit with value 0x10,
         // which QEMU turns into exit code (0x10 << 1) | 1 == 33. Without the

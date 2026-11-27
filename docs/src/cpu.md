@@ -1,0 +1,140 @@
+# CPU initialization and interrupts
+
+Chiron boots with Limine in 64-bit long mode. Phase 2 turns that minimal
+environment into a predictable ring-0 machine: a fixed GDT/TSS layout, a full
+IDT, per-exception stacks, APIC interrupt delivery, and a trap dispatcher that
+owns every vector.
+
+## Descriptor tables
+
+The GDT layout is fixed because the future `SYSRET` path depends on it:
+
+```text
+0x00  null
+0x08  kernel code   (ring 0, 64-bit)
+0x10  kernel data   (ring 0)
+0x18  user data     (ring 3)
+0x20  user code     (ring 3)
+0x28  TSS           (two 8-byte slots)
+```
+
+User data must precede user code: `SYSRET` loads `CS = STAR.SYSRET + 16` and
+`SS = STAR.SYSRET + 8`, so the pair is only correct in this order.
+
+The TSS is a 104-byte packed structure. It carries:
+
+* `RSP0`: a dedicated 32 KiB ring-0 stack for interrupts taken from ring 3.
+* `IST1`: the 16 KiB double-fault stack.
+* `IST2`: the 16 KiB NMI stack.
+* `IST3`: the 16 KiB machine-check stack.
+
+Phase 2 does not own the page tables, so these stacks do not yet have guard
+pages. Phase 3 adds them when the kernel builds its own address space.
+
+## IDT and the common trap path
+
+The IDT has 256 interrupt gates. Every gate points at a small assembly stub
+generated from one macro in `kernel/src/arch/isr_stubs.s`. The stubs differ only
+in whether the CPU pushes an error code:
+
+```text
+        CPU / stub                          stack (growing down)
+   -------------------+------------------------------------------------
+   exception entry    | SS, RSP, RFLAGS, CS, RIP [, ERROR]
+   push dummy error   | 0                       (only if the CPU did not)
+   push vector        | vector
+   common entry       | RAX RBX RCX RDX RBP RSI RDI R8..R15
+                      |            ^ RSP = &TrapFrame
+```
+
+The common entry:
+
+1. clears the direction flag,
+2. saves all fifteen general-purpose registers into the `repr(C)` `TrapFrame`,
+3. executes `swapgs` when the interrupted `CS` has RPL 3,
+4. aligns the stack to 16 bytes and calls the Rust `trap_dispatch`,
+5. reverses `swapgs` under the same `CS` test,
+6. restores every register, removes the vector and error code, and executes
+   `iretq`.
+
+Because the frame layout is uniform, one dispatcher handles all vectors. It
+classifies `#DE`, `#BP`, `NMI`, `#DF`, `#PF`, `#MC`, the timer vector, the
+spurious APIC vector, and APIC errors. Anything else is fatal and prints the
+whole frame before panicking.
+
+### Fatal diagnostics
+
+* `#PF` prints `CR2`, the decoded error code (present/protection, read/write,
+  user/kernel, reserved bit, instruction fetch, protection key, shadow stack,
+  SGX), and the faulting `RIP`.
+* `#DF` runs on IST1 and prints the full frame even when the interrupted stack
+  is unusable.
+* `#MC` runs on IST3 and prints the full frame before panicking.
+
+### Interrupt path diagram
+
+```text
+ device / CPU exception
+          |
+          v
+   IDT gate (vector N)  --->  isr_stub N
+                                 |  push dummy error if needed
+                                 |  push N
+                                 v
+                            isr_common
+                                 |  save GPRs -> TrapFrame
+                                 |  swapgs if CS.RPL == 3
+                                 v
+                          trap_dispatch (Rust)
+                            |     |      |
+                     timer  |     |      |  fatal exception
+                     tick   |     |      +--> dump frame, panic
+                            |     +---------> #PF: CR2 + decoded error
+                            v
+                      LAPIC EOI / tick counter
+                                 |
+                                 v
+                            iretq (restore GPRs, CS, RIP, flags)
+```
+
+## Legacy PIC and APIC bring-up
+
+The 8259 PIC is remapped to vectors `0x20`/`0x28` and then fully masked. It is
+never used again. The local APIC is enabled through `IA32_APIC_BASE`, using
+x2APIC MSRs when `CPUID.1:ECX[21]` is set and memory-mapped xAPIC otherwise.
+The spurious vector is `0xFF`, the task priority is zero, APIC errors use
+`0xFE`, and the timer vector is `0x40`.
+
+The I/O APIC redirection table is programmed through a fixed MMIO window. Every
+entry starts masked. The legacy ISA IRQs are then programmed with the MADT
+interrupt-source overrides applied: an override can move an IRQ to another GSI
+and can change polarity and trigger mode. Device drivers will unmask entries as
+they claim interrupts.
+
+### The MMIO window
+
+Limine's higher-half direct map covers RAM but not the MMIO holes. Phase 2
+therefore adds one 1 GiB window at physical `0xC000_0000`, mapped with 2 MiB
+pages marked present, writable, and cache-disabled. It lives in an unused PML4
+slot discovered by scanning the live top-level table. This is deliberately
+minimal: Phase 3 replaces it with properly typed, per-device mappings.
+
+## Self-tests
+
+The normal boot runs two recoverable trap tests before enabling interrupts:
+
+* `int3` must return through the `#BP` gate.
+* `int 0` with a test hook set must be caught as `#DE` and return.
+
+The `qtest-double-fault` build additionally deliberately corrupts `RSP` and
+pushes to it,
+  forcing a real `#PF`-while-delivering-`#PF` double fault. The handler runs on
+  IST1, prints its diagnostic, and exits QEMU with status 37.
+
+## Known limitations
+
+* No user mode yet, so the ring-3 `swapgs`, `RSP0`, and `SYSRET` paths are
+  installed but not exercised.
+* SMP is not started; one CPU owns the console and the APIC setup.
+* NMI and machine-check handlers are fatal and untested by the gate; there is
+  no machine-check bank decoder.

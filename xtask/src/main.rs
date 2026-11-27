@@ -312,38 +312,67 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// `qtest [--case normal|panic|all]` — boot headless and verify serial markers
-/// and the QEMU exit code.
+/// `qtest [--case normal|panic|double-fault|all]` — boot headless and verify
+/// serial markers and the QEMU exit code.
 ///
-/// The default (`all`) runs the normal boot case (exit 33) and then the
-/// `qtest-panic` case (exit 35), rebuilding the ISO with the corresponding
-/// kernel feature in between.
+/// The default (`all`) runs the normal boot case (exit 33), the `qtest-panic`
+/// case (exit 35), and the `qtest-double-fault` case (exit 37), rebuilding the
+/// ISO with the corresponding kernel feature in between.
 fn qtest(args: &[String]) -> Result<(), String> {
     let case = parse_case(args)?;
     match case.as_str() {
         "all" => {
-            run_qtest_case("normal", &[], &["QTEST: boot ok"], 33)?;
-            run_qtest_case(
-                "panic",
-                &["qtest-panic"],
-                &["PANIC: qtest panic-expected", "BACKTRACE:"],
-                35,
-            )?;
+            normal_case()?;
+            panic_case()?;
+            double_fault_case()?;
         }
-        "normal" => {
-            run_qtest_case("normal", &[], &["QTEST: boot ok"], 33)?;
-        }
-        "panic" => {
-            run_qtest_case(
-                "panic",
-                &["qtest-panic"],
-                &["PANIC: qtest panic-expected", "BACKTRACE:"],
-                35,
-            )?;
-        }
+        "normal" => normal_case()?,
+        "panic" => panic_case()?,
+        "double-fault" => double_fault_case()?,
         other => return Err(format!("unknown qtest case `{other}`")),
     }
     Ok(())
+}
+
+/// The normal boot case: every Phase 2 self-test marker plus exit 33.
+fn normal_case() -> Result<(), String> {
+    run_qtest_case(
+        "normal",
+        &[],
+        &[
+            "QTEST: rng ok",
+            "QTEST: int3 ok",
+            "QTEST: divide-error caught",
+            "QTEST: ticks ok",
+            "QTEST: monotonic ok",
+            "QTEST: boot ok",
+        ],
+        33,
+    )
+}
+
+/// The panic case: the existing panic path and exit 35.
+fn panic_case() -> Result<(), String> {
+    run_qtest_case(
+        "panic",
+        &["qtest-panic"],
+        &["PANIC: qtest panic-expected", "BACKTRACE:"],
+        35,
+    )
+}
+
+/// The double-fault case: corrupt RSP, run the #DF handler on IST1, and exit 37.
+fn double_fault_case() -> Result<(), String> {
+    run_qtest_case(
+        "double-fault",
+        &["qtest-double-fault"],
+        &[
+            "QTEST: double-fault triggering",
+            "DOUBLE FAULT",
+            "QTEST: double fault diagnostic",
+        ],
+        37,
+    )
 }
 
 /// Parse `--case <name>` from the qtest argument list.
@@ -354,7 +383,7 @@ fn parse_case(args: &[String]) -> Result<String, String> {
             return args
                 .get(index + 1)
                 .cloned()
-                .ok_or_else(|| "--case requires normal, panic, or all".to_string());
+                .ok_or_else(|| "--case requires normal, panic, double-fault, or all".to_string());
         }
         index += 1;
     }

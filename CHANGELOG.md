@@ -25,3 +25,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   panic-in-panic protection, and QEMU failure exit; `cargo xtask symbolize`
   resolves backtrace addresses. `qtest` now covers a panic case.
 - Boot-flow and console/logging book chapters plus ADR-0005 locking strategy.
+- Phase 2 CPU setup: fixed GDT/TSS layout, 256-gate IDT, IST stacks for
+  `#DF`/NMI/`#MC`, a macro-generated assembly trap entry, and a Rust
+  dispatcher with `#PF`/`#DF`/`#MC` diagnostics. `qtest` gains `int3`, deliberate
+  `#DE`, timer/RNG markers, and a real double-fault case.
+- Phase 2 ACPI and interrupts: RSDP/XSDT/RSDT validation, MADT/HPET/MCFG/FADT
+  parsing (no AML), 8259 remap-and-mask, xAPIC/x2APIC, spurious vector, I/O APIC
+  redirection with interrupt-source overrides, and a fixed MMIO window.
+- Phase 2 time: TSC frequency from CPUID 0x15 or HPET/PIT calibration, a
+  monotonic `now_ns()`, a configurable 1000 Hz LAPIC tick, and real log
+  timestamps.
+- Phase 2 CPU features and randomness: CPUID feature decoding, `EFER.NXE`,
+  `CR0.WP`, SMEP/SMAP/UMIP where present, an XSAVE/AVX record for Phase 4, and
+  a ChaCha20 fast-key-erasure CSPRNG seeded from RDRAND/RDSEED plus TSC jitter.
+- CPU/interrupt and time book chapters plus ADR-0006 time sources.

@@ -3,18 +3,26 @@ resolver = "2"
 members = [
     "kernel",
     "crates/centaur-abi",
+    "crates/centaur-acpi",
+    "crates/centaur-cpu",
     "crates/centaur-font",
     "crates/centaur-lock",
     "crates/centaur-log",
+    "crates/centaur-rand",
     "crates/centaur-term",
+    "crates/centaur-time",
     "xtask",
 ]
 default-members = [
     "crates/centaur-abi",
+    "crates/centaur-acpi",
+    "crates/centaur-cpu",
     "crates/centaur-font",
     "crates/centaur-lock",
     "crates/centaur-log",
+    "crates/centaur-rand",
     "crates/centaur-term",
+    "crates/centaur-time",
     "xtask",
 ]
 

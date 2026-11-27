@@ -1,12 +1,17 @@
-//! Time source for log timestamps.
+//! Monotonic time and log timestamps.
 //!
-//! Phase 1 only needs a stable, cheap value so the record format can be
-//! exercised. The real monotonic clock arrives with the TSC in Phase 2; this
-//! stub returns zero microseconds until then.
+//! The clock is the TSC converted to nanoseconds by [`crate::timer`]. Records
+//! emitted before the timer is calibrated show a zero timestamp; once
+//! `timer::init` completes, every log line carries real uptime.
 
-/// Return microseconds since boot.
+/// Return nanoseconds since boot, monotonically.
 ///
-/// TODO(phase-2): replace with a TSC-based conversion.
+/// Returns zero until the TSC clock has been calibrated.
+pub fn now_ns() -> u64 {
+    crate::timer::now_ns()
+}
+
+/// Return microseconds since boot (zero until the TSC clock is ready).
 pub fn uptime_us() -> u64 {
-    0
+    now_ns() / 1_000
 }

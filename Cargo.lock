@@ -7,6 +7,14 @@ name = "centaur-abi"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-acpi"
+version = "0.1.0"
+
+[[package]]
+name = "centaur-cpu"
+version = "0.1.0"
+
+[[package]]
 name = "centaur-font"
 version = "0.1.0"
 
@@ -19,17 +27,29 @@ name = "centaur-log"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-rand"
+version = "0.1.0"
+
+[[package]]
 name = "centaur-term"
+version = "0.1.0"
+
+[[package]]
+name = "centaur-time"
 version = "0.1.0"
 
 [[package]]
 name = "chiron"
 version = "0.1.0"
 dependencies = [
+ "centaur-acpi",
+ "centaur-cpu",
  "centaur-font",
  "centaur-lock",
  "centaur-log",
+ "centaur-rand",
  "centaur-term",
+ "centaur-time",
  "limine",
 ]
 
