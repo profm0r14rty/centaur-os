@@ -22,25 +22,32 @@ extern crate alloc;
 
 mod acpi;
 mod apic;
+mod block;
 mod cap;
 mod console;
 mod cpu;
+mod dma;
 mod extable;
 mod fb;
 mod features;
 mod gdt;
 mod idt;
+mod input;
 mod kobject;
 #[cfg(feature = "lockdep")]
 mod lockdep;
 mod log;
 mod mm;
 mod mmio;
+mod nvme;
 mod panic;
+mod pci;
 mod percpu;
 mod phase4;
+mod power;
 mod process;
 mod rand;
+mod rtc;
 mod sched;
 mod serial;
 mod sync;
@@ -49,6 +56,8 @@ mod thread;
 mod time;
 mod timer;
 mod trap;
+mod virtio;
+mod virtio_blk;
 mod vmo;
 
 use core::fmt::Write;
@@ -184,6 +193,7 @@ fn kmain() -> ! {
                 if !mm::frame::self_test() {
                     warn!(target: "mm", "frame allocator self-test failed");
                 }
+                mm::frame::reserve_low_frame();
             }
             Err(error) => warn!(target: "mm", "frame allocator init failed: {:?}", error),
         },
@@ -343,7 +353,29 @@ extern "C" fn kmain_after_switch() -> ! {
         feature = "qtest-lockdep"
     )))]
     {
+        let fadt = acpi.as_ref().and_then(|acpi| acpi.fadt.as_ref());
+        power::init(fadt);
+        if let Some(acpi) = &acpi {
+            if pci::init(acpi) && !pci::self_test() {
+                warn!(target: "pci", "PCI self-test failed");
+            }
+        }
+        if !rtc::init(fadt) {
+            warn!(target: "rtc", "no stable wall clock at boot");
+        }
+        if input::init() && !input::self_test() {
+            warn!(target: "input", "input self-test failed");
+        }
+        pci::register_driver(virtio_blk::driver());
+        pci::register_driver(nvme::driver());
+        let attached = pci::probe_drivers();
+        info!(target: "driver", "{} PCI driver(s) attached", attached);
+        let _ = block::init();
+
         load_init();
+        if !input::grant_to_init() {
+            warn!(target: "input", "could not grant the input capability to PID 1");
+        }
         if !mm::heap::stress_test(10_000) {
             warn!(target: "heap", "heap stress test failed");
         }
@@ -378,6 +410,45 @@ extern "C" fn kmain_after_switch() -> ! {
             cpu::isa_debug_exit(cpu::QTEST_PANIC);
         }
         cpu::halt_loop();
+    }
+
+    #[cfg(feature = "qtest-input")]
+    {
+        use centaur_input::KeyCode;
+        crate::kprintln!("QTEST: input ready");
+        if input::wait_for_presses(
+            &[KeyCode::A, KeyCode::B, KeyCode::C, KeyCode::ArrowLeft],
+            10_000,
+        ) {
+            crate::kprintln!("QTEST: input ok keys=4 irqs={}", input::irq_count());
+            cpu::isa_debug_exit(cpu::QTEST_INPUT);
+            cpu::halt_loop();
+        }
+        warn!(target: "input", "qtest input sequence was not observed");
+    }
+
+    #[cfg(feature = "qtest-virtio-blk")]
+    {
+        if virtio_blk::self_test() {
+            cpu::isa_debug_exit(cpu::QTEST_VIRTIO_BLK);
+            cpu::halt_loop();
+        }
+        warn!(target: "virtio-blk", "qtest virtio-blk self-test failed");
+    }
+
+    #[cfg(feature = "qtest-nvme")]
+    {
+        if nvme::self_test() {
+            cpu::isa_debug_exit(cpu::QTEST_NVME);
+            cpu::halt_loop();
+        }
+        warn!(target: "nvme", "qtest NVMe self-test failed");
+    }
+
+    #[cfg(feature = "qtest-shutdown")]
+    {
+        crate::kprintln!("QTEST: shutdown ok");
+        power::shutdown();
     }
 
     #[cfg(feature = "qtest-stack-overflow")]

@@ -1,0 +1,13 @@
+[package]
+name = "centaur-nvme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-testable NVMe command encoding, PRP planning, and identify parsing"
+
+[dependencies]
+
+[dev-dependencies]
+
+[lints]
+workspace = true

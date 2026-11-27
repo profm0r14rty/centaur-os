@@ -1,0 +1,13 @@
+[package]
+name = "centaur-pci"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-testable PCI/PCIe configuration-space decoding for Chiron"
+
+[dependencies]
+
+[dev-dependencies]
+
+[lints]
+workspace = true

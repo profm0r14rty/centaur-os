@@ -12,7 +12,10 @@ use crate::{has_signature, read_u32, AcpiError};
 const FADT_MIN_LEN: usize = 129;
 
 /// Offsets of the fields decoded by this module.
+const PM1A_CONTROL_BLOCK_OFFSET: usize = 64;
+const PM1B_CONTROL_BLOCK_OFFSET: usize = 68;
 const PM_TIMER_BLOCK_OFFSET: usize = 76;
+const CENTURY_OFFSET: usize = 108;
 const FLAGS_OFFSET: usize = 112;
 const RESET_REGISTER_OFFSET: usize = 116;
 const RESET_VALUE_OFFSET: usize = 128;
@@ -22,6 +25,12 @@ const RESET_VALUE_OFFSET: usize = 128;
 pub struct Fadt {
     /// I/O port of the fixed PM timer, or zero when absent.
     pub pm_timer_block: u32,
+    /// I/O port of the PM1a control register (power management).
+    pub pm1a_control_block: u32,
+    /// I/O port of the PM1b control register, or zero when absent.
+    pub pm1b_control_block: u32,
+    /// CMOS register holding the century byte, or zero when unavailable.
+    pub century_index: u8,
     /// FADT feature flags.
     pub flags: u32,
     /// Reset register.
@@ -45,6 +54,9 @@ impl Fadt {
         let flags = read_u32(bytes, FLAGS_OFFSET)?;
         Ok(Self {
             pm_timer_block: read_u32(bytes, PM_TIMER_BLOCK_OFFSET)?,
+            pm1a_control_block: read_u32(bytes, PM1A_CONTROL_BLOCK_OFFSET)?,
+            pm1b_control_block: read_u32(bytes, PM1B_CONTROL_BLOCK_OFFSET)?,
+            century_index: bytes[CENTURY_OFFSET],
             flags,
             reset_register: GenericAddress::parse(bytes, RESET_REGISTER_OFFSET)?,
             reset_value: bytes[RESET_VALUE_OFFSET],
@@ -88,11 +100,17 @@ mod tests {
         body[reset + 1] = 8;
         body[reset + 3] = 1;
         body[reset + 4..reset + 8].copy_from_slice(&0x0CF9u32.to_le_bytes());
+        body[PM1A_CONTROL_BLOCK_OFFSET - SDT_HEADER_LEN
+            ..PM1A_CONTROL_BLOCK_OFFSET - SDT_HEADER_LEN + 4]
+            .copy_from_slice(&0x0604u32.to_le_bytes());
+        body[CENTURY_OFFSET - SDT_HEADER_LEN] = 0x32;
         body[RESET_VALUE_OFFSET - SDT_HEADER_LEN] = 0x06;
 
         let bytes = table(&body);
         let fadt = Fadt::parse(&bytes).expect("valid FADT");
         assert_eq!(fadt.pm_timer_block, 0x0408);
+        assert_eq!(fadt.pm1a_control_block, 0x0604);
+        assert_eq!(fadt.century_index, 0x32);
         assert!(fadt.pm_timer_32_bit);
         assert!(fadt.reset_register.is_io());
         assert_eq!(fadt.reset_register.address, 0x0CF9);

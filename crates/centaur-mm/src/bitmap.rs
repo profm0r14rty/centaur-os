@@ -213,6 +213,26 @@ impl<const WORDS: usize> BitmapAllocator<WORDS> {
         Ok(())
     }
 
+    /// Permanently reserve one usable frame.
+    ///
+    /// Used for the physical null page, which some DMA engines treat as "no
+    /// buffer". Reserving an already allocated or unusable frame is an error;
+    /// reserving twice is idempotent.
+    pub fn reserve(&mut self, frame: PhysAddr) -> Result<(), AllocError> {
+        if !frame.is_aligned_to(PAGE_SIZE) {
+            return Err(AllocError::InvalidRequest);
+        }
+        let index = frame.frame_number();
+        if index >= self.frame_count || !self.is_usable(index) {
+            return Err(AllocError::InvalidRequest);
+        }
+        if !self.is_used(index) {
+            self.set_used(index);
+            self.allocated_frames += 1;
+        }
+        Ok(())
+    }
+
     /// Return allocator accounting.
     pub const fn stats(&self) -> Stats {
         Stats {
@@ -497,6 +517,19 @@ mod tests {
         assert_eq!(stats.reclaimable_frames, 2);
         assert_eq!(stats.free_frames, 2);
         assert_eq!(stats.reserved_frames(), 6);
+    }
+
+    #[test]
+    fn a_reserved_frame_is_never_allocated() {
+        let mut allocator = allocator();
+        allocator
+            .reserve(PhysAddr::new(0))
+            .expect("reserve frame zero");
+        for _ in 0..127 {
+            let frame = allocator.alloc_frame().expect("frame");
+            assert_ne!(frame.get(), 0);
+        }
+        assert_eq!(allocator.reserve(PhysAddr::new(0)), Ok(()));
     }
 
     #[test]

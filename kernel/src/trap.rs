@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use centaur_cpu::{page_fault_description, vector_name, TrapFrame};
 
-use crate::{apic, console, cpu, mm, sched, serial, timer};
+use crate::{apic, console, cpu, input, mm, pci, sched, serial, timer};
 
 /// Set while the self-test deliberately raises vector 0.
 static EXPECT_DIVIDE_ERROR: AtomicBool = AtomicBool::new(false);
@@ -80,7 +80,19 @@ pub extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
             // EOI before a possible context switch: the next tick must not be
             // blocked while another thread runs.
             apic::eoi();
+            input::on_tick();
             sched::on_tick();
+        }
+        0x21 => {
+            // IRQ1 from the 8042 keyboard controller.
+            input::on_irq();
+            apic::eoi();
+        }
+        0x50..=0x5F => {
+            if !pci::dispatch_vector(vector) {
+                fatal(frame, "unhandled device interrupt");
+            }
+            apic::eoi();
         }
         0xFE => {
             apic::handle_error();

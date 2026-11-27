@@ -11,3 +11,5 @@
 - [Locking rules](./locking.md)
 - [System calls and ABI](./syscalls.md)
 - [Capabilities](./capabilities.md)
+- [Driver model](./drivers.md)
+- [Tutorial: your first driver](./driver-tutorial.md)

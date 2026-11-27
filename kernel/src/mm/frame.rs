@@ -88,6 +88,18 @@ pub fn init(memmap: &MemmapResponse, hhdm: u64) -> Result<centaur_mm::Stats, Ini
     Ok(stats)
 }
 
+/// Reserve physical page zero if it is still free.
+///
+/// Some DMA engines treat address zero as "no buffer". The frame allocator's
+/// self-test deliberately exercises the first frame, so this runs immediately
+/// afterwards, before any device or page table allocates memory.
+pub fn reserve_low_frame() {
+    let frame = PhysAddr::new(0);
+    if FRAMES.lock().reserve(frame).is_ok() {
+        info!(target: "mm", "reserved low frame {:#x}", frame.get());
+    }
+}
+
 /// Return current allocator accounting.
 pub fn stats() -> centaur_mm::Stats {
     FRAMES.lock().stats()

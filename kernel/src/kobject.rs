@@ -7,6 +7,7 @@
 
 use alloc::sync::Arc;
 
+use crate::input::InputDevice;
 use crate::process::Process;
 use crate::thread::Thread;
 use crate::vmo::Vmo;
@@ -17,6 +18,8 @@ pub const KIND_PROCESS: u32 = 0;
 pub const KIND_THREAD: u32 = 1;
 /// Object kind: a virtual memory object.
 pub const KIND_VMO: u32 = 2;
+/// Object kind: an input device.
+pub const KIND_INPUT: u32 = 3;
 
 /// A reference-counted kernel object behind a capability handle.
 #[derive(Clone)]
@@ -30,6 +33,8 @@ pub enum KernelObject {
     /// A virtual memory object.
     #[allow(dead_code)] // inner Arc is dereferenced by MG 5.5
     Vmo(Arc<Vmo>),
+    /// An input device with a bounded event queue.
+    Input(Arc<InputDevice>),
 }
 
 // SAFETY: each variant is an `Arc` whose pointee has a matching `unsafe impl`
@@ -45,6 +50,7 @@ impl KernelObject {
             KernelObject::Process(_) => KIND_PROCESS,
             KernelObject::Thread(_) => KIND_THREAD,
             KernelObject::Vmo(_) => KIND_VMO,
+            KernelObject::Input(_) => KIND_INPUT,
         }
     }
 }

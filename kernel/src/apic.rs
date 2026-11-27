@@ -49,6 +49,8 @@ const IOAPIC_IOREGSEL: u64 = 0x00;
 const IOAPIC_IOWIN: u64 = 0x10;
 /// I/O APIC version register.
 const IOAPIC_VERSION: u32 = 0x01;
+/// First redirection-table register (low half of entry zero).
+const IOAPIC_REDIRECTION: u32 = 0x10;
 
 /// APIC mode selected at boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +79,10 @@ static MODE: AtomicU8 = AtomicU8::new(Mode::None as u8);
 static LAPIC_BASE: AtomicU64 = AtomicU64::new(0);
 /// Boot processor APIC id.
 static LAPIC_ID_VALUE: AtomicU32 = AtomicU32::new(0);
+/// Virtual base of the first I/O APIC window, or zero.
+static IOAPIC_BASE: AtomicU64 = AtomicU64::new(0);
+/// Redirection-table index for each ISA IRQ, or `u32::MAX` when unmapped.
+static IRQ_ENTRY: [AtomicU32; 16] = [const { AtomicU32::new(u32::MAX) }; 16];
 /// Bring up the local APIC and I/O APIC. Returns `false` when the platform has
 /// no usable APIC description.
 pub fn init(acpi: &AcpiInfo) -> bool {
@@ -273,13 +279,16 @@ fn init_ioapic(acpi: &AcpiInfo) {
         warn!(target: "apic", "I/O APIC address is outside the MMIO window");
         return;
     };
+    IOAPIC_BASE.store(base, Ordering::Release);
     let version = ioapic_read(base, IOAPIC_VERSION);
     let max_entry = ((version >> 16) & 0xFF) as u8;
 
-    // Mask every redirection entry before programming the ISA mappings.
+    // Mask every redirection entry before programming the ISA mappings. The
+    // redirection table starts at register 0x10, two registers per entry.
     for entry in 0..=max_entry {
-        ioapic_write(base, u32::from(entry) * 2, 1 << 16);
-        ioapic_write(base, u32::from(entry) * 2 + 1, 0);
+        let low = IOAPIC_REDIRECTION + u32::from(entry) * 2;
+        ioapic_write(base, low, 1 << 16);
+        ioapic_write(base, low + 1, 0);
     }
 
     // Program the legacy ISA IRQs. Overrides may move an IRQ to another GSI;
@@ -311,8 +320,10 @@ fn init_ioapic(acpi: &AcpiInfo) {
             entry |= 1 << 15; // level triggered
         }
         entry |= (u64::from(id()) & 0xFF) << 56;
-        ioapic_write(base, index * 2, entry as u32);
-        ioapic_write(base, index * 2 + 1, (entry >> 32) as u32);
+        let low = IOAPIC_REDIRECTION + index * 2;
+        ioapic_write(base, low, entry as u32);
+        ioapic_write(base, low + 1, (entry >> 32) as u32);
+        IRQ_ENTRY[irq as usize].store(index, Ordering::Release);
         if let Some(iso) = iso {
             info!(
                 target: "apic",
@@ -332,6 +343,39 @@ fn init_ioapic(acpi: &AcpiInfo) {
         ioapic.address,
         u16::from(max_entry) + 1
     );
+}
+
+/// Unmask one ISA IRQ and route it to `vector`.
+///
+/// The polarity and trigger mode programmed by [`init_ioapic`] are preserved;
+/// only the vector and the mask bit change. Returns `false` when the IRQ has no
+/// redirection entry on the first I/O APIC.
+pub fn route_isa_irq(irq: u8, vector: u8) -> bool {
+    let Some(entry) = IRQ_ENTRY.get(irq as usize) else {
+        return false;
+    };
+    let index = entry.load(Ordering::Acquire);
+    let base = IOAPIC_BASE.load(Ordering::Acquire);
+    if index == u32::MAX || base == 0 {
+        return false;
+    }
+    let low_register = IOAPIC_REDIRECTION + index * 2;
+    let low = ioapic_read(base, low_register);
+    let high = ioapic_read(base, low_register + 1);
+    let low = (low & !0xFF) | u32::from(vector);
+    let low = low & !(1 << 16); // unmask
+    ioapic_write(base, low_register, low);
+    ioapic_write(base, low_register + 1, high);
+    let readback = ioapic_read(base, low_register);
+    info!(
+        target: "apic",
+        "I/O APIC: ISA IRQ {} routed to vector {:#x} (entry {:#x}, mask {})",
+        irq,
+        vector,
+        readback,
+        readback >> 16 & 1
+    );
+    true
 }
 
 /// Read an I/O APIC register.

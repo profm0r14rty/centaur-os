@@ -15,3 +15,11 @@ pub fn now_ns() -> u64 {
 pub fn uptime_us() -> u64 {
     now_ns() / 1_000
 }
+
+/// Return the CMOS wall clock, or `None` when no stable sample was read.
+///
+/// The RTC is read on demand; the monotonic clock above is the time source the
+/// scheduler and drivers use.
+pub fn wall_clock() -> Option<centaur_time::rtc::WallClock> {
+    crate::rtc::wall_clock()
+}

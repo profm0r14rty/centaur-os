@@ -54,8 +54,22 @@ privilege-escalation bug.
 | 9 | `wait` | Wait for a child and return its exit status |
 | 10 | `kill` | Terminate a process (requires `KILL`) |
 | 11 | `thread_create` | Create a thread in the current process |
+| 12 | `input_read` | Read keyboard/mouse events from an `Input` capability |
 
 Unknown numbers return `-ENOSYS`.
+
+### `input_read`
+
+`input_read(handle, buffer, max_events)` copies up to `max_events` (clamped to
+32) `InputEvent` structures from an `Input` capability handle. The handle must
+have `READ`. A key event sets `kind = INPUT_EVENT_KEY`, `code` to the logical
+key, and `flags` to `INPUT_FLAG_PRESSED` and/or `INPUT_FLAG_EXTENDED`. A mouse
+event sets `kind = INPUT_EVENT_MOUSE`, `code` to the button bits, and `x`/`y`
+to the signed movement. Each event is 24 bytes.
+
+The kernel queue is bounded; if userland falls behind, the oldest events are
+dropped and the queue's drop counter advances. A short read (fewer than
+`max_events`) means the queue is empty at that moment.
 
 ### Error convention
 

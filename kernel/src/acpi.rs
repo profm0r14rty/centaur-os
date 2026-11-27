@@ -7,11 +7,13 @@
 //! table pages are forgotten; no firmware structure is used at run time.
 
 use centaur_acpi::madt::MadtEntry;
-use centaur_acpi::{Fadt, Hpet, Madt, Mcfg, Rsdp, SdtEntries, SdtHeader};
+use centaur_acpi::{Fadt, Hpet, Madt, Mcfg, McfgEntry, Rsdp, SdtEntries, SdtHeader};
 use centaur_log::{info, warn};
 
 /// Maximum number of interrupt-source overrides retained.
 pub const MAX_ISO: usize = 16;
+/// Maximum number of MCFG regions retained (one per PCI segment).
+pub const MAX_MCFG: usize = 8;
 
 /// An Interrupt Source Override.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,6 +56,8 @@ pub struct AcpiInfo {
     pub fadt: Option<Fadt>,
     /// Number of MCFG allocation entries.
     pub mcfg_entries: usize,
+    /// MCFG allocation entries (ECAM windows), one per PCI segment.
+    pub mcfg: [Option<McfgEntry>; MAX_MCFG],
     /// Physical base address of the first MCFG region.
     pub mcfg_first: Option<u64>,
     /// Whether a MADT was found.
@@ -135,6 +139,7 @@ pub fn init(rsdp_address: u64, hhdm: u64) -> Option<AcpiInfo> {
         hpet: None,
         fadt: None,
         mcfg_entries: 0,
+        mcfg: [None; MAX_MCFG],
         mcfg_first: None,
         madt_found: false,
     };
@@ -227,16 +232,26 @@ fn parse_table(table: &[u8], info: &mut AcpiInfo) {
         match Mcfg::parse(table) {
             Ok(mcfg) => {
                 info.mcfg_entries = mcfg.len();
-                if let Some(entry) = mcfg.entries().next() {
-                    info.mcfg_first = Some(entry.base_address);
+                let mut stored = 0;
+                for entry in mcfg.entries() {
                     info!(
                         target: "acpi",
-                        "MCFG: {} region(s), first {:#x} bus {:#x}-{:#x}",
-                        info.mcfg_entries,
+                        "MCFG: segment {} ECAM {:#x} bus {:#x}-{:#x}",
+                        entry.pci_segment,
                         entry.base_address,
                         entry.start_bus,
                         entry.end_bus
                     );
+                    if stored == 0 {
+                        info.mcfg_first = Some(entry.base_address);
+                    }
+                    if stored < MAX_MCFG {
+                        info.mcfg[stored] = Some(entry);
+                        stored += 1;
+                    }
+                }
+                if mcfg.len() > MAX_MCFG {
+                    warn!(target: "acpi", "too many MCFG regions; keeping the first {}", MAX_MCFG);
                 }
             }
             Err(error) => warn!(target: "acpi", "invalid MCFG: {}", error),

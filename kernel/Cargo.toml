@@ -8,17 +8,22 @@ description = "The Chiron kernel for CentaurOS"
 [dependencies]
 centaur-abi = { path = "../crates/centaur-abi" }
 centaur-acpi = { path = "../crates/centaur-acpi" }
+centaur-block = { path = "../crates/centaur-block" }
 centaur-cap = { path = "../crates/centaur-cap" }
 centaur-cpu = { path = "../crates/centaur-cpu" }
 centaur-elf = { path = "../crates/centaur-elf" }
 centaur-font = { path = "../crates/centaur-font" }
+centaur-input = { path = "../crates/centaur-input" }
 centaur-lock = { path = "../crates/centaur-lock" }
 centaur-log = { path = "../crates/centaur-log" }
 centaur-mm = { path = "../crates/centaur-mm" }
+centaur-nvme = { path = "../crates/centaur-nvme" }
+centaur-pci = { path = "../crates/centaur-pci" }
 centaur-rand = { path = "../crates/centaur-rand" }
 centaur-sched = { path = "../crates/centaur-sched" }
 centaur-term = { path = "../crates/centaur-term" }
 centaur-time = { path = "../crates/centaur-time" }
+centaur-virtio = { path = "../crates/centaur-virtio" }
 limine = "0.6.5"
 
 [features]
@@ -38,6 +43,14 @@ lockdep = []
 # Deliberately violate the lock order and expect the checker to catch it
 # (expected exit 43).
 qtest-lockdep = ["lockdep"]
+# Inject keys through the QEMU monitor and wait for decoded events (exit 45).
+qtest-input = []
+# Exercise virtio-blk with 1000 random sectors (exit 47).
+qtest-virtio-blk = []
+# Exercise the NVMe controller with interrupt-driven I/O (exit 49).
+qtest-nvme = []
+# Power off through ACPI and expect QEMU to exit cleanly (exit 0).
+qtest-shutdown = []
 
 [lints]
 workspace = true

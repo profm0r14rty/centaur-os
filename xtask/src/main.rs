@@ -7,6 +7,8 @@
 
 use std::env;
 use std::fs;
+use std::io::{Read as _, Write as _};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -137,10 +139,11 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("run") => run_qemu(&args[1..]),
         Some("qtest") => qtest(&args[1..]),
         Some("loom") => loom(),
+        Some("disk") => disk(&args[1..]),
         Some("symbolize") => symbolize(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|symbolize>"
+                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|disk|symbolize>"
             );
             Err("unknown or missing subcommand".to_string())
         }
@@ -358,7 +361,7 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
 
     iso(&[])?;
     step("run");
-    let mut cmd = qemu_command(&config)?;
+    let mut cmd = qemu_command(&config, None)?;
     let status = cmd.status().map_err(|e| format!("run QEMU: {e}"))?;
     if status.success() {
         Ok(())
@@ -367,13 +370,12 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// `qtest [--case normal|panic|double-fault|ro-page|stack-overflow|lockdep|all]`
+/// `qtest [--case normal|panic|double-fault|ro-page|stack-overflow|lockdep|input|virtio-blk|nvme|shutdown|all]`
 /// — boot headless and verify serial markers and the QEMU exit code.
 ///
-/// The default (`all`) runs the normal boot case (exit 33), panic (35),
-/// double-fault (37), read-only page (39), stack-overflow (41), lockdep
-/// inversion (43), and the `-cpu max` rerun, rebuilding the ISO with the
-/// corresponding kernel feature in between.
+/// The default (`all`) runs every case, rebuilding the ISO with the matching
+/// kernel feature in between. Device cases attach a scratch raw image under
+/// `target/`; the input case drives `sendkey` through a QEMU monitor socket.
 fn qtest(args: &[String]) -> Result<(), String> {
     let case = parse_case(args)?;
     match case.as_str() {
@@ -385,6 +387,10 @@ fn qtest(args: &[String]) -> Result<(), String> {
             stack_overflow_case()?;
             lockdep_case()?;
             cpu_max_case()?;
+            input_case()?;
+            virtio_blk_case()?;
+            nvme_case()?;
+            shutdown_case()?;
         }
         "normal" => normal_case()?,
         "panic" => panic_case()?,
@@ -393,12 +399,16 @@ fn qtest(args: &[String]) -> Result<(), String> {
         "stack-overflow" => stack_overflow_case()?,
         "lockdep" => lockdep_case()?,
         "cpu-max" => cpu_max_case()?,
+        "input" => input_case()?,
+        "virtio-blk" => virtio_blk_case()?,
+        "nvme" => nvme_case()?,
+        "shutdown" => shutdown_case()?,
         other => return Err(format!("unknown qtest case `{other}`")),
     }
     Ok(())
 }
 
-/// The normal boot case: every Phase 2 self-test marker plus exit 33.
+/// The normal boot case: the Phase 2-5 markers, the PCI table, and exit 33.
 fn normal_case() -> Result<(), String> {
     run_qtest_case(
         "normal",
@@ -427,6 +437,9 @@ fn normal_case() -> Result<(), String> {
             "QTEST: sleep ok",
             "QTEST: preempt ok",
             "QTEST: sync ok",
+            "QTEST: pci ok devices=",
+            "QTEST: rtc ok",
+            "QTEST: input decode ok",
             "QTEST: process ok",
             "QTEST: lifecycle ok",
             "QTEST: cap ok",
@@ -517,13 +530,93 @@ fn cpu_max_case() -> Result<(), String> {
     )
 }
 
+/// Inject keys through the QEMU monitor and expect the decoded events.
+fn input_case() -> Result<(), String> {
+    let sequence = b"sendkey a\nsendkey b\nsendkey shift-c\nsendkey left\n";
+    run_qtest_full(
+        "input",
+        &["qtest-input"],
+        &["QTEST: input ready", "QTEST: input ok keys=4"],
+        45,
+        None,
+        &[],
+        true,
+        Some(("QTEST: input ready", sequence)),
+        60,
+    )
+}
+
+/// Write, read back, and verify 1000 random sectors on a virtio-blk disk.
+fn virtio_blk_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-virtio.img");
+    create_disk(&disk, 8)?;
+    let extra = vec![
+        "-drive".to_string(),
+        format!("if=none,id=d0,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "virtio-blk-pci,drive=d0".to_string(),
+    ];
+    run_qtest_full(
+        "virtio-blk",
+        &["qtest-virtio-blk"],
+        &[
+            "QTEST: virtio-blk ready",
+            "QTEST: virtio-blk ok sectors=1000",
+        ],
+        47,
+        None,
+        &extra,
+        true,
+        None,
+        180,
+    )
+}
+
+/// Exercise the NVMe controller with interrupt-driven I/O.
+fn nvme_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-nvme.img");
+    create_disk(&disk, 8)?;
+    let extra = vec![
+        "-drive".to_string(),
+        format!("if=none,id=n0,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "nvme,drive=n0,serial=centaur0001".to_string(),
+    ];
+    run_qtest_full(
+        "nvme",
+        &["qtest-nvme"],
+        &["QTEST: nvme ready", "QTEST: nvme ok sectors=64"],
+        49,
+        None,
+        &extra,
+        true,
+        None,
+        120,
+    )
+}
+
+/// Power off through ACPI and expect QEMU to exit with status 0.
+fn shutdown_case() -> Result<(), String> {
+    run_qtest_full(
+        "shutdown",
+        &["qtest-shutdown"],
+        &["QTEST: shutdown ok"],
+        0,
+        None,
+        &[],
+        false,
+        None,
+        60,
+    )
+}
+
 /// Parse `--case <name>` from the qtest argument list.
 fn parse_case(args: &[String]) -> Result<String, String> {
     let mut index = 0;
     while index < args.len() {
         if args[index] == "--case" {
             return args.get(index + 1).cloned().ok_or_else(|| {
-                "--case requires normal, panic, double-fault, ro-page, stack-overflow, lockdep, or all"
+                "--case requires normal, panic, double-fault, ro-page, stack-overflow, lockdep, input, virtio-blk, nvme, shutdown, or all"
                     .to_string()
             });
         }
@@ -541,8 +634,8 @@ fn feature_args(features: &[&str]) -> Vec<String> {
     }
 }
 
-/// Build the ISO for one feature set, boot it headless under QEMU with
-/// `isa-debug-exit`, and check the serial markers and exit code.
+/// Build the ISO for one feature set, boot it headless, and check the serial
+/// markers and exit code.
 fn run_qtest_case(
     name: &str,
     features: &[&str],
@@ -559,6 +652,36 @@ fn run_qtest_case_with_cpu(
     expected_exit: i32,
     cpu: Option<&str>,
 ) -> Result<(), String> {
+    run_qtest_full(
+        name,
+        features,
+        markers,
+        expected_exit,
+        cpu,
+        &[],
+        true,
+        None,
+        60,
+    )
+}
+
+/// The common QEMU test driver.
+///
+/// `inject` is `Some((ready_marker, monitor_commands))` for cases that need a
+/// QEMU monitor socket: the commands are written once the kernel prints the
+/// ready marker.
+#[allow(clippy::too_many_arguments)]
+fn run_qtest_full(
+    name: &str,
+    features: &[&str],
+    markers: &[&str],
+    expected_exit: i32,
+    cpu: Option<&str>,
+    extra_args: &[String],
+    debug_exit: bool,
+    inject: Option<(&str, &[u8])>,
+    timeout_secs: u64,
+) -> Result<(), String> {
     step(&format!("qtest case '{name}' (headless UEFI, TCG)"));
     iso(&feature_args(features))?;
 
@@ -570,9 +693,21 @@ fn run_qtest_case_with_cpu(
         kvm: false,
         cpu: cpu.map(str::to_string),
     };
-    let mut cmd = qemu_command(&config)?;
-    cmd.arg("-device")
-        .arg("isa-debug-exit,iobase=0xf4,iosize=0x04");
+    let monitor_socket = inject.map(|_| root().join(format!("target/qtest-{name}.mon")));
+    if let Some(socket) = &monitor_socket {
+        let _ = fs::remove_file(socket);
+    }
+    let monitor_arg = monitor_socket
+        .as_ref()
+        .map(|path| format!("unix:{},server,nowait", path.display()));
+    let mut cmd = qemu_command(&config, monitor_arg.as_deref())?;
+    if debug_exit {
+        cmd.arg("-device")
+            .arg("isa-debug-exit,iobase=0xf4,iosize=0x04");
+    }
+    for argument in extra_args {
+        cmd.arg(argument);
+    }
 
     // Keep logs under `target/`: `iso()` rebuilds and removes `iso_root/`, so
     // storing them there would delete the previous case's evidence.
@@ -588,7 +723,27 @@ fn run_qtest_case_with_cpu(
         .spawn()
         .map_err(|e| format!("spawn QEMU: {e}"))?;
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    if let (Some((ready_marker, commands)), Some(socket)) = (inject, &monitor_socket) {
+        wait_for_marker(&log, ready_marker, deadline, name)?;
+        let mut monitor = connect_monitor(socket, deadline, name)?;
+        monitor
+            .write_all(commands)
+            .map_err(|e| format!("write monitor commands: {e}"))?;
+        monitor
+            .flush()
+            .map_err(|e| format!("flush monitor commands: {e}"))?;
+        // Surface HMP errors (for example an unknown key name) instead of
+        // silently waiting for events that will never arrive.
+        monitor
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .map_err(|e| format!("monitor timeout: {e}"))?;
+        let mut response = [0u8; 1024];
+        if let Ok(count) = monitor.read(&mut response) {
+            eprintln!("monitor: {}", String::from_utf8_lossy(&response[..count]));
+        }
+    }
+
     let status = loop {
         match child.try_wait().map_err(|e| format!("wait QEMU: {e}"))? {
             Some(status) => break status,
@@ -596,12 +751,17 @@ fn run_qtest_case_with_cpu(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("qtest case '{name}' timed out after 30 s"));
+                    return Err(format!(
+                        "qtest case '{name}' timed out after {timeout_secs} s"
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
     };
+    if let Some(socket) = &monitor_socket {
+        let _ = fs::remove_file(socket);
+    }
 
     let output = fs::read_to_string(&log).map_err(|e| format!("read qtest log: {e}"))?;
     for marker in markers {
@@ -617,6 +777,92 @@ fn run_qtest_case_with_cpu(
         ));
     }
     println!("qtest case '{name}' passed: markers seen, QEMU exited with code {expected_exit}");
+    Ok(())
+}
+
+/// Poll a log file until it contains `marker`.
+fn wait_for_marker(log: &Path, marker: &str, deadline: Instant, name: &str) -> Result<(), String> {
+    loop {
+        if let Ok(output) = fs::read_to_string(log) {
+            if output.contains(marker) {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("qtest case '{name}': '{marker}' never appeared"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Connect to the QEMU monitor socket, retrying until the server listens.
+fn connect_monitor(socket: &Path, deadline: Instant, name: &str) -> Result<UnixStream, String> {
+    loop {
+        match UnixStream::connect(socket) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "qtest case '{name}': cannot connect to the monitor: {error}"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// `disk [--path PATH] [--size-mb N]` — create a raw disk image for qtest.
+fn disk(args: &[String]) -> Result<(), String> {
+    let mut path = root().join("target/qtest-disk.img");
+    let mut megabytes = 8u64;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--path" => {
+                index += 1;
+                path = PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--path requires a path".to_string())?,
+                );
+            }
+            "--size-mb" => {
+                index += 1;
+                megabytes = args
+                    .get(index)
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(|| "--size-mb requires a number".to_string())?;
+            }
+            other => return Err(format!("unknown `disk` flag: {other}")),
+        }
+        index += 1;
+    }
+    create_disk(&path, megabytes)?;
+    println!("disk image {} ({} MiB)", path.display(), megabytes);
+    Ok(())
+}
+
+/// Create a sparse raw image if it does not already have the requested size.
+fn create_disk(path: &Path, megabytes: u64) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create disk dir: {e}"))?;
+    }
+    let length = megabytes.saturating_mul(1024 * 1024);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("create disk image {}: {e}", path.display()))?;
+    let current = file
+        .metadata()
+        .map_err(|e| format!("stat disk image: {e}"))?
+        .len();
+    if current != length {
+        file.set_len(length)
+            .map_err(|e| format!("size disk image: {e}"))?;
+    }
     Ok(())
 }
 
@@ -823,7 +1069,7 @@ fn run_command(cmd: &mut Command) -> Result<(), String> {
 }
 
 /// Build the base `qemu-system-x86_64` invocation (q35, 512M, serial on stdio).
-fn qemu_command(config: &RunConfig) -> Result<Command, String> {
+fn qemu_command(config: &RunConfig, monitor: Option<&str>) -> Result<Command, String> {
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.arg("-M")
         .arg("q35")
@@ -836,7 +1082,7 @@ fn qemu_command(config: &RunConfig) -> Result<Command, String> {
         .arg("-serial")
         .arg("stdio")
         .arg("-monitor")
-        .arg("none")
+        .arg(monitor.unwrap_or("none"))
         .arg("-no-reboot")
         .arg("-smp")
         .arg(config.smp.to_string());

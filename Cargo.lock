@@ -91,6 +91,10 @@ name = "centaur-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-block"
+version = "0.1.0"
+
+[[package]]
 name = "centaur-cap"
 version = "0.1.0"
 dependencies = [
@@ -121,6 +125,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "centaur-input"
+version = "0.1.0"
+
+[[package]]
 name = "centaur-lock"
 version = "0.1.0"
 dependencies = [
@@ -139,6 +147,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "centaur-nvme"
+version = "0.1.0"
+
+[[package]]
+name = "centaur-pci"
+version = "0.1.0"
+
+[[package]]
 name = "centaur-rand"
 version = "0.1.0"
 
@@ -155,6 +171,10 @@ version = "0.1.0"
 
 [[package]]
 name = "centaur-time"
+version = "0.1.0"
+
+[[package]]
+name = "centaur-virtio"
 version = "0.1.0"
 
 [[package]]
@@ -193,17 +213,22 @@ version = "0.1.0"
 dependencies = [
  "centaur-abi",
  "centaur-acpi",
+ "centaur-block",
  "centaur-cap",
  "centaur-cpu",
  "centaur-elf",
  "centaur-font",
+ "centaur-input",
  "centaur-lock",
  "centaur-log",
  "centaur-mm",
+ "centaur-nvme",
+ "centaur-pci",
  "centaur-rand",
  "centaur-sched",
  "centaur-term",
  "centaur-time",
+ "centaur-virtio",
  "limine",
 ]
 

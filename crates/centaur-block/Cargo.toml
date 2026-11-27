@@ -1,0 +1,13 @@
+[package]
+name = "centaur-block"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Device-agnostic block-device interface for CentaurOS"
+
+[dependencies]
+
+[dev-dependencies]
+
+[lints]
+workspace = true

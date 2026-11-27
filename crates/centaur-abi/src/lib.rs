@@ -16,7 +16,7 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// System-call numbers.
 ///
@@ -50,6 +50,8 @@ pub enum Syscall {
     Kill = 10,
     /// Create a thread in the current process.
     ThreadCreate = 11,
+    /// Read keyboard/mouse events from an `InputDevice` capability.
+    InputRead = 12,
 }
 
 impl Syscall {
@@ -68,6 +70,7 @@ impl Syscall {
             9 => Some(Self::Wait),
             10 => Some(Self::Kill),
             11 => Some(Self::ThreadCreate),
+            12 => Some(Self::InputRead),
             _ => None,
         }
     }
@@ -177,6 +180,38 @@ pub fn decode_ret(ret: i64) -> Result<u64, Error> {
     }
 }
 
+/// Input event kind: a keyboard transition.
+pub const INPUT_EVENT_KEY: u32 = 1;
+/// Input event kind: a relative mouse movement.
+pub const INPUT_EVENT_MOUSE: u32 = 2;
+/// Key event flag: the key was pressed (otherwise released).
+pub const INPUT_FLAG_PRESSED: u32 = 1;
+/// Key event flag: the key arrived with an `E0` prefix.
+pub const INPUT_FLAG_EXTENDED: u32 = 2;
+
+/// One event returned by [`Syscall::InputRead`].
+///
+/// For a key event `code` is the logical key, `flags` carries
+/// [`INPUT_FLAG_PRESSED`]/[`INPUT_FLAG_EXTENDED`], and `x`/`y` are zero. For a
+/// mouse event `code` holds the button bits, `x`/`y` the signed movement, and
+/// flags bit 0/1 the X/Y overflow indicators.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputEvent {
+    /// [`INPUT_EVENT_KEY`] or [`INPUT_EVENT_MOUSE`].
+    pub kind: u32,
+    /// Key code or mouse button bits.
+    pub code: u32,
+    /// Mouse X delta (zero for keys).
+    pub x: i32,
+    /// Mouse Y delta (zero for keys).
+    pub y: i32,
+    /// Press/extended/overflow flags.
+    pub flags: u32,
+    /// Reserved for future use; must be zero.
+    pub _reserved: u32,
+}
+
 /// A wall-clock duration used by [`Syscall::Nanosleep`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -211,11 +246,11 @@ mod tests {
 
     #[test]
     fn syscall_numbers_round_trip() {
-        for number in 0..=11u64 {
+        for number in 0..=12u64 {
             let syscall = Syscall::from_u64(number).expect("known syscall");
             assert_eq!(syscall.number(), number);
         }
-        assert_eq!(Syscall::from_u64(12), None);
+        assert_eq!(Syscall::from_u64(13), None);
         assert_eq!(Syscall::from_u64(u64::MAX), None);
     }
 
@@ -239,5 +274,18 @@ mod tests {
     #[test]
     fn timespec_is_sixteen_bytes() {
         assert_eq!(core::mem::size_of::<super::Timespec>(), 16);
+    }
+
+    #[test]
+    fn input_event_has_a_stable_layout() {
+        assert_eq!(core::mem::size_of::<super::InputEvent>(), 24);
+        let event = super::InputEvent {
+            kind: super::INPUT_EVENT_KEY,
+            code: 4,
+            flags: super::INPUT_FLAG_PRESSED,
+            ..Default::default()
+        };
+        assert_eq!(event.kind, 1);
+        assert_ne!(event.flags, 0);
     }
 }

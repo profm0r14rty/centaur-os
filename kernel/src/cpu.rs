@@ -174,6 +174,15 @@ pub const QTEST_STACK_OVERFLOW: u8 = 0x14;
 /// QEMU exit value after the lockdep inversion test (exit code 43).
 #[cfg(feature = "qtest-lockdep")]
 pub const QTEST_LOCKDEP: u8 = 0x15;
+/// QEMU exit value after the injected-key test (exit code 45).
+#[cfg(feature = "qtest-input")]
+pub const QTEST_INPUT: u8 = 0x16;
+/// QEMU exit value after the virtio-blk test (exit code 47).
+#[cfg(feature = "qtest-virtio-blk")]
+pub const QTEST_VIRTIO_BLK: u8 = 0x17;
+/// QEMU exit value after the NVMe test (exit code 49).
+#[cfg(feature = "qtest-nvme")]
+pub const QTEST_NVME: u8 = 0x18;
 
 /// Execute `CPUID` with the supplied leaf and subleaf.
 pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
@@ -391,6 +400,47 @@ pub fn outb(port: u16, value: u8) {
             "out dx, al",
             in("dx") port,
             in("al") value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+/// Write a 32-bit dword to an I/O port.
+pub fn outl(port: u16, value: u32) {
+    // SAFETY: port I/O is a ring-0 operation; the caller owns the device.
+    unsafe {
+        core::arch::asm!(
+            "out dx, eax",
+            in("dx") port,
+            in("eax") value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+/// Read a 32-bit dword from an I/O port.
+pub fn inl(port: u16) -> u32 {
+    let value: u32;
+    // SAFETY: port I/O is a ring-0 operation; the caller owns the device.
+    unsafe {
+        core::arch::asm!(
+            "in eax, dx",
+            out("eax") value,
+            in("dx") port,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    value
+}
+
+/// Write a 16-bit word to an I/O port.
+pub fn outw(port: u16, value: u16) {
+    // SAFETY: port I/O is a ring-0 operation; the caller owns the device.
+    unsafe {
+        core::arch::asm!(
+            "out dx, ax",
+            in("dx") port,
+            in("ax") value,
             options(nomem, nostack, preserves_flags),
         );
     }

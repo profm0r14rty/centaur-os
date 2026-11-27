@@ -14,6 +14,11 @@
 
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
+pub mod rtc;
+
 /// Nanoseconds in one second.
 pub const NS_PER_SEC: u64 = 1_000_000_000;
 /// Femtoseconds in one nanosecond.

@@ -1,0 +1,300 @@
+# Driver model
+
+Phase 6 turns Chiron from a machine that only knows the CPU, memory, and timer
+into one that discovers and drives real devices. The guiding rule is the same as
+elsewhere: **interpret hardware in host-testable crates, keep the kernel glue
+small, and make every boundary explicit**.
+
+The layers are:
+
+```text
+userland
+  │  input_read syscall (capability handle)
+  ▼
+kernel input capability ── PS/2 controller ── 8042 / IRQ1
+  │
+  ├── block registry ── virtio-blk ── modern virtio-pci ── split virtqueue
+  │                  └─ nvme       ── NVMe queues      ── PRP lists
+  │
+  └── PCI bus ── ECAM (MCFG) or legacy 0xCF8/0xCFC
+                 │
+                 └── MSI / MSI-X ── local APIC ── IDT vectors 0x50..0x5f
+```
+
+Decoding, request layout, and matching live in `crates/centaur-*`; the kernel
+owns MMIO, DMA allocation, and interrupt delivery.
+
+## PCI and PCIe discovery
+
+### Configuration space
+
+A PCI function is addressed by segment, bus, device, and function. Two access
+mechanisms exist:
+
+- **ECAM** (PCI Express): the ACPI MCFG table names a physical window, one
+  1 MiB page per bus. The kernel maps each bus lazily with the uncached device
+  memory type, so a 256-bus QEMU window costs only the buses that exist.
+- **Legacy**: the `0xCF8` address port and `0xCFC` data port, selected by a
+  32-bit address with bit 31 set. This is the fallback when no MCFG exists.
+
+Both paths feed the same `centaur_pci::ConfigSpace` byte view. The crate parses
+vendor/device ids, class codes, header layouts, BARs, capabilities, MSI, and
+MSI-X, and is tested with recorded configuration-space dumps.
+
+### Enumeration
+
+`pci::init` walks bus 0 and, for every function that answers (`vendor !=
+0xFFFF`), records:
+
+- identification and class,
+- the header kind (endpoint, bridge, CardBus),
+- sized BARs,
+- the MSI/MSI-X capability offsets,
+- the legacy interrupt line.
+
+A multi-function device is detected from bit 7 of the header-type byte and all
+eight functions are probed. A PCI-to-PCI bridge (`header_type & 0x7F == 1`)
+supplies secondary and subordinate bus numbers; enumeration recurses into that
+range with a visited set and a depth bound, so a malformed bridge cannot loop.
+
+### BAR sizing
+
+Memory and I/O decode is disabled while sizing:
+
+```text
+save original BAR value(s)
+write 0xFFFF_FFFF (both halves for a 64-bit BAR)
+read back the writable mask
+restore the original value(s)
+size = ~mask + 1        (with the low 4 bits or 3 bits masked)
+```
+
+A 64-bit memory BAR consumes two slots. The high half is written and read with
+the low half; it is never probed independently. The decoded BAR records whether
+it is I/O, 32-bit memory, or 64-bit memory, whether it is prefetchable, its
+base, and its size. A zero or reserved-encoding BAR is ignored.
+
+After sizing, the command register is rewritten with:
+
+- memory decode if any memory BAR exists,
+- I/O decode if any I/O BAR exists,
+- **bus mastering** for every function.
+
+Bus mastering is enabled explicitly and counted in the boot self-test.
+
+### Capability lists
+
+The capability list is walked with four guards: the status-register present
+bit, a 256-byte bound, a 48-hop limit, and a visited-offset bitmap. Offsets are
+*not* required to increase. QEMU's virtio devices commonly link the MSI-X
+capability first and the vendor capabilities below it, so an iterator that only
+follows increasing pointers silently loses the modern transport. A cycle ends
+the walk instead of looping.
+
+## Interrupts: MSI and MSI-X
+
+Message-signalled interrupts deliver a vector directly to the local APIC. The
+MSI address encodes the destination APIC id and the data is the vector:
+
+```text
+address = 0xFEE0_0000 | (lapic_id & 0xFF) << 12
+data    = vector
+```
+
+- **MSI-X** is preferred. The capability names the table's BAR and offset; the
+  kernel maps the table uncached and programs `address`, `data`, and an
+  unmasked vector-control word for every entry. The function mask is cleared
+  and the enable bit set last.
+- **MSI** writes the address and data into the capability and sets its enable
+  bit. Both 32-bit and 64-bit address forms are handled.
+- **Legacy INTx** is reported as `MsiKind::Legacy`. Block drivers then poll
+  their completion queues with a timeout instead of relying on an I/O APIC pin
+  that firmware did not describe.
+
+Vectors `0x50..=0x5F` are handed out from a small allocator. A handler is
+registered before the capability is enabled. The common trap dispatcher routes
+those vectors to `pci::dispatch_vector` and sends EOI to the local APIC.
+
+The keyboard uses ISA IRQ1, routed through the I/O APIC to vector `0x21`. The
+I/O APIC redirection table starts at register `0x10`; the router preserves the
+polarity/trigger bits programmed at boot, changes the vector, and clears the
+mask bit.
+
+## Driver registry
+
+`centaur_pci::DriverRegistry` stores drivers in registration order. A driver
+declares a `DeviceMatch` (vendor, device, class, sub-class, programming
+interface) and an `attach` callback:
+
+```rust
+pub trait Driver: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn device_match(&self) -> DeviceMatch;
+    fn attach(&self, device: &DeviceInfo) -> bool;
+}
+```
+
+The most specific rules register first. A failed `attach` is logged and does
+not stop enumeration. The host tests cover precedence, wildcards, class rules,
+and failed probes.
+
+## Input
+
+The 8042 controller is programmed directly:
+
+1. disable the keyboard and auxiliary ports,
+2. flush the output buffer,
+3. read/modify/write the configuration byte: keyboard interrupt on,
+   translation off, keyboard clock enabled,
+4. run the controller self-test and require `0x55`,
+5. enable the keyboard, select scancode set 2, and enable scanning (each
+   command is acknowledged with `0xFA`).
+
+`centaur-input` decodes set-2 make/break codes, `E0` extended keys, the `E1`
+pause sequence, and controller replies. It tracks modifiers and lock keys, maps
+a US layout, and implements tick-driven typematic repeat. The PS/2 mouse
+three-byte packet decoder is implemented and tested, but the mouse port stays
+disabled in Phase 6.
+
+Decoded events go into a fixed 64-entry queue. When the queue is full it drops
+the oldest event and counts the loss, so an interrupt can never block or
+allocate. The queue is wrapped in an `InputDevice` kernel object; PID 1 receives
+an `Input` capability handle and reads events with the `input_read` syscall.
+`InputEvent` is a 24-byte `repr(C)` structure: kind, key/button code, x/y
+deltas, flags, and a reserved word.
+
+## virtio
+
+### Transport
+
+A modern virtio PCI function exposes vendor-specific capabilities for:
+
+| Type | Region |
+| --- | --- |
+| 1 | common configuration |
+| 2 | notification |
+| 3 | ISR status |
+| 4 | device-specific configuration |
+
+`centaur_virtio` and `kernel/src/virtio.rs` discover the capabilities, map each
+BAR region, and expose typed register access. Device features are read as two
+32-bit words; the driver intersects them with its wanted set and **refuses to
+continue unless `VIRTIO_F_VERSION_1` is offered**. It then sets `FEATURES_OK`
+and verifies that the device kept the bit.
+
+### Split virtqueue
+
+A split queue has three DMA rings:
+
+```text
+descriptor table : 16 bytes * queue_size
+available ring   : 2 (flags) + 2 (idx) + 2 * queue_size (+ event)
+used ring        : 2 (flags) + 2 (idx) + 8 * queue_size (+ event)
+```
+
+Descriptors live on a free list linked through their `next` field. A request
+publication is ordered:
+
+1. write the command and any data/PRP buffers,
+2. fill the descriptor chain,
+3. write the head index into the available ring,
+4. release fence,
+5. ring the notify doorbell.
+
+The used ring is read only after an acquire fence. Queue indices wrap modulo
+the queue size; doorbells always carry the wrapped index, never a monotonically
+growing counter.
+
+### virtio-blk
+
+Each request is a three-descriptor chain:
+
+```text
+[ request header (16 B, read) ] -> [ data (write: read-only; read: writable) ]
+                                -> [ status (1 B, writable) ]
+```
+
+Flush omits the data descriptor. The driver allocates physically contiguous
+`DmaBuffer`s, programs the queue in the common configuration region, and uses
+MSI-X vector 0 for queue completions. The ISR acknowledges the ISR-status byte,
+sets a completion flag, and wakes the waiting thread; the thread consumes the
+used-ring element and checks the status byte. A bounded timeout falls back to
+polling so a lost message interrupt cannot hang boot.
+
+The driver implements `centaur_block::BlockDevice`, so Phase 7 can treat it as
+storage without knowing virtio exists.
+
+## NVMe
+
+Initialisation is:
+
+1. map BAR0 and decode `CAP` (queue depth, doorbell stride, page-size limits),
+2. disable the controller and wait for `CSTS.RDY == 0`,
+3. create 64-entry admin submission/completion queues in contiguous DMA pages,
+4. program `AQA`, `ASQ`, `ACQ`, and `CC` (`IOSQES = 6`, `IOCQES = 4`), then wait
+   for `RDY`,
+5. `Identify` the controller and namespace (MDTS, namespace size, LBA format),
+6. create one I/O completion queue and one submission queue, passing each
+   queue's physical address in the create command's PRP1,
+7. enable MSI-X and use vector 0 for I/O completions.
+
+Admin commands are polled while MSI-X is still disabled. I/O commands wait on a
+wait queue that the MSI-X handler wakes; the waiter then consumes the
+completion entry, checks the phase tag against the expected parity, advances
+the completion head, and rings the doorbell with the wrapped index.
+
+### PRP rules
+
+NVMe scatter/gather is expressed with Physical Region Pages. The rules are
+subtle and are covered by host tests:
+
+- transfer fits in the first page: only PRP1,
+- transfer spans exactly two pages: PRP1 and PRP2 is the **second page**,
+- transfer spans three or more pages: PRP2 points to a **PRP list** whose
+  entries are the pages after the first.
+
+The driver exercises both the two-page and PRP-list paths in its self-test.
+
+## Block devices
+
+`centaur-block` defines the synchronous, object-safe interface:
+
+```rust
+pub trait BlockDevice: Send + Sync {
+    fn block_size(&self) -> usize;
+    fn block_count(&self) -> u64;
+    fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError>;
+    fn write_blocks(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError>;
+    fn flush(&self) -> Result<(), BlockError> { Ok(()) }
+}
+```
+
+`checked_range` rejects misaligned lengths and out-of-range LBAs before any
+hardware is touched. virtio-blk and NVMe both implement the trait; the kernel's
+block registry is the single place a future file system will consult.
+
+## RTC and power
+
+The CMOS clock is read while `UIP` is clear and two identical samples are
+required. `centaur_time::rtc` decodes BCD/binary and 12/24-hour fields, uses the
+FADT century register when present, and validates the calendar. The kernel
+exposes `time::wall_clock()`.
+
+Shutdown writes `SLP_TYP | SLP_EN` to the FADT PM1a/PM1b control blocks and
+falls back to QEMU's `0x604` port. Firmware AML is not parsed, so both the
+conventional S5 type (5) and QEMU's type (0) are attempted; a successful write
+powers off before the next one executes. Reset uses the FADT reset register,
+then the 8042 reset pulse, then a triple fault.
+
+## Testing
+
+- `cargo xtask check` runs 240 host tests, including fixtures for configuration
+  space, BAR masks, capability chains (including backwards links), scancode
+  streams, queues, virtio rings, PRP plans, and RTC decoding.
+- `cargo xtask qtest` boots the ISO under QEMU q35 and verifies:
+  - the lspci table and the six default q35 functions,
+  - a stable RTC reading,
+  - keys injected with the QEMU monitor `sendkey` command,
+  - 1000 random sectors written, read back, and verified on virtio-blk,
+  - interrupt-driven NVMe I/O including PRP lists,
+  - an ACPI shutdown that exits QEMU with status 0.

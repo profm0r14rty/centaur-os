@@ -10,11 +10,12 @@
 //! `MG 5.2`, so [`Syscall::GetPid`] returns a placeholder and [`Syscall::Exit`]
 //! terminates the calling thread.
 
-use centaur_abi::{Error, Syscall, Timespec};
+use centaur_abi::{Error, InputEvent, Syscall, Timespec};
+use centaur_cap::{Handle, Rights};
 use centaur_cpu::TrapFrame;
 use centaur_log::info;
 
-use crate::{cap, console, cpu, mm, process, sched};
+use crate::{cap, console, cpu, input, mm, process, sched};
 
 /// `IA32_EFER` model-specific register.
 const EFER: u32 = 0xC000_0080;
@@ -95,6 +96,9 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         Some(Syscall::ThreadCreate) => {
             process::thread_create(process::current_process(), frame.rdi)
         }
+        Some(Syscall::InputRead) => {
+            input_read(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
         None => Err(Error::Enosys),
     };
     frame.rax = encode(result);
@@ -124,6 +128,56 @@ fn debug_write(buffer: u64, length: u64) -> Result<u64, Error> {
         offset += chunk as u64;
     }
     Ok(offset)
+}
+
+/// Maximum number of input events returned by one `input_read`.
+const INPUT_BATCH: usize = 32;
+
+/// Copy up to `max_events` queued events from an `InputDevice` handle.
+fn input_read(
+    process: *mut process::Process,
+    handle_raw: u64,
+    buffer: u64,
+    max_events: u64,
+) -> Result<u64, Error> {
+    if process.is_null() {
+        return Err(Error::Eperm);
+    }
+    let handle = Handle::from_raw(handle_raw);
+    // SAFETY: the calling thread owns the process handle table; this clone
+    // releases the borrow before any user memory is touched.
+    let object = unsafe { (*process).handles.get(handle) }
+        .cloned()
+        .ok_or(Error::Ebadf)?;
+    // SAFETY: as above; `rights` only reads the table entry.
+    let rights = unsafe { (*process).handles.rights(handle) }.ok_or(Error::Ebadf)?;
+    if !rights.contains(Rights::READ) {
+        return Err(Error::Eperm);
+    }
+    let crate::kobject::KernelObject::Input(device) = object else {
+        return Err(Error::Einval);
+    };
+    let count = usize::try_from(max_events)
+        .unwrap_or(INPUT_BATCH)
+        .min(INPUT_BATCH);
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut events = [InputEvent::default(); INPUT_BATCH];
+    let copied = input::read_events(&device, &mut events[..count]);
+    if copied == 0 {
+        return Ok(0);
+    }
+    // SAFETY: `InputEvent` is `repr(C)` with no padding (six 4-byte fields), so
+    // the slice is a valid byte view of the initialised events.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            events.as_ptr().cast::<u8>(),
+            copied * core::mem::size_of::<InputEvent>(),
+        )
+    };
+    mm::usercopy::copy_to_user(buffer, bytes).map_err(|_| Error::Efault)?;
+    Ok(copied as u64)
 }
 
 /// Sleep for the duration in the user [`Timespec`] at `pointer`.
