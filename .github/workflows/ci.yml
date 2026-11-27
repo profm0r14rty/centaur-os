@@ -40,5 +40,5 @@ jobs:
       - name: Check (fmt, clippy, tests, kernel build)
         run: cargo xtask check
 
-      - name: Boot, trap, timer, RNG, panic, and double-fault tests (TCG, no KVM)
+      - name: Boot, trap, timer, RNG, memory, page-table, heap, user-copy, panic, and stack tests (TCG, no KVM)
         run: cargo xtask qtest

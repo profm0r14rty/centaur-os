@@ -90,6 +90,14 @@ impl FbConsole {
     /// Returns [`FbError`] when the pixel format, geometry, or embedded font is
     /// unusable. The caller should fall back to serial-only output.
     pub fn from_limine(fb: &Framebuffer) -> Result<Self, FbError> {
+        Self::from_limine_at(fb, None)
+    }
+
+    /// Validate a Limine framebuffer and create a console at `base`.
+    ///
+    /// `base` overrides the address in Limine's response, which lets the kernel
+    /// render through its own write-combining mapping instead of the HHDM alias.
+    pub fn from_limine_at(fb: &Framebuffer, base: Option<usize>) -> Result<Self, FbError> {
         if fb.bpp != 32 {
             return Err(FbError::UnsupportedBpp);
         }
@@ -100,7 +108,7 @@ impl FbConsole {
         if width == 0 || height == 0 || pitch % 4 != 0 || pitch < row_bytes {
             return Err(FbError::BadPitch);
         }
-        let base = fb.address() as usize;
+        let base = base.unwrap_or(fb.address() as usize);
         if base == 0 || base % 4 != 0 {
             return Err(FbError::BadGeometry);
         }

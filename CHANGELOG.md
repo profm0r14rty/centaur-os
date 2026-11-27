@@ -39,3 +39,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CR0.WP`, SMEP/SMAP/UMIP where present, an XSAVE/AVX record for Phase 4, and
   a ChaCha20 fast-key-erasure CSPRNG seeded from RDRAND/RDSEED plus TSC jitter.
 - CPU/interrupt and time book chapters plus ADR-0006 time sources.
+- Phase 3 physical memory: validated `PhysAddr`/`VirtAddr`/HHDM newtypes and a
+  bitmap frame allocator with contiguous allocation, zero-on-alloc, free
+  classification, stats, a proptest, and deferred bootloader reclamation.
+- Phase 3 virtual memory: four-level page tables with 1 GiB/2 MiB leaves and
+  splitting, a W^X-by-construction permission type, PAT cache types, an own
+  PML4 with exact section permissions, a write-combining framebuffer window,
+  guarded kernel/IST stacks, and a CR3/stack switch that abandons Limine's
+  tables.
+- Phase 3 heap: slab classes 16..2048 plus page-run large objects, a
+  `GlobalAlloc` backend that grows on demand, debug poisoning/red zones/leak
+  counters, host tests against a mock arena, and a 10 s qtest stress.
+- Phase 3 address spaces: VMA `BTreeMap` with split/merge, demand-zero pages,
+  `copy_from_user`/`copy_to_user` with SMAP and an `.ex_table` fixup returning
+  `EFAULT`, and host tests for overlap/split/merge/bounds.
+- A Memory book chapter plus ADR-0007 (W^X by construction), ADR-0008 (no
+  recursive mapping), and ADR-0009 (slab design).

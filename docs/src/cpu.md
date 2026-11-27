@@ -23,13 +23,15 @@ User data must precede user code: `SYSRET` loads `CS = STAR.SYSRET + 16` and
 
 The TSS is a 104-byte packed structure. It carries:
 
-* `RSP0`: a dedicated 32 KiB ring-0 stack for interrupts taken from ring 3.
+* `RSP0`: a 128 KiB ring-0 stack for interrupts taken from ring 3.
 * `IST1`: the 16 KiB double-fault stack.
 * `IST2`: the 16 KiB NMI stack.
 * `IST3`: the 16 KiB machine-check stack.
+* `IST4`: the 16 KiB page-fault stack, so a kernel stack overflow can still be
+  reported.
 
-Phase 2 does not own the page tables, so these stacks do not yet have guard
-pages. Phase 3 adds them when the kernel builds its own address space.
+After Phase 3 every stack lives in the kernel stack region with an unmapped
+guard page below it; the Phase 2 static arrays are gone.
 
 ## IDT and the common trap path
 
@@ -113,11 +115,12 @@ they claim interrupts.
 
 ### The MMIO window
 
-Limine's higher-half direct map covers RAM but not the MMIO holes. Phase 2
-therefore adds one 1 GiB window at physical `0xC000_0000`, mapped with 2 MiB
-pages marked present, writable, and cache-disabled. It lives in an unused PML4
-slot discovered by scanning the live top-level table. This is deliberately
-minimal: Phase 3 replaces it with properly typed, per-device mappings.
+Limine's higher-half direct map covers RAM but not necessarily the MMIO holes.
+Phase 2 added one 1 GiB cache-disabled window by scanning Limine's live PML4.
+Phase 3 replaces that with a typed mapping: the standard 4 MiB
+`0xFEC0_0000..0xFF00_0000` APIC/IOAPIC/HPET window is mapped at
+`0xffff_c000_0000_0000` with the `UC` PAT index, and any device outside it is
+mapped on demand into the same virtual area.
 
 ## Self-tests
 

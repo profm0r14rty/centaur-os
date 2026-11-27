@@ -2,24 +2,35 @@
 //!
 //! [`_start`] records the stack bounds and hands off to [`kmain`], which
 //! initialises COM1, validates and attaches Limine's framebuffer, installs the
-//! console and logger, prints the boot banner and memory map, and finally emits
-//! the `QTEST: boot ok` marker before halting.
+//! console and logger, prints the boot banner and memory map, builds the
+//! physical frame allocator, and constructs the kernel's own page tables.
 //!
-//! With the `qtest-panic` feature the kernel deliberately panics after the boot
-//! information instead, which lets `cargo xtask qtest` exercise the panic path.
+//! `kmain` then switches `CR3` and `RSP` to the new address space and never
+//! returns. [`kmain_after_switch`] continues on the new stack: it verifies the
+//! switch, rebuilds the framebuffer on its write-combining mapping, installs the
+//! GDT/IDT with guarded IST stacks, parses ACPI, brings up the APIC/timer, runs
+//! the memory self-tests, and reclaims bootloader memory.
+//!
+//! With `qtest-*` features the kernel deliberately triggers one fault at the end
+//! so `cargo xtask qtest` can verify the corresponding handler.
 
 #![no_std]
 #![no_main]
+#![feature(alloc_error_handler)]
+
+extern crate alloc;
 
 mod acpi;
 mod apic;
 mod console;
 mod cpu;
+mod extable;
 mod fb;
 mod features;
 mod gdt;
 mod idt;
 mod log;
+mod mm;
 mod mmio;
 mod panic;
 mod rand;
@@ -31,7 +42,8 @@ mod trap;
 
 use core::fmt::Write;
 
-use centaur_log::{debug, info, warn};
+use centaur_log::{info, warn};
+use limine::request::MemmapResponse;
 use limine::request::{
     ExecutableAddressRequest, FramebufferRequest, HhdmRequest, MemmapRequest, ModulesRequest,
     RsdpRequest,
@@ -40,6 +52,7 @@ use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 use crate::console::Console;
 use crate::fb::FbConsole;
+use crate::mm::paging::FramebufferMap;
 use crate::serial::SerialPort;
 
 /// Limine requests start marker; the bootloader ignores requests before it.
@@ -97,8 +110,7 @@ pub extern "C" fn _start() -> ! {
     kmain();
 }
 
-/// Main kernel routine: bring up the console and logger, report boot
-/// information, then either run the normal smoke-test exit or panic on purpose.
+/// Early boot on Limine's stack and page tables.
 fn kmain() -> ! {
     let mut serial = SerialPort::com1();
     serial.init();
@@ -108,7 +120,7 @@ fn kmain() -> ! {
         let _ = writeln!(serial, "warning: unsupported Limine base revision");
     }
 
-    let framebuffer = attach_framebuffer(&mut serial);
+    let framebuffer = attach_framebuffer(&mut serial, None);
     let mut boot_console = Console::new(serial);
     boot_console.set_fb(framebuffer);
     console::init(boot_console);
@@ -148,10 +160,56 @@ fn kmain() -> ! {
         }
     }
 
-    // A debug record is filtered out at the default Info level; it documents
-    // that the runtime filter is in effect without adding noise to the boot
-    // log.
-    debug!(target: "boot", "logger filter is Info by default");
+    // The frame allocator must exist before any page table can be built. Its
+    // accounting is also the input to the page-table map extent.
+    match MEMORY_MAP.response() {
+        Some(response) => match mm::frame::init(response, hhdm) {
+            Ok(stats) => {
+                crate::kprintln!(
+                    "QTEST: memory ok usable_frames={} usable_mib={}",
+                    stats.usable_frames,
+                    mm::frame::frames_to_mib(stats.usable_frames),
+                );
+                if !mm::frame::self_test() {
+                    warn!(target: "mm", "frame allocator self-test failed");
+                }
+            }
+            Err(error) => warn!(target: "mm", "frame allocator init failed: {:?}", error),
+        },
+        None => warn!(target: "mm", "bootloader did not provide a memory map"),
+    }
+
+    // CPU protection features must be on before the new page tables use NX and
+    // before the framebuffer alias is replaced.
+    let _ = features::init();
+
+    let Some(mapping) = build_page_tables(hhdm) else {
+        panic!("cannot build the kernel page tables");
+    };
+    crate::kprintln!(
+        "QTEST: page tables built root={:#x} stack={:#x}",
+        mapping.root.get(),
+        mapping.stack_top
+    );
+
+    // This never returns to Limine's stack or page tables.
+    crate::mm::paging::activate(mapping, kmain_after_switch);
+}
+
+/// Continue boot on the kernel's own stack and page tables.
+extern "C" fn kmain_after_switch() -> ! {
+    cpu::init_stack_bounds();
+    if !crate::mm::paging::verify_switch() {
+        panic!("CR3 switch verification failed");
+    }
+
+    // The early console rendered through Limine's HHDM alias. Rebuild it on the
+    // write-combining window now that our tables are active.
+    rebuild_framebuffer();
+
+    if !crate::mm::paging::self_test() {
+        warn!(target: "paging", "page-table API self-test failed");
+    }
 
     // Exercise the RX path without blocking: if a byte was typed into the
     // serial console during boot, report it. qtest sends no input, so this is
@@ -160,24 +218,17 @@ fn kmain() -> ! {
         info!(target: "serial", "RX: {:#04x}", byte);
     }
 
-    // CPU features, descriptor tables, and the interrupt entry path come up
-    // before any device work. Interrupts stay disabled until the timer is ready.
-    let cpu_features = features::init();
+    // The GDT/TSS need the guarded stacks allocated by the page-table builder.
     gdt::init();
     idt::init();
-    info!(target: "cpu", "GDT, TSS, and IDT loaded (256 gates)");
+    info!(
+        target: "cpu",
+        "GDT, TSS, and IDT loaded with guarded IST stacks ({} fixup entries)",
+        extable::len()
+    );
 
-    // Limine's HHDM covers RAM, not the MMIO holes below 4 GiB. Install the
-    // small fixed window used by the APIC, I/O APIC, and HPET.
-    let (exec_physical, exec_virtual) = EXECUTABLE_ADDRESS.response().map_or((0, 0), |response| {
-        (response.physical_base, response.virtual_base)
-    });
-    if !mmio::init(hhdm, exec_physical, exec_virtual) {
-        warn!(target: "mmio", "MMIO window unavailable; APIC and HPET cannot be used");
-    }
-
-    // ACPI static tables describe the APIC topology and the HPET. There is no
-    // AML interpreter; see the module documentation for that limitation.
+    // ACPI tables are reached through the HHDM, which is now our mapping.
+    let hhdm = crate::mm::frame::hhdm().map_or(0, |hhdm| hhdm.offset());
     let acpi = match RSDP.response() {
         Some(response) => acpi::init(response.address as u64, hhdm),
         None => {
@@ -197,6 +248,7 @@ fn kmain() -> ! {
         warn!(target: "boot", "no ACPI tables; APIC and timer are unavailable");
     }
 
+    let cpu_features = features::features();
     rand::init(&cpu_features);
     if rand::self_test() {
         crate::kprintln!("QTEST: rng ok");
@@ -232,6 +284,63 @@ fn kmain() -> ! {
         }
     }
 
+    if !crate::mm::stack::self_test() {
+        warn!(target: "stack", "guarded stack self-test failed");
+    }
+
+    // Everything Limine provided has now been consumed: the memory map is in the
+    // frame allocator, the framebuffer is on our window, the RSDP/ACPI data has
+    // been copied, and the kernel runs on its own stack and tables. The old
+    // bootloader stack and page tables are unreachable, so release their
+    // reclaimable regions.
+    let released = mm::frame::reclaim_bootloader();
+    let stats = mm::frame::stats();
+    info!(
+        target: "mm",
+        "post-reclaim: usable {} MiB free {} MiB allocated {} MiB ({} frames released)",
+        mm::frame::frames_to_mib(stats.usable_frames),
+        mm::frame::frames_to_mib(stats.free_frames),
+        mm::frame::frames_to_mib(stats.allocated_frames),
+        released,
+    );
+
+    // The heap needs the frame allocator and the live page tables, and it must
+    // exist before any `alloc` type (including the VMA tree) is constructed.
+    if !mm::heap::init() {
+        panic!("kernel heap initialisation failed");
+    }
+    if !mm::heap::self_test() {
+        warn!(target: "heap", "heap smoke test failed");
+    }
+    #[cfg(not(any(
+        feature = "qtest-panic",
+        feature = "qtest-double-fault",
+        feature = "qtest-stack-overflow",
+        feature = "qtest-ro-page"
+    )))]
+    {
+        if !mm::heap::stress_test(10_000) {
+            warn!(target: "heap", "heap stress test failed");
+        }
+        if !user_memory_self_test() {
+            warn!(target: "vm", "user memory self-test failed");
+        }
+    }
+
+    #[cfg(feature = "qtest-stack-overflow")]
+    {
+        crate::mm::stack::trigger_overflow();
+    }
+
+    #[cfg(feature = "qtest-ro-page")]
+    {
+        if crate::mm::paging::probe_readonly_write() {
+            crate::kprintln!("QTEST: ro page fault not taken");
+            cpu::isa_debug_exit(cpu::QTEST_RO_PAGE);
+            cpu::halt_loop();
+        }
+    }
+
     #[cfg(feature = "qtest-double-fault")]
     {
         info!(target: "qtest", "double-fault: corrupting the stack pointer");
@@ -246,25 +355,109 @@ fn kmain() -> ! {
         panic!("qtest panic-expected");
     }
 
-    #[cfg(not(any(feature = "qtest-panic", feature = "qtest-double-fault")))]
+    #[cfg(not(any(
+        feature = "qtest-panic",
+        feature = "qtest-double-fault",
+        feature = "qtest-stack-overflow",
+        feature = "qtest-ro-page"
+    )))]
     {
         // QTEST marker, then exit QEMU via isa-debug-exit with value 0x10,
         // which QEMU turns into exit code (0x10 << 1) | 1 == 33. Without the
         // device attached this write is ignored and the kernel idles.
         crate::kprintln!("QTEST: boot ok");
         cpu::isa_debug_exit(cpu::QTEST_BOOT_OK);
-        cpu::halt_loop();
     }
+
+    cpu::halt_loop();
+}
+
+/// Compute the physical extent and build the kernel address space.
+fn build_page_tables(hhdm: u64) -> Option<crate::mm::paging::BootMapping> {
+    let (executable_physical, executable_virtual) =
+        EXECUTABLE_ADDRESS.response().map_or((0, 0), |response| {
+            (response.physical_base, response.virtual_base)
+        });
+    let memmap = MEMORY_MAP.response()?;
+    let framebuffer = framebuffer_map(hhdm, memmap);
+    let mut highest = 0u64;
+    for entry in memmap.entries() {
+        use limine::memmap::{
+            MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE,
+            MEMMAP_EXECUTABLE_AND_MODULES, MEMMAP_FRAMEBUFFER, MEMMAP_USABLE,
+        };
+        // Only map physical ranges that the kernel can actually reference. The
+        // memory map may describe a reserved hole at 1 TiB; blindly mapping to
+        // the highest described address would create a terabyte of page tables.
+        if matches!(
+            entry.type_,
+            MEMMAP_USABLE
+                | MEMMAP_BOOTLOADER_RECLAIMABLE
+                | MEMMAP_EXECUTABLE_AND_MODULES
+                | MEMMAP_FRAMEBUFFER
+                | MEMMAP_ACPI_RECLAIMABLE
+                | MEMMAP_ACPI_NVS
+        ) {
+            let end = entry.base.checked_add(entry.length)?;
+            highest = highest.max(end);
+        }
+    }
+    crate::mm::paging::init(
+        hhdm,
+        executable_physical,
+        executable_virtual,
+        highest,
+        framebuffer,
+    )
+}
+
+/// Derive the framebuffer's physical range from Limine's response.
+fn framebuffer_map(hhdm: u64, memmap: &MemmapResponse) -> Option<FramebufferMap> {
+    use limine::memmap::MEMMAP_FRAMEBUFFER;
+
+    let response = FRAMEBUFFER.response()?;
+    let framebuffer = response.framebuffers().first()?;
+    if framebuffer.address().is_null() {
+        return None;
+    }
+    let virtual_address = framebuffer.address() as u64;
+    let physical = if hhdm != 0 && virtual_address >= hhdm {
+        virtual_address.checked_sub(hhdm)?
+    } else {
+        virtual_address
+    };
+    let size = framebuffer.size() as u64;
+    let end = physical.checked_add(size)?;
+    let known = memmap.entries().iter().any(|entry| {
+        entry.type_ == MEMMAP_FRAMEBUFFER
+            && entry.base <= physical
+            && entry.base + entry.length >= end
+    });
+    if !known {
+        warn!(
+            target: "paging",
+            "framebuffer {:#x}-{:#x} is not described by a MEMMAP_FRAMEBUFFER entry",
+            physical,
+            end
+        );
+    }
+    Some(FramebufferMap { physical, size })
 }
 
 /// Validate and construct the framebuffer console.
 ///
-/// Any failure is reported on serial and leaves the kernel with serial-only
-/// output; a broken framebuffer must never prevent boot.
-fn attach_framebuffer(serial: &mut SerialPort) -> Option<FbConsole> {
+/// `base` overrides Limine's virtual address (used after the switch to render
+/// through the write-combining window). Any failure is reported on serial and
+/// leaves the kernel with serial-only output; a broken framebuffer must never
+/// prevent boot.
+fn attach_framebuffer(serial: &mut SerialPort, base: Option<usize>) -> Option<FbConsole> {
     let response = FRAMEBUFFER.response()?;
     let framebuffer = response.framebuffers().first()?;
-    match FbConsole::from_limine(framebuffer) {
+    let result = match base {
+        Some(base) => FbConsole::from_limine_at(framebuffer, Some(base)),
+        None => FbConsole::from_limine(framebuffer),
+    };
+    match result {
         Ok(console) => Some(console),
         Err(error) => {
             let _ = writeln!(
@@ -277,6 +470,107 @@ fn attach_framebuffer(serial: &mut SerialPort) -> Option<FbConsole> {
             None
         }
     }
+}
+
+/// Rebuild the framebuffer console on the write-combining mapping.
+fn rebuild_framebuffer() {
+    if crate::mm::paging::framebuffer_size() == 0 {
+        return;
+    }
+    let Some(framebuffer) = attach_framebuffer_at(crate::mm::paging::FB_BASE as usize) else {
+        return;
+    };
+    console::with(|console| console.set_fb(Some(framebuffer)));
+}
+
+/// Like [`attach_framebuffer`] but without a serial fallback.
+fn attach_framebuffer_at(base: usize) -> Option<FbConsole> {
+    let response = FRAMEBUFFER.response()?;
+    let framebuffer = response.framebuffers().first()?;
+    FbConsole::from_limine_at(framebuffer, Some(base)).ok()
+}
+
+/// Exercise user address spaces, demand-zero faults, and the exception-table
+/// usercopy path.
+fn user_memory_self_test() -> bool {
+    use centaur_mm::paging::Permissions;
+    use centaur_mm::VirtAddr;
+
+    let Some(mut space) = mm::address_space::AddressSpace::new_user() else {
+        return false;
+    };
+    let base = 0x1000_0000u64;
+    let ro_page = base + 2 * centaur_mm::PAGE_SIZE;
+    let Some(base_address) = VirtAddr::try_new(base) else {
+        return false;
+    };
+    let Some(ro_address) = VirtAddr::try_new(ro_page) else {
+        return false;
+    };
+    if space
+        .map_anon(
+            base_address,
+            2 * centaur_mm::PAGE_SIZE,
+            Permissions::user_read_write(),
+        )
+        .is_err()
+    {
+        return false;
+    }
+    if space
+        .map_anon(
+            ro_address,
+            centaur_mm::PAGE_SIZE,
+            Permissions::user_read_write(),
+        )
+        .is_err()
+    {
+        return false;
+    }
+    if space
+        .protect(ro_address, centaur_mm::PAGE_SIZE, Permissions::user_read())
+        .is_err()
+    {
+        return false;
+    }
+    if !space.vmas().iter().any(|vma| vma.start == ro_page) {
+        return false;
+    }
+    if !mm::address_space::install(space) {
+        return false;
+    }
+
+    let payload = b"centaur user copy";
+    let mut passed = mm::address_space::is_installed();
+    passed &= mm::usercopy::copy_to_user(base + 16, payload).is_ok();
+    let mut buffer = [0u8; 32];
+    passed &= mm::usercopy::copy_from_user(&mut buffer[..payload.len()], base + 16).is_ok();
+    passed &= &buffer[..payload.len()] == payload.as_slice();
+    passed &= mm::address_space::with_current(|space| {
+        space.translate(VirtAddr::new_unchecked(base)).is_some()
+    })
+    .unwrap_or(false);
+
+    let mut bad = [0u8; 8];
+    passed &= mm::usercopy::copy_from_user(&mut bad, 0x10).is_err();
+    passed &= mm::usercopy::copy_to_user(ro_page, b"x").is_err();
+    passed &= mm::usercopy::copy_from_user(&mut bad, 0xFFFF_8000_0000_0000).is_err();
+    passed &= mm::address_space::with_current(|space| {
+        space
+            .unmap(VirtAddr::new_unchecked(base), centaur_mm::PAGE_SIZE)
+            .is_ok()
+    })
+    .unwrap_or(false);
+    passed &= mm::usercopy::copy_from_user(&mut bad, base).is_err();
+
+    mm::address_space::uninstall();
+    passed &= !mm::address_space::is_installed();
+    if passed {
+        crate::kprintln!("QTEST: address space ok");
+        crate::kprintln!("QTEST: demand-zero ok");
+        crate::kprintln!("QTEST: usercopy EFAULT");
+    }
+    passed
 }
 
 /// Human-readable name for a Limine memory-map entry type.

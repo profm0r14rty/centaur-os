@@ -2,9 +2,12 @@
 //!
 //! The table has all 256 gates. Assembly stubs (see `arch/isr_stubs.s`) push a
 //! uniform frame and jump to the Rust dispatcher in [`crate::trap`]. Gates for
-//! `#DF`, `NMI`, and `#MC` select the TSS IST stacks installed by
+//! `#PF`, `#DF`, `NMI`, and `#MC` select the TSS IST stacks installed by
 //! [`crate::gdt`]; the breakpoint gate is the only one reachable from ring 3 in
 //! Phase 2.
+//!
+//! `#PF` uses IST4 so a kernel stack overflow can still be reported even though
+//! the interrupted stack has no mapped page under it.
 
 use core::mem::size_of;
 
@@ -33,6 +36,7 @@ const fn ist_for(vector: u8) -> u8 {
     match vector {
         2 => 2,  // NMI -> IST2
         8 => 1,  // #DF -> IST1
+        14 => 4, // #PF -> IST4 (survives a kernel stack overflow)
         18 => 3, // #MC -> IST3
         _ => 0,
     }

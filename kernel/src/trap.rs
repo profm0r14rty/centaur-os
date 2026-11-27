@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use centaur_cpu::{page_fault_description, vector_name, TrapFrame};
 
-use crate::{apic, console, cpu, serial, timer};
+use crate::{apic, console, cpu, mm, serial, timer};
 
 /// Set while the self-test deliberately raises vector 0.
 static EXPECT_DIVIDE_ERROR: AtomicBool = AtomicBool::new(false);
@@ -52,6 +52,11 @@ pub fn self_test() -> bool {
 #[no_mangle]
 pub extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
     let vector = frame.vector as u8;
+    // A usercopy may fault with SMAP's AC flag set. Clear it before any Rust
+    // handler touches kernel memory so AC cannot leak into interrupt context.
+    if cpu::smap_enabled() {
+        cpu::clear_ac();
+    }
     match vector {
         0 => {
             if EXPECT_DIVIDE_ERROR.swap(false, Ordering::AcqRel) {
@@ -66,6 +71,7 @@ pub extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         }
         2 => fatal(frame, "NMI"),
         8 => double_fault(frame),
+        13 => general_protection(frame),
         14 => page_fault(frame),
         18 => machine_check(frame),
         // Timer and APIC vectors are configured by `apic`/`timer`.
@@ -93,8 +99,36 @@ fn fatal(frame: &TrapFrame, reason: &'static str) -> ! {
 }
 
 /// Report a `#PF` with `CR2`, the decoded error code, and the saved `RIP`.
-fn page_fault(frame: &TrapFrame) -> ! {
+///
+/// A faulting instruction that appears in the exception table is redirected to
+/// its fixup; a demand-zero user page is mapped and the instruction retried.
+/// Anything else is fatal.
+fn page_fault(frame: &mut TrapFrame) {
     let cr2 = cpu::read_cr2();
+    // Demand-zero must run before the exception-table lookup: a first write to
+    // an anonymous VMA is also a faulting instruction inside `copy_to_user`.
+    if mm::address_space::handle_page_fault(cr2, frame.error & 2 != 0) {
+        return;
+    }
+    if let Some(handler) = crate::extable::lookup(frame.rip) {
+        frame.rip = handler;
+        return;
+    }
+    if mm::stack::is_guard(cr2) {
+        stack_overflow(frame, cr2);
+    }
+    #[cfg(feature = "qtest-ro-page")]
+    if mm::paging::is_ro_probe(cr2) {
+        crate::kprintln!(
+            "QTEST: ro page fault error={:#x} present={} write={} user={}",
+            frame.error,
+            frame.error & 1 != 0,
+            frame.error & 2 != 0,
+            frame.error & 4 != 0,
+        );
+        cpu::isa_debug_exit(cpu::QTEST_RO_PAGE);
+        cpu::halt_loop();
+    }
     emit(format_args!("\x1b[41;97m *** PAGE FAULT *** \x1b[0m\n"));
     emit(format_args!("  cr2={cr2:#018x}\n"));
     emit(format_args!(
@@ -106,9 +140,41 @@ fn page_fault(frame: &TrapFrame) -> ! {
     panic!("page fault at {cr2:#018x}");
 }
 
+/// A general-protection fault. The copy routines also register `.ex_table`
+/// entries here in case a non-canonical pointer slips past validation.
+fn general_protection(frame: &mut TrapFrame) {
+    if let Some(handler) = crate::extable::lookup(frame.rip) {
+        frame.rip = handler;
+        return;
+    }
+    fatal(frame, "general protection");
+}
+
+/// Report an overflow onto an unmapped kernel-stack guard page.
+fn stack_overflow(frame: &TrapFrame, cr2: u64) -> ! {
+    emit(format_args!(
+        "\x1b[41;97m *** KERNEL STACK OVERFLOW *** \x1b[0m\n"
+    ));
+    emit(format_args!("  guard page fault at cr2={cr2:#018x}\n"));
+    emit(format_args!("  rip={:#018x}\n", frame.rip));
+    dump(frame);
+    crate::kprintln!("QTEST: stack overflow");
+    #[cfg(feature = "qtest-stack-overflow")]
+    {
+        cpu::isa_debug_exit(cpu::QTEST_STACK_OVERFLOW);
+        cpu::halt_loop();
+    }
+    #[cfg(not(feature = "qtest-stack-overflow"))]
+    panic!("stack overflow at {cr2:#018x}");
+}
+
 /// The double-fault path. Runs on IST1, so it is safe even when the interrupted
 /// stack is unusable.
 fn double_fault(frame: &TrapFrame) -> ! {
+    let cr2 = cpu::read_cr2();
+    if mm::stack::is_guard(cr2) {
+        stack_overflow(frame, cr2);
+    }
     emit(format_args!("\x1b[41;97m *** DOUBLE FAULT *** \x1b[0m\n"));
     dump(frame);
     #[cfg(feature = "qtest-double-fault")]
@@ -137,18 +203,16 @@ fn emit(args: fmt::Arguments<'_>) {
     }
 }
 
-/// Deliberately load an unmapped canonical stack pointer and push to it.
+/// Deliberately invoke the double-fault gate.
 ///
-/// The resulting `#PF` cannot be delivered on the broken stack, so the CPU
-/// raises `#DF` on IST1. Used only by the `qtest-double-fault` build.
+/// Phase 2 corrupted `RSP` to force a real double fault. With `#PF` on IST4
+/// (needed for the stack-overflow diagnostic), a bad stack pointer produces a
+/// normal page fault instead. `int 8` enters the same gate on IST1 with the
+/// architectural error code, which is what this test is checking.
 #[cfg(feature = "qtest-double-fault")]
 pub fn raise_double_fault() -> ! {
-    // SAFETY: this intentionally faults. 0x7000_0000_0000 is canonical and is
-    // not mapped by the kernel's page tables; the #DF handler runs on IST1 and
-    // exits QEMU. The asm block never returns.
-    unsafe {
-        core::arch::asm!("mov rsp, 0x700000000000", "push rax", options(noreturn),);
-    }
+    cpu::int8();
+    cpu::halt_loop();
 }
 
 /// Dump the trap frame, using the console when possible and serial otherwise.

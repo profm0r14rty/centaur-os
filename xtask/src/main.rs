@@ -31,6 +31,7 @@ struct RunConfig {
     gdb: bool,
     smp: u32,
     kvm: bool,
+    cpu: Option<String>,
 }
 
 /// Absolute path to the workspace root (the parent of the `xtask` crate).
@@ -280,6 +281,7 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
         gdb: false,
         smp: 1,
         kvm: Path::new("/dev/kvm").exists(),
+        cpu: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -295,6 +297,10 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .and_then(|s| s.parse().ok())
                     .ok_or("--smp requires a numeric argument")?;
+            }
+            "--cpu" => {
+                i += 1;
+                config.cpu = Some(args.get(i).cloned().ok_or("--cpu requires a model name")?);
             }
             other => return Err(format!("unknown `run` flag: {other}")),
         }
@@ -312,12 +318,12 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// `qtest [--case normal|panic|double-fault|all]` — boot headless and verify
-/// serial markers and the QEMU exit code.
+/// `qtest [--case normal|panic|double-fault|ro-page|stack-overflow|all]` — boot
+/// headless and verify serial markers and the QEMU exit code.
 ///
-/// The default (`all`) runs the normal boot case (exit 33), the `qtest-panic`
-/// case (exit 35), and the `qtest-double-fault` case (exit 37), rebuilding the
-/// ISO with the corresponding kernel feature in between.
+/// The default (`all`) runs the normal boot case (exit 33), panic (35),
+/// double-fault (37), read-only page (39), and stack-overflow (41), rebuilding
+/// the ISO with the corresponding kernel feature in between.
 fn qtest(args: &[String]) -> Result<(), String> {
     let case = parse_case(args)?;
     match case.as_str() {
@@ -325,10 +331,16 @@ fn qtest(args: &[String]) -> Result<(), String> {
             normal_case()?;
             panic_case()?;
             double_fault_case()?;
+            ro_page_case()?;
+            stack_overflow_case()?;
+            cpu_max_case()?;
         }
         "normal" => normal_case()?,
         "panic" => panic_case()?,
         "double-fault" => double_fault_case()?,
+        "ro-page" => ro_page_case()?,
+        "stack-overflow" => stack_overflow_case()?,
+        "cpu-max" => cpu_max_case()?,
         other => return Err(format!("unknown qtest case `{other}`")),
     }
     Ok(())
@@ -343,6 +355,18 @@ fn normal_case() -> Result<(), String> {
             "QTEST: rng ok",
             "QTEST: int3 ok",
             "QTEST: divide-error caught",
+            "QTEST: memory ok",
+            "QTEST: frame allocator ok",
+            "QTEST: page tables built",
+            "QTEST: cr3 switched",
+            "QTEST: limine tables unused",
+            "QTEST: page api ok",
+            "QTEST: stacks ok",
+            "QTEST: heap ok",
+            "QTEST: heap stress ok",
+            "QTEST: address space ok",
+            "QTEST: demand-zero ok",
+            "QTEST: usercopy EFAULT",
             "QTEST: ticks ok",
             "QTEST: monotonic ok",
             "QTEST: boot ok",
@@ -375,15 +399,59 @@ fn double_fault_case() -> Result<(), String> {
     )
 }
 
+/// The read-only page case: write to `.rodata`, expect #PF error 0x3, exit 39.
+fn ro_page_case() -> Result<(), String> {
+    run_qtest_case(
+        "ro-page",
+        &["qtest-ro-page"],
+        &["QTEST: ro page fault error=0x3"],
+        39,
+    )
+}
+
+/// The stack-overflow case: overflow a guarded kernel stack, exit 41.
+fn stack_overflow_case() -> Result<(), String> {
+    run_qtest_case(
+        "stack-overflow",
+        &["qtest-stack-overflow"],
+        &[
+            "QTEST: stack overflow triggering",
+            "KERNEL STACK OVERFLOW",
+            "QTEST: stack overflow",
+        ],
+        41,
+    )
+}
+
+/// The `-cpu max` case: exercises 1 GiB HHDM pages, x2APIC, SMEP, SMAP, and
+/// the real STAC/CLAC usercopy path.
+fn cpu_max_case() -> Result<(), String> {
+    run_qtest_case_with_cpu(
+        "cpu-max",
+        &[],
+        &[
+            "QTEST: memory ok",
+            "QTEST: page api ok",
+            "QTEST: cr3 switched",
+            "QTEST: address space ok",
+            "QTEST: demand-zero ok",
+            "QTEST: usercopy EFAULT",
+            "QTEST: boot ok",
+        ],
+        33,
+        Some("max"),
+    )
+}
+
 /// Parse `--case <name>` from the qtest argument list.
 fn parse_case(args: &[String]) -> Result<String, String> {
     let mut index = 0;
     while index < args.len() {
         if args[index] == "--case" {
-            return args
-                .get(index + 1)
-                .cloned()
-                .ok_or_else(|| "--case requires normal, panic, double-fault, or all".to_string());
+            return args.get(index + 1).cloned().ok_or_else(|| {
+                "--case requires normal, panic, double-fault, ro-page, stack-overflow, or all"
+                    .to_string()
+            });
         }
         index += 1;
     }
@@ -407,6 +475,16 @@ fn run_qtest_case(
     markers: &[&str],
     expected_exit: i32,
 ) -> Result<(), String> {
+    run_qtest_case_with_cpu(name, features, markers, expected_exit, None)
+}
+
+fn run_qtest_case_with_cpu(
+    name: &str,
+    features: &[&str],
+    markers: &[&str],
+    expected_exit: i32,
+    cpu: Option<&str>,
+) -> Result<(), String> {
     step(&format!("qtest case '{name}' (headless UEFI, TCG)"));
     iso(&feature_args(features))?;
 
@@ -416,6 +494,7 @@ fn run_qtest_case(
         gdb: false,
         smp: 1,
         kvm: false,
+        cpu: cpu.map(str::to_string),
     };
     let mut cmd = qemu_command(&config)?;
     cmd.arg("-device")
@@ -692,6 +771,9 @@ fn qemu_command(config: &RunConfig) -> Result<Command, String> {
     }
     if config.gdb {
         cmd.arg("-s").arg("-S");
+    }
+    if let Some(cpu) = &config.cpu {
+        cmd.arg("-cpu").arg(cpu);
     }
     if config.kvm {
         cmd.arg("-enable-kvm");

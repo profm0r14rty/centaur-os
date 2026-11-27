@@ -11,6 +11,7 @@ centaur-cpu = { path = "../crates/centaur-cpu" }
 centaur-font = { path = "../crates/centaur-font" }
 centaur-lock = { path = "../crates/centaur-lock" }
 centaur-log = { path = "../crates/centaur-log" }
+centaur-mm = { path = "../crates/centaur-mm" }
 centaur-rand = { path = "../crates/centaur-rand" }
 centaur-term = { path = "../crates/centaur-term" }
 centaur-time = { path = "../crates/centaur-time" }
@@ -22,6 +23,12 @@ limine = "0.6.5"
 qtest-panic = []
 # Deliberately corrupt the stack so the #DF/IST path runs (expected exit 37).
 qtest-double-fault = []
+# Write to a read-only kernel page and expect a #PF with error code 3
+# (expected exit 39).
+qtest-ro-page = []
+# Overflow a guarded kernel stack and expect the guard-page diagnostic
+# (expected exit 41).
+qtest-stack-overflow = []
 
 [lints]
 workspace = true

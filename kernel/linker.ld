@@ -23,26 +23,40 @@ SECTIONS
     . = KERNEL_BASE;
 
     .text : ALIGN(4096) {
+        __text_start = .;
         *(.text .text.*)
+        __text_end = .;
     } :text
 
     .rodata : ALIGN(4096) {
+        __rodata_start = .;
         *(.rodata .rodata.*)
+        /* Exception fixup pairs (faulting RIP, handler RIP). */
+        . = ALIGN(8);
+        __ex_table_start = .;
+        KEEP(*(.ex_table))
+        __ex_table_end = .;
+        __rodata_end = .;
     } :rodata
 
     .data : ALIGN(4096) {
+        __data_start = .;
         /* Bootloader requests. KEEP so --gc-sections never drops them, and
          * the markers must stay contiguous and first so Limine can scan them. */
         KEEP(*(.requests_start))
         KEEP(*(.requests))
         KEEP(*(.requests_end))
         *(.data .data.*)
+        __data_end = .;
     } :data
 
     .bss : ALIGN(4096) {
+        __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
+        __bss_end = .;
     } :data
+    __kernel_end = .;
 
     /DISCARD/ : {
         *(.eh_frame*)

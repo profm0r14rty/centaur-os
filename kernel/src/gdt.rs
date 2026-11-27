@@ -1,12 +1,14 @@
 //! Global Descriptor Table, Task State Segment, and exception stacks.
 //!
 //! The GDT layout is fixed by the future `SYSRET` path: user data must precede
-//! user code. The TSS supplies `RSP0` for ring-3 interrupts and three Interrupt
-//! Stack Table entries: `IST1` for `#DF`, `IST2` for `NMI`, and `IST3` for
-//! `#MC`. Each IST has a private static stack; Phase 3 adds guard pages around
-//! these stacks when the kernel owns the page tables.
+//! user code. The TSS supplies `RSP0` for ring-3 interrupts and four Interrupt
+//! Stack Table entries: `IST1` for `#DF`, `IST2` for `NMI`, `IST3` for `#MC`,
+//! and `IST4` for `#PF`. The stacks themselves come from
+//! [`crate::mm::stack`], which allocates them in a dedicated virtual region with
+//! an unmapped guard page below each one.
 //!
-//! Everything here runs once during early boot with interrupts disabled.
+//! Everything here runs once during early boot with interrupts disabled, after
+//! the kernel's own page tables are active.
 
 use core::mem::size_of;
 
@@ -15,30 +17,8 @@ use centaur_cpu::descriptor::{
     user_data_descriptor, DescriptorTablePointer, Tss, GDT_ENTRIES, TSS_SELECTOR,
 };
 
+use crate::mm::stack;
 use crate::sync::SyncUnsafeCell;
-
-/// Size of each Interrupt Stack Table stack. The double-fault handler gets a
-/// full 16 KiB; the diagnostics it prints are short.
-const IST_STACK_SIZE: usize = 16 * 1024;
-/// Size of the ring-0 stack used when an interrupt arrives from ring 3.
-const RSP0_STACK_SIZE: usize = 32 * 1024;
-
-/// A statically allocated, 16-byte-aligned stack.
-#[repr(align(16))]
-struct Stack<const N: usize>([u8; N]);
-
-/// Stack for `#DF` (IST1).
-static DF_STACK: SyncUnsafeCell<Stack<IST_STACK_SIZE>> =
-    SyncUnsafeCell::new(Stack([0; IST_STACK_SIZE]));
-/// Stack for `NMI` (IST2).
-static NMI_STACK: SyncUnsafeCell<Stack<IST_STACK_SIZE>> =
-    SyncUnsafeCell::new(Stack([0; IST_STACK_SIZE]));
-/// Stack for `#MC` (IST3).
-static MC_STACK: SyncUnsafeCell<Stack<IST_STACK_SIZE>> =
-    SyncUnsafeCell::new(Stack([0; IST_STACK_SIZE]));
-/// Ring-0 stack pointed to by `TSS.RSP0`.
-static RSP0_STACK: SyncUnsafeCell<Stack<RSP0_STACK_SIZE>> =
-    SyncUnsafeCell::new(Stack([0; RSP0_STACK_SIZE]));
 
 /// The GDT slots. The TSS descriptor occupies slots 5 and 6.
 static GDT: SyncUnsafeCell<[u64; GDT_ENTRIES]> = SyncUnsafeCell::new([0; GDT_ENTRIES]);
@@ -53,11 +33,6 @@ struct AlignedTss(Tss);
 /// The single TSS installed at [`TSS_SELECTOR`].
 static TSS: SyncUnsafeCell<AlignedTss> = SyncUnsafeCell::new(AlignedTss(Tss::new()));
 
-/// Return the top (highest address) of a static stack.
-fn stack_top<const N: usize>(stack: &'static SyncUnsafeCell<Stack<N>>) -> u64 {
-    stack.get() as u64 + N as u64
-}
-
 /// Build and load the GDT/TSS. Called once, before interrupts are enabled.
 pub fn init() {
     // SAFETY: this is the single boot-time writer of the GDT and TSS. No other
@@ -66,10 +41,11 @@ pub fn init() {
     unsafe {
         let tss = TSS.get().cast::<Tss>();
         core::ptr::write(tss, Tss::new());
-        (*tss).set_rsp0(stack_top(&RSP0_STACK));
-        (*tss).set_ist(1, stack_top(&DF_STACK));
-        (*tss).set_ist(2, stack_top(&NMI_STACK));
-        (*tss).set_ist(3, stack_top(&MC_STACK));
+        (*tss).set_rsp0(stack::boot_top());
+        (*tss).set_ist(1, stack::ist_top(1));
+        (*tss).set_ist(2, stack::ist_top(2));
+        (*tss).set_ist(3, stack::ist_top(3));
+        (*tss).set_ist(4, stack::ist_top(4));
 
         let descriptor = tss_descriptor(tss as u64, size_of::<Tss>() as u32 - 1);
         let gdt = GDT.get().cast::<u64>();

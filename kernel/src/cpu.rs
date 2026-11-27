@@ -63,6 +63,17 @@ pub fn int0() {
     }
 }
 
+/// Raise vector 8 through the installed IDT (double-fault gate).
+#[cfg(feature = "qtest-double-fault")]
+#[inline]
+pub fn int8() {
+    // SAFETY: `int 8` enters the #DF handler, which is installed and runs on
+    // IST1. Used only by the qtest build, which exits from the handler.
+    unsafe {
+        core::arch::asm!("int 8", options(nomem, nostack));
+    }
+}
+
 /// Halt forever with interrupts disabled.
 ///
 /// Used at the end of the panic path and as the final state of `kmain`.
@@ -154,6 +165,12 @@ pub const QTEST_PANIC: u8 = 0x11;
 /// QEMU exit value used after the double-fault self-test (exit code 37).
 #[cfg(feature = "qtest-double-fault")]
 pub const QTEST_DOUBLE_FAULT: u8 = 0x12;
+/// QEMU exit value after the read-only page test (exit code 39).
+#[cfg(feature = "qtest-ro-page")]
+pub const QTEST_RO_PAGE: u8 = 0x13;
+/// QEMU exit value after the stack-overflow test (exit code 41).
+#[cfg(feature = "qtest-stack-overflow")]
+pub const QTEST_STACK_OVERFLOW: u8 = 0x14;
 
 /// Execute `CPUID` with the supplied leaf and subleaf.
 pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
@@ -281,6 +298,68 @@ pub fn read_cr2() -> u64 {
         core::arch::asm!("mov {}, cr2", out(reg) value, options(nomem, nostack, preserves_flags));
     }
     value
+}
+
+/// Invalidate the TLB entry for one virtual address.
+pub fn invlpg(virtual_address: u64) {
+    // SAFETY: `invlpg` only discards a cached translation for the current CPU;
+    // it cannot fault for a canonical address.
+    unsafe {
+        core::arch::asm!("invlpg [{}]", in(reg) virtual_address, options(nostack, preserves_flags));
+    }
+}
+
+/// Flush every non-global TLB entry by reloading `CR3`.
+pub fn flush_tlb() {
+    write_cr3(read_cr3());
+}
+
+/// Read the current `RFLAGS` image.
+pub fn read_flags() -> u64 {
+    let value: u64;
+    // SAFETY: pushing and popping the flags register has no side effects beyond
+    // the stack slot the instruction itself uses.
+    unsafe {
+        core::arch::asm!("pushfq", "pop {}", out(reg) value, options(nomem, preserves_flags));
+    }
+    value
+}
+
+/// Write the `RFLAGS` image. Used to restore the caller's interrupt state.
+pub fn write_flags(value: u64) {
+    // SAFETY: the caller passes a previously captured flags image; changing IF
+    // is the documented purpose. Memory accesses must not be reordered across
+    // the restore, so `nomem` is deliberately not used.
+    unsafe {
+        core::arch::asm!("push {}", "popfq", in(reg) value, options(nostack));
+    }
+}
+
+/// Read the `IA32_PAT` MSR.
+pub fn read_pat() -> u64 {
+    rdmsr(0x277)
+}
+
+/// Whether `CR4.SMAP` is enabled.
+pub fn smap_enabled() -> bool {
+    read_cr4() & (1 << 21) != 0
+}
+
+/// Clear the alignment-check flag (`AC`), closing a SMAP bypass window.
+///
+/// The caller must only execute this when [`smap_enabled`] is true; `CLAC`
+/// raises `#UD` on CPUs without SMAP.
+pub fn clear_ac() {
+    // SAFETY: `CLAC` is available whenever CR4.SMAP is set, which the caller
+    // checks. It only clears RFLAGS.AC.
+    unsafe {
+        core::arch::asm!("clac", options(nomem, nostack));
+    }
+}
+
+/// Write the `IA32_PAT` MSR.
+pub fn write_pat(value: u64) {
+    wrmsr(0x277, value);
 }
 
 /// Read the time-stamp counter with a leading `LFENCE` for ordering.
