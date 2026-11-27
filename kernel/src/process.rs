@@ -320,8 +320,8 @@ pub fn proc_spawn(
         crate::mm::usercopy::copy_from_user(bytes, caps_ptr).map_err(|_| Error::Efault)?;
     }
 
-    let bytes = vmo.bytes();
-    spawn_child(parent, bytes, &caps)
+    let bytes = vmo.read_all();
+    spawn_child(parent, &bytes, &caps)
 }
 
 /// Create and register a child process, transferring only `initial_caps`

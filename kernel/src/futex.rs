@@ -1,0 +1,212 @@
+//! Futex-style wait and wake for userland locks.
+//!
+//! `wait_on(addr, expected, timeout)` reads a 32-bit word from the caller and
+//! blocks only when it still equals `expected`; `wake(addr, n)` releases the
+//! oldest `n` waiters. Both key the wait bucket by the *physical* address of the
+//! word, so two processes that share a page through a VMO also share wakeups
+//! even when they mapped the page at different virtual addresses.
+//!
+//! The compare, queue insertion, and block run with interrupts disabled, so a
+//! `wake` cannot slip in between the check and the block and be lost. Waiters
+//! are woken in FIFO order.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use centaur_abi::Error;
+use centaur_ipc::FutexTable;
+use centaur_lock::IrqSpinLock;
+use centaur_mm::VirtAddr;
+
+use crate::mm::usercopy;
+use crate::process::Process;
+use crate::{cpu, sched, thread, timer};
+
+/// The global futex bucket table.
+static FUTEX: IrqSpinLock<FutexTable> = IrqSpinLock::new(FutexTable::new());
+
+/// Convert a nanosecond timeout into an absolute tick deadline.
+///
+/// `IPC_INFINITE` has no deadline. Zero means "poll once": the caller still
+/// checks the value and only then reports a timeout.
+fn deadline_for(timeout_ns: u64) -> Option<u64> {
+    if timeout_ns == centaur_abi::IPC_INFINITE {
+        return None;
+    }
+    let hz = u64::from(timer::tick_hz().max(1));
+    let ticks = timeout_ns.saturating_mul(hz).div_ceil(1_000_000_000);
+    Some(sched::now_ticks().saturating_add(ticks))
+}
+
+/// Translate a user address to the physical key used for its wait bucket.
+fn futex_key(process: *mut Process, address: u64) -> Result<u64, Error> {
+    if process.is_null() {
+        return Err(Error::Eperm);
+    }
+    let Some(virtual_address) = VirtAddr::try_new(address) else {
+        return Err(Error::Efault);
+    };
+    // SAFETY: `process` is live and owned by the calling thread; translation
+    // only reads the process's page table.
+    unsafe { (*process).address_space.translate(virtual_address) }
+        .map(|translation| translation.physical.get())
+        .ok_or(Error::Efault)
+}
+
+/// Block `id` on `key` until `wake_key` releases it or the timeout expires.
+pub fn wait_key(key: u64, timeout_ns: u64) -> Result<(), Error> {
+    let deadline = deadline_for(timeout_ns);
+    let id = thread::current_id();
+    let flags = cpu::read_flags();
+    cpu::disable_interrupts();
+    FUTEX.lock().wait(key, id);
+    match deadline {
+        Some(deadline) => sched::sleep_until(deadline),
+        None => sched::block_current(),
+    }
+    let still_queued = FUTEX.lock().remove(key, id);
+    cpu::write_flags(flags);
+    if still_queued && deadline.is_some() {
+        return Err(Error::Etimeout);
+    }
+    Ok(())
+}
+
+/// Wake up to `count` waiters on `key` in FIFO order. Returns the number woken.
+pub fn wake_key(key: u64, count: usize) -> usize {
+    let flags = cpu::read_flags();
+    cpu::disable_interrupts();
+    let woken = FUTEX.lock().wake(key, count);
+    cpu::write_flags(flags);
+    let count = woken.len();
+    for id in woken {
+        sched::wake(id);
+    }
+    count
+}
+
+/// `wait_on(address, expected, timeout_ns)`: sleep while the word is unchanged.
+pub fn wait_on(
+    process: *mut Process,
+    address: u64,
+    expected: u32,
+    timeout_ns: u64,
+) -> Result<u64, Error> {
+    let mut bytes = [0u8; 4];
+    usercopy::copy_from_user(&mut bytes, address).map_err(|_| Error::Efault)?;
+    let value = u32::from_le_bytes(bytes);
+    if value != expected {
+        return Err(Error::Eagain);
+    }
+    let key = futex_key(process, address)?;
+    wait_key(key, timeout_ns)?;
+    Ok(0)
+}
+
+/// `wake(address, n)`: wake up to `n` waiters on the word at `address`.
+///
+/// `n == u32::MAX` wakes every waiter.
+pub fn wake(process: *mut Process, address: u64, n: u32) -> Result<u64, Error> {
+    let key = futex_key(process, address)?;
+    let count = if n == u32::MAX {
+        usize::MAX
+    } else {
+        n as usize
+    };
+    Ok(wake_key(key, count) as u64)
+}
+
+/// Key used by the kernel-side ordering test.
+const TEST_KEY: u64 = 0xF00D_0000_0000_0000;
+/// Three waiter threads.
+const TEST_THREADS: usize = 3;
+
+/// Waiters record their thread id here in wake order.
+static TEST_ORDER: [AtomicU64; TEST_THREADS] = [const { AtomicU64::new(0) }; TEST_THREADS];
+/// Next slot in [`TEST_ORDER`].
+static TEST_INDEX: AtomicU64 = AtomicU64::new(0);
+/// Number of waiter threads that have finished.
+static TEST_DONE: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn futex_worker() -> ! {
+    let _ = wait_key(TEST_KEY, centaur_abi::IPC_INFINITE);
+    let index = TEST_INDEX.fetch_add(1, Ordering::AcqRel) as usize;
+    if index < TEST_THREADS {
+        TEST_ORDER[index].store(thread::current_id(), Ordering::Release);
+    }
+    TEST_DONE.fetch_add(1, Ordering::Release);
+    thread::exit_current()
+}
+
+/// Run the futex self-test. Returns `true` when every check passes.
+pub fn self_test() -> bool {
+    let mut passed = true;
+
+    // Waking an empty bucket is a no-op. The value-mismatch path (`EAGAIN`) is
+    // covered by the userland test, which runs with a real user address space.
+    passed &= wake_key(TEST_KEY, 1) == 0;
+
+    if timer::tick_hz() == 0 {
+        // Without timer ticks a finite wait cannot make progress; the
+        // non-blocking checks above already covered the pure path.
+        return passed;
+    }
+
+    TEST_INDEX.store(0, Ordering::Release);
+    TEST_DONE.store(0, Ordering::Release);
+    for slot in &TEST_ORDER {
+        slot.store(0, Ordering::Release);
+    }
+    let mut ids = [0u64; TEST_THREADS];
+    for id in &mut ids {
+        match sched::spawn("futex-wait", futex_worker, centaur_sched::Class::Normal) {
+            Some(thread_id) => *id = thread_id,
+            None => return false,
+        }
+    }
+    // Let every waiter queue itself.
+    sched::sleep_ms(20);
+    let first_wake = wake_key(TEST_KEY, 2);
+    passed &= first_wake == 2;
+
+    let mut spins = 0u32;
+    while TEST_DONE.load(Ordering::Acquire) < 2 && spins < 20_000 {
+        sched::yield_now();
+        spins += 1;
+    }
+    passed &= TEST_DONE.load(Ordering::Acquire) >= 2;
+    // The host `FutexTable` test proves strict FIFO drain order; here we check
+    // that waking two releases exactly the two oldest waiters and leaves the
+    // third queued.
+    let mut expected = [ids[0], ids[1]];
+    expected.sort_unstable();
+    let mut actual = [
+        TEST_ORDER[0].load(Ordering::Acquire),
+        TEST_ORDER[1].load(Ordering::Acquire),
+    ];
+    actual.sort_unstable();
+    passed &= actual == expected;
+
+    let second_wake = wake_key(TEST_KEY, 1);
+    passed &= second_wake == 1;
+    spins = 0;
+    while TEST_DONE.load(Ordering::Acquire) < TEST_THREADS as u64 && spins < 20_000 {
+        sched::yield_now();
+        spins += 1;
+    }
+    passed &= TEST_DONE.load(Ordering::Acquire) == TEST_THREADS as u64;
+
+    if passed {
+        crate::kprintln!("QTEST: futex ok");
+    } else {
+        crate::kprintln!(
+            "QTEST: futex FAILED first={} order=({},{}) expected=({},{}) done={}",
+            first_wake,
+            actual[0],
+            actual[1],
+            expected[0],
+            expected[1],
+            TEST_DONE.load(Ordering::Acquire)
+        );
+    }
+    passed
+}

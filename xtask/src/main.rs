@@ -222,7 +222,8 @@ fn check() -> Result<(), String> {
     Ok(())
 }
 
-/// `loom` — model-check `centaur-lock`'s ticket protocol on the host.
+/// `loom` — model-check `centaur-lock`'s ticket protocol and `centaur-ring`'s
+/// SPSC publisher on the host.
 fn loom() -> Result<(), String> {
     step("loom (centaur-lock)");
     let status = Command::new("cargo")
@@ -231,10 +232,21 @@ fn loom() -> Result<(), String> {
         .current_dir(root())
         .status()
         .map_err(|e| format!("failed to run loom tests: {e}"))?;
+    if !status.success() {
+        return Err(format!("loom tests exited with status {status}"));
+    }
+
+    step("loom (centaur-ring)");
+    let status = Command::new("cargo")
+        .args(["test", "-p", "centaur-ring", "--lib", "loom"])
+        .env("RUSTFLAGS", "--cfg loom")
+        .current_dir(root())
+        .status()
+        .map_err(|e| format!("failed to run ring loom tests: {e}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("loom tests exited with status {status}"))
+        Err(format!("ring loom tests exited with status {status}"))
     }
 }
 
@@ -474,10 +486,22 @@ fn normal_case() -> Result<(), String> {
             "QTEST: lifecycle ok",
             "QTEST: cap ok",
             "QTEST: syscall ok",
+            "QTEST: channel ok",
+            "QTEST: channel transfer ok",
+            "QTEST: channel close ok",
+            "QTEST: signal ok",
+            "QTEST: futex ok",
+            "QTEST: ring ok",
+            "QTEST: ring malformed ok",
+            "QTEST: ring overflow ok",
+            "QTEST: ring register ok",
+            "QTEST: wait_many ok",
+            "QTEST: bench sync=",
             "QTEST: initramfs ok",
             "QTEST: vfs ok",
             "hello from userland",
             "QTEST: initramfs read ok bytes=20",
+            "QTEST: ipc ok",
             "exited with status 0",
             "QTEST: boot ok",
         ],

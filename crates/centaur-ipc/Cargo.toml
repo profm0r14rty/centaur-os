@@ -1,0 +1,12 @@
+[package]
+name = "centaur-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure IPC policy: bounded message queues and futex wait tables"
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

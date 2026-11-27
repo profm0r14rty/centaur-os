@@ -63,7 +63,7 @@ unsafe fn syscall(number: u64, args: [u64; 6]) -> u64 {
 /// System-call wrappers.
 pub mod sys {
     use super::{syscall, Syscall};
-    use centaur_abi::{FileStat, Timespec};
+    use centaur_abi::{ChannelHandle, FileStat, RingBuffer, RingSetup, Timespec};
 
     /// Write `bytes` to the kernel debug console. Returns the byte count or a
     /// negative errno.
@@ -254,6 +254,279 @@ pub mod sys {
             syscall(
                 Syscall::SnapshotDelete.number(),
                 [root, name.as_ptr() as u64, name.len() as u64, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Query a handle's object kind and rights.
+    ///
+    /// The kind is in the low 32 bits and the rights mask in the high 32 bits.
+    pub fn cap_info(handle: u64) -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe { syscall(Syscall::CapInfo.number(), [handle, 0, 0, 0, 0, 0]) as i64 }
+    }
+
+    /// Drop a capability handle.
+    pub fn cap_drop(handle: u64) -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe { syscall(Syscall::CapDrop.number(), [handle, 0, 0, 0, 0, 0]) as i64 }
+    }
+
+    /// Create a channel and fill `handles` with its two endpoint handles.
+    pub fn channel_create(handles: &mut [u64; 2]) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel writes exactly two
+        // `u64` handles into the provided array.
+        unsafe {
+            syscall(
+                Syscall::ChannelCreate.number(),
+                [handles.as_mut_ptr() as u64, 0, 0, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Send a message on a channel endpoint.
+    pub fn channel_send(handle: u64, data: &[u8], handles: &[ChannelHandle], flags: u32) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel validates both
+        // buffers and their lengths.
+        unsafe {
+            syscall(
+                Syscall::ChannelSend.number(),
+                [
+                    handle,
+                    data.as_ptr() as u64,
+                    data.len() as u64,
+                    handles.as_ptr() as u64,
+                    handles.len() as u64,
+                    flags as u64,
+                ],
+            ) as i64
+        }
+    }
+
+    /// Receive a message from a channel endpoint.
+    pub fn channel_recv(handle: u64, data: &mut [u8], handles: &mut [u64], flags: u32) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel bounds both copies
+        // by the provided lengths.
+        unsafe {
+            syscall(
+                Syscall::ChannelRecv.number(),
+                [
+                    handle,
+                    data.as_mut_ptr() as u64,
+                    data.len() as u64,
+                    handles.as_mut_ptr() as u64,
+                    handles.len() as u64,
+                    flags as u64,
+                ],
+            ) as i64
+        }
+    }
+
+    /// Create a manual-reset signal/event object.
+    pub fn signal_create() -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe { syscall(Syscall::SignalCreate.number(), [0; 6]) as i64 }
+    }
+
+    /// Set a signal and wake every waiter.
+    pub fn signal_set(handle: u64) -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe { syscall(Syscall::SignalSet.number(), [handle, 0, 0, 0, 0, 0]) as i64 }
+    }
+
+    /// Clear a signal.
+    pub fn signal_clear(handle: u64) -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe { syscall(Syscall::SignalClear.number(), [handle, 0, 0, 0, 0, 0]) as i64 }
+    }
+
+    /// Wait for a signal to be set, or until `timeout_ns` elapses.
+    pub fn signal_wait(handle: u64, timeout_ns: u64) -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe {
+            syscall(
+                Syscall::SignalWait.number(),
+                [handle, timeout_ns, 0, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Futex-style wait while `*address == expected`.
+    pub fn wait_on(address: *const u32, expected: u32, timeout_ns: u64) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel validates the pointer.
+        unsafe {
+            syscall(
+                Syscall::WaitOn.number(),
+                [address as u64, expected as u64, timeout_ns, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Futex-style wake of up to `n` waiters on `address`.
+    pub fn wake(address: *const u32, n: u32) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel validates the pointer.
+        unsafe {
+            syscall(
+                Syscall::Wake.number(),
+                [address as u64, n as u64, 0, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Create a zeroed VMO of `size` bytes.
+    pub fn vmo_create(size: u64, flags: u32) -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe {
+            syscall(
+                Syscall::VmoCreate.number(),
+                [size, flags as u64, 0, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Map a VMO range into the calling process at `address`.
+    pub fn vmo_map(handle: u64, address: u64, offset: u64, length: u64, prot: u32) -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe {
+            syscall(
+                Syscall::VmoMap.number(),
+                [handle, address, offset, length, prot as u64, 0],
+            ) as i64
+        }
+    }
+
+    /// Unmap a VMO range from the calling process.
+    pub fn vmo_unmap(handle: u64, address: u64, length: u64) -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe {
+            syscall(
+                Syscall::VmoUnmap.number(),
+                [handle, address, length, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Copy bytes out of a VMO.
+    pub fn vmo_read(handle: u64, offset: u64, buffer: &mut [u8]) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel bounds the copy.
+        unsafe {
+            syscall(
+                Syscall::VmoRead.number(),
+                [
+                    handle,
+                    offset,
+                    buffer.as_mut_ptr() as u64,
+                    buffer.len() as u64,
+                    0,
+                    0,
+                ],
+            ) as i64
+        }
+    }
+
+    /// Copy bytes into a VMO.
+    pub fn vmo_write(handle: u64, offset: u64, data: &[u8]) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel bounds the copy.
+        unsafe {
+            syscall(
+                Syscall::VmoWrite.number(),
+                [
+                    handle,
+                    offset,
+                    data.as_ptr() as u64,
+                    data.len() as u64,
+                    0,
+                    0,
+                ],
+            ) as i64
+        }
+    }
+
+    /// Create a submission/completion ring and receive its mapping.
+    pub fn ring_setup(sq_entries: u32, cq_entries: u32, setup: &mut RingSetup) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel writes exactly one
+        // `RingSetup` into the provided object.
+        unsafe {
+            syscall(
+                Syscall::RingSetup.number(),
+                [
+                    sq_entries as u64,
+                    cq_entries as u64,
+                    0,
+                    setup as *mut RingSetup as u64,
+                    0,
+                    0,
+                ],
+            ) as i64
+        }
+    }
+
+    /// Submit SQEs and wait for at least `min_complete` completions.
+    pub fn ring_enter(handle: u64, to_submit: u64, min_complete: u64, flags: u64) -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe {
+            syscall(
+                Syscall::RingEnter.number(),
+                [handle, to_submit, min_complete, flags, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Register pinned user buffers with a ring.
+    pub fn ring_register(handle: u64, buffers: &[RingBuffer]) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel validates every
+        // descriptor and copies the array once.
+        unsafe {
+            syscall(
+                Syscall::RingRegister.number(),
+                [
+                    handle,
+                    buffers.as_ptr() as u64,
+                    buffers.len() as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            ) as i64
+        }
+    }
+
+    /// The synchronous no-op used by the benchmark baseline.
+    pub fn nop() -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe { syscall(Syscall::Nop.number(), [0; 6]) as i64 }
+    }
+
+    /// Create a thread in the current process at `entry`.
+    pub fn thread_create(entry: extern "C" fn()) -> i64 {
+        // SAFETY: the syscall is safe to issue; `entry` is a function in this
+        // process's address space.
+        unsafe {
+            syscall(
+                Syscall::ThreadCreate.number(),
+                [entry as *const () as u64, 0, 0, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Wait until one of `handles` is ready.
+    ///
+    /// `mask` selects handles by bit; zero means every handle. Returns the
+    /// index of the ready handle or a negative errno.
+    pub fn wait_many(handles: &[u64], mask: u64, timeout_ns: u64) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel bounds the copy by
+        // the handle count.
+        unsafe {
+            syscall(
+                Syscall::WaitMany.number(),
+                [
+                    handles.as_ptr() as u64,
+                    handles.len() as u64,
+                    mask,
+                    timeout_ns,
+                    0,
+                    0,
+                ],
             ) as i64
         }
     }

@@ -16,7 +16,7 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 8;
 
 /// System-call numbers.
 ///
@@ -72,6 +72,44 @@ pub enum Syscall {
     SnapshotRollback = 21,
     /// Delete a CentaurFS snapshot.
     SnapshotDelete = 22,
+    /// Create a bidirectional channel and write both endpoint handles.
+    ChannelCreate = 23,
+    /// Send a message (payload plus up to eight handles) on a channel end.
+    ChannelSend = 24,
+    /// Receive a message from a channel end.
+    ChannelRecv = 25,
+    /// Create a manual-reset signal/event object.
+    SignalCreate = 26,
+    /// Set a signal and wake every waiter.
+    SignalSet = 27,
+    /// Clear a signal.
+    SignalClear = 28,
+    /// Wait until a signal is set or the timeout expires.
+    SignalWait = 29,
+    /// Futex-style wait on a user address with an expected value.
+    WaitOn = 30,
+    /// Futex-style wake of up to `n` waiters on a user address.
+    Wake = 31,
+    /// Create a virtual memory object of the requested byte size.
+    VmoCreate = 32,
+    /// Map a VMO range into the calling process.
+    VmoMap = 33,
+    /// Unmap a VMO range from the calling process.
+    VmoUnmap = 34,
+    /// Copy bytes out of a VMO.
+    VmoRead = 35,
+    /// Copy bytes into a VMO.
+    VmoWrite = 36,
+    /// Create a submission/completion ring and map it into the caller.
+    RingSetup = 37,
+    /// Submit SQEs and optionally wait for completions.
+    RingEnter = 38,
+    /// Register pinned user buffers with a ring.
+    RingRegister = 39,
+    /// A no-op used as the synchronous syscall benchmark baseline.
+    Nop = 40,
+    /// Wait until one of several objects is ready.
+    WaitMany = 41,
 }
 
 impl Syscall {
@@ -101,6 +139,25 @@ impl Syscall {
             20 => Some(Self::SnapshotList),
             21 => Some(Self::SnapshotRollback),
             22 => Some(Self::SnapshotDelete),
+            23 => Some(Self::ChannelCreate),
+            24 => Some(Self::ChannelSend),
+            25 => Some(Self::ChannelRecv),
+            26 => Some(Self::SignalCreate),
+            27 => Some(Self::SignalSet),
+            28 => Some(Self::SignalClear),
+            29 => Some(Self::SignalWait),
+            30 => Some(Self::WaitOn),
+            31 => Some(Self::Wake),
+            32 => Some(Self::VmoCreate),
+            33 => Some(Self::VmoMap),
+            34 => Some(Self::VmoUnmap),
+            35 => Some(Self::VmoRead),
+            36 => Some(Self::VmoWrite),
+            37 => Some(Self::RingSetup),
+            38 => Some(Self::RingEnter),
+            39 => Some(Self::RingRegister),
+            40 => Some(Self::Nop),
+            41 => Some(Self::WaitMany),
             _ => None,
         }
     }
@@ -156,6 +213,8 @@ pub enum Error {
     Enospc = 28,
     /// Read-only filesystem.
     Erofs = 30,
+    /// Broken pipe: the peer end of the channel is closed.
+    Epipe = 32,
     /// Result too large for the buffer.
     Erange = 34,
     /// Resource deadlock avoided.
@@ -166,8 +225,12 @@ pub enum Error {
     Enosys = 38,
     /// Directory not empty.
     Enotempty = 39,
+    /// Value too large for the data type.
+    Eoverflow = 75,
     /// Operation not supported.
     Enotsup = 95,
+    /// Timed out.
+    Etimeout = 110,
 }
 
 impl Error {
@@ -203,12 +266,15 @@ impl Error {
             22 => Some(Self::Einval),
             28 => Some(Self::Enospc),
             30 => Some(Self::Erofs),
+            32 => Some(Self::Epipe),
             34 => Some(Self::Erange),
             35 => Some(Self::Edeadlk),
             36 => Some(Self::Enametoolong),
             38 => Some(Self::Enosys),
             39 => Some(Self::Enotempty),
+            75 => Some(Self::Eoverflow),
             95 => Some(Self::Enotsup),
+            110 => Some(Self::Etimeout),
             _ => None,
         }
     }
@@ -309,6 +375,80 @@ pub const RIGHT_DUP: u64 = 1 << 3;
 /// Capability right: transfer to a child (`centaur_cap::Rights::TRANSFER`).
 pub const RIGHT_TRANSFER: u64 = 1 << 4;
 
+/// Channel message flag: return `EAGAIN` instead of blocking.
+pub const CHANNEL_NONBLOCK: u32 = 1;
+/// Maximum payload bytes in one channel message.
+pub const CHANNEL_MAX_BYTES: u64 = 4096;
+/// Maximum handles transferred by one channel message.
+pub const CHANNEL_MAX_HANDLES: u64 = 8;
+
+/// VMO mapping permission: read.
+pub const VMO_PROT_READ: u32 = 1 << 0;
+/// VMO mapping permission: write.
+pub const VMO_PROT_WRITE: u32 = 1 << 1;
+
+/// A timeout of `u64::MAX` nanoseconds means "wait forever".
+pub const IPC_INFINITE: u64 = u64::MAX;
+
+/// Largest submission queue accepted by `ring_setup`.
+pub const RING_MAX_SQ_ENTRIES: u32 = 4096;
+/// Largest completion queue accepted by `ring_setup`.
+pub const RING_MAX_CQ_ENTRIES: u32 = 16384;
+/// `buf_index` value meaning "use the SQE's address and length".
+pub const RING_BUFFER_NONE: u16 = u16::MAX;
+
+/// Ring opcode: no-op.
+pub const RING_OP_NOP: u8 = 0;
+/// Ring opcode: read from a file or VMO.
+pub const RING_OP_READ: u8 = 1;
+/// Ring opcode: write to a file or VMO.
+pub const RING_OP_WRITE: u8 = 2;
+/// Ring opcode: send a channel message.
+pub const RING_OP_CHANNEL_SEND: u8 = 3;
+/// Ring opcode: receive a channel message.
+pub const RING_OP_CHANNEL_RECV: u8 = 4;
+/// Ring opcode: sleep for `offset` nanoseconds.
+pub const RING_OP_TIMEOUT: u8 = 5;
+/// Ring opcode: futex wait.
+pub const RING_OP_FUTEX_WAIT: u8 = 6;
+/// Ring opcode: wait for a signal.
+pub const RING_OP_WAIT_SIGNAL: u8 = 7;
+
+/// The setup record written by `ring_setup`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RingSetup {
+    /// Ring capability handle.
+    pub handle: u64,
+    /// User virtual base of the mapping.
+    pub base: u64,
+    /// Submission queue entries (power of two).
+    pub sq_entries: u32,
+    /// Completion queue entries (power of two).
+    pub cq_entries: u32,
+    /// Byte offset of the submission queue from `base`.
+    pub sq_offset: u32,
+    /// Byte offset of the completion queue from `base`.
+    pub cq_offset: u32,
+    /// Byte offset of the header from `base` (zero today).
+    pub header_offset: u32,
+    /// Reserved flags (zero today).
+    pub flags: u32,
+}
+
+/// One registered buffer descriptor for `ring_register`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RingBuffer {
+    /// Page-aligned user address.
+    pub addr: u64,
+    /// Length in bytes (page-aligned).
+    pub len: u64,
+}
+
+/// Maximum handles accepted by `wait_many`.
+pub const WAIT_MANY_MAX: usize = 16;
+
 /// Seek origin: the start of the file.
 pub const SEEK_SET: u32 = 0;
 /// Seek origin: the current file offset.
@@ -350,6 +490,20 @@ pub struct DirEntryHeader {
     pub name_len: u32,
 }
 
+/// One handle moved by [`Syscall::ChannelSend`].
+///
+/// `handle` names a handle in the sender's table. The kernel requires the
+/// `TRANSFER` right, removes the handle from the sender, and gives the receiver
+/// a handle attenuated to `rights`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelHandle {
+    /// Handle in the sender's table.
+    pub handle: u64,
+    /// Rights mask for the receiver's handle.
+    pub rights: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{decode_ret, Error, Syscall, ABI_VERSION};
@@ -361,11 +515,11 @@ mod tests {
 
     #[test]
     fn syscall_numbers_round_trip() {
-        for number in 0..=22u64 {
+        for number in 0..=41u64 {
             let syscall = Syscall::from_u64(number).expect("known syscall");
             assert_eq!(syscall.number(), number);
         }
-        assert_eq!(Syscall::from_u64(23), None);
+        assert_eq!(Syscall::from_u64(42), None);
         assert_eq!(Syscall::from_u64(u64::MAX), None);
     }
 
@@ -377,8 +531,12 @@ mod tests {
         assert_eq!(Error::Enotdir.to_ret(), -20);
         assert_eq!(Error::Enametoolong.to_ret(), -36);
         assert_eq!(Error::Enotempty.to_ret(), -39);
+        assert_eq!(Error::Epipe.to_ret(), -32);
+        assert_eq!(Error::Etimeout.to_ret(), -110);
         assert_eq!(Error::from_errno(38), Some(Error::Enosys));
         assert_eq!(Error::from_errno(20), Some(Error::Enotdir));
+        assert_eq!(Error::from_errno(32), Some(Error::Epipe));
+        assert_eq!(Error::from_errno(110), Some(Error::Etimeout));
         assert_eq!(Error::from_errno(0), None);
     }
 
@@ -386,6 +544,9 @@ mod tests {
     fn filesystem_structs_have_stable_layouts() {
         assert_eq!(core::mem::size_of::<super::FileStat>(), 24);
         assert_eq!(core::mem::size_of::<super::DirEntryHeader>(), 16);
+        assert_eq!(core::mem::size_of::<super::ChannelHandle>(), 16);
+        assert_eq!(core::mem::size_of::<super::RingSetup>(), 40);
+        assert_eq!(core::mem::size_of::<super::RingBuffer>(), 16);
         assert_eq!(super::BOOTSTRAP_ROOT_HANDLE, 0);
     }
 

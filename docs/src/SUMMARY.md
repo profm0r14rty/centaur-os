@@ -11,6 +11,7 @@
 - [Locking rules](./locking.md)
 - [System calls and ABI](./syscalls.md)
 - [Capabilities](./capabilities.md)
+- [IPC and shared memory](./ipc.md)
 - [Filesystems](./filesystems.md)
 - [CentaurFS](./centaurfs.md)
 - [Driver model](./drivers.md)

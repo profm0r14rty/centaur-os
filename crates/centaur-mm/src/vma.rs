@@ -103,6 +103,8 @@ pub enum VmError {
     NotMapped,
     /// Changing permissions would produce a writable+executable mapping.
     WriteExecute,
+    /// The range is pinned (for example by a registered ring buffer).
+    Busy,
 }
 
 /// A sorted collection of VMAs.

@@ -1,0 +1,13 @@
+[package]
+name = "centaur-ring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Submission/completion ring layout, codecs, and ordering model"
+
+[dev-dependencies]
+loom = "0.7"
+proptest = "1"
+
+[lints]
+workspace = true

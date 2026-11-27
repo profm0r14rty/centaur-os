@@ -25,9 +25,11 @@ pub fn hlt() {
 #[inline]
 pub fn disable_interrupts() {
     // SAFETY: `cli` is the documented instruction for masking interrupts; it
-    // only changes the current CPU's interrupt flag.
+    // only changes the current CPU's interrupt flag. `nomem` is deliberately
+    // omitted so the compiler cannot move shared-memory accesses across the
+    // flag change (the wait/queue pattern relies on that ordering).
     unsafe {
-        core::arch::asm!("cli", options(nomem, nostack));
+        core::arch::asm!("cli", options(nostack));
     }
 }
 
@@ -35,9 +37,10 @@ pub fn disable_interrupts() {
 #[inline]
 pub fn enable_interrupts() {
     // SAFETY: the IDT is installed before this is called; `sti` only changes
-    // the current CPU's interrupt flag.
+    // the current CPU's interrupt flag. As with `cli`, this is a compiler
+    // barrier for shared-memory accesses.
     unsafe {
-        core::arch::asm!("sti", options(nomem, nostack));
+        core::arch::asm!("sti", options(nostack));
     }
 }
 

@@ -9,6 +9,9 @@
 //! kernel tables and destroys the space. There is exactly one CPU and no TLB
 //! shootdown in Phase 3.
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
 use centaur_lock::IrqSpinLock;
 use centaur_log::{info, warn};
 use centaur_mm::paging::{PageTable, Permissions, Translation};
@@ -17,13 +20,23 @@ use centaur_mm::{PhysAddr, VirtAddr, VmError, Vma, VmaKind, VmaTree, PAGE_SIZE};
 use crate::cpu;
 use crate::mm::frame;
 use crate::mm::paging::{self, KernelFrames};
+use crate::vmo::Vmo;
 
-use alloc::vec::Vec;
+/// One VMO mapping that keeps the object (and its frames) alive until the
+/// address space is destroyed or the exact range is unmapped.
+struct VmoPin {
+    start: u64,
+    end: u64,
+    /// Ownership pin: the field is only read by `Drop`.
+    _vmo: Arc<Vmo>,
+}
 
 /// A user address space.
 pub struct AddressSpace {
     table: PageTable<KernelFrames>,
     vmas: VmaTree,
+    vmo_pins: Vec<VmoPin>,
+    pins: Vec<(u64, u64)>,
 }
 
 impl AddressSpace {
@@ -33,6 +46,8 @@ impl AddressSpace {
         Some(Self {
             table,
             vmas: VmaTree::new(centaur_mm::Space::User),
+            vmo_pins: Vec::new(),
+            pins: Vec::new(),
         })
     }
 
@@ -73,7 +88,6 @@ impl AddressSpace {
     }
 
     /// Record and eagerly map a physically backed range.
-    #[allow(dead_code)] // used by the syscall/mmap work in Phase 4
     pub fn map_phys(
         &mut self,
         start: VirtAddr,
@@ -111,9 +125,94 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Record and eagerly map a range backed by `vmo`.
+    ///
+    /// The pin keeps the VMO (and its physical frames) alive even if userland
+    /// drops the capability handle while the mapping still exists.
+    pub fn map_vmo(
+        &mut self,
+        start: VirtAddr,
+        physical: PhysAddr,
+        length: u64,
+        permissions: Permissions,
+        vmo: Arc<Vmo>,
+    ) -> Result<(), VmError> {
+        self.map_phys(start, physical, length, permissions)?;
+        let end = start
+            .get()
+            .checked_add(length)
+            .ok_or(VmError::InvalidRange)?;
+        self.vmo_pins.push(VmoPin {
+            start: start.get(),
+            end,
+            _vmo: vmo,
+        });
+        Ok(())
+    }
+
+    /// Pin a mapped range so it can never be unmapped while registered.
+    ///
+    /// Every page must already be mapped. Returns [`VmError::Busy`] when any
+    /// part of the range is already pinned.
+    pub fn pin_range(&mut self, start: VirtAddr, length: u64) -> Result<(), VmError> {
+        if length == 0
+            || !start.get().is_multiple_of(PAGE_SIZE)
+            || !length.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(VmError::InvalidRange);
+        }
+        let end = start
+            .get()
+            .checked_add(length)
+            .ok_or(VmError::InvalidRange)?;
+        if end > centaur_mm::USER_SPACE_END {
+            return Err(VmError::InvalidRange);
+        }
+        for page in 0..length / PAGE_SIZE {
+            let address = start.get() + page * PAGE_SIZE;
+            if self.vmas.find(address).is_none() {
+                return Err(VmError::NotMapped);
+            }
+        }
+        if self
+            .pins
+            .iter()
+            .any(|&(pin_start, pin_end)| pin_start < end && start.get() < pin_end)
+        {
+            return Err(VmError::Busy);
+        }
+        self.pins.push((start.get(), end));
+        Ok(())
+    }
+
+    /// Remove a registration pin. Unknown ranges are ignored.
+    pub fn unpin_range(&mut self, start: u64, length: u64) {
+        let Some(end) = start.checked_add(length) else {
+            return;
+        };
+        self.pins
+            .retain(|&(pin_start, pin_end)| !(pin_start >= start && pin_end <= end));
+    }
+
     /// Remove a range, unmapping its pages and freeing anonymous frames.
     pub fn unmap(&mut self, start: VirtAddr, length: u64) -> Result<Vec<Vma>, VmError> {
+        let end = start
+            .get()
+            .checked_add(length)
+            .ok_or(VmError::InvalidRange)?;
+        if self
+            .pins
+            .iter()
+            .any(|&(pin_start, pin_end)| pin_start < end && start.get() < pin_end)
+        {
+            return Err(VmError::Busy);
+        }
         let removed = self.vmas.unmap(start, length)?;
+        // A pin is released only when the whole mapped range goes away. A
+        // partial unmap keeps the VMO alive (and therefore the remaining
+        // mapping valid); the pin is reclaimed when the space is destroyed.
+        self.vmo_pins
+            .retain(|pin| !(pin.start >= start.get() && pin.end <= end));
         for vma in &removed {
             for page in 0..vma.len() / PAGE_SIZE {
                 let address = vma.start + page * PAGE_SIZE;
@@ -209,7 +308,12 @@ impl AddressSpace {
     /// Free every user page and page table. The caller must already have
     /// switched back to the kernel `CR3`.
     pub fn destroy(self) {
-        let Self { mut table, vmas } = self;
+        let Self {
+            mut table,
+            vmas,
+            vmo_pins,
+            pins,
+        } = self;
         for vma in vmas.iter() {
             for page in 0..vma.len() / PAGE_SIZE {
                 let address = vma.start + page * PAGE_SIZE;
@@ -224,6 +328,10 @@ impl AddressSpace {
             }
         }
         table.free_tables_lower_half();
+        // Dropping the pins releases the VMO frames now that no user mapping
+        // can reach them.
+        drop(vmo_pins);
+        drop(pins);
         info!(target: "vm", "address space destroyed");
     }
 }

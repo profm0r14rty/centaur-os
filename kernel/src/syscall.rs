@@ -10,16 +10,22 @@
 //! `MG 5.2`, so [`Syscall::GetPid`] returns a placeholder and [`Syscall::Exit`]
 //! terminates the calling thread.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use centaur_abi::{
-    Error, InputEvent, Syscall, Timespec, FILE_KIND_DIRECTORY, FILE_KIND_FILE, SEEK_CUR, SEEK_END,
-    SEEK_SET,
+    ChannelHandle, Error, InputEvent, RingBuffer, RingSetup, Syscall, Timespec, CHANNEL_MAX_BYTES,
+    CHANNEL_MAX_HANDLES, CHANNEL_NONBLOCK, FILE_KIND_DIRECTORY, FILE_KIND_FILE, SEEK_CUR, SEEK_END,
+    SEEK_SET, VMO_PROT_READ, VMO_PROT_WRITE, WAIT_MANY_MAX,
 };
 use centaur_cap::{Handle, Rights};
 use centaur_cpu::TrapFrame;
 use centaur_log::info;
+use centaur_mm::paging::Permissions;
+use centaur_mm::{VirtAddr, VmaKind, PAGE_SIZE};
+use centaur_ring::layout::RingLayout;
 use centaur_vfs::{FileHandle, SeekFrom};
 
-use crate::{cap, console, cpu, fs, input, mm, process, sched};
+use crate::{cap, channel, console, cpu, fs, futex, input, mm, process, ring, sched, signal, vmo};
 
 /// `IA32_EFER` model-specific register.
 const EFER: u32 = 0xC000_0080;
@@ -139,6 +145,82 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         Some(Syscall::SnapshotDelete) => {
             snapshot_delete(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
         }
+        Some(Syscall::ChannelCreate) => channel_create(cap::current_process(), frame.rdi),
+        Some(Syscall::ChannelSend) => channel_send(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+            frame.r8,
+            frame.r9,
+        ),
+        Some(Syscall::ChannelRecv) => channel_recv(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+            frame.r8,
+            frame.r9,
+        ),
+        Some(Syscall::SignalCreate) => signal_create(cap::current_process()),
+        Some(Syscall::SignalSet) => signal_set(cap::current_process(), frame.rdi),
+        Some(Syscall::SignalClear) => signal_clear(cap::current_process(), frame.rdi),
+        Some(Syscall::SignalWait) => signal_wait(cap::current_process(), frame.rdi, frame.rsi),
+        Some(Syscall::WaitOn) => wait_on(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
+        Some(Syscall::Wake) => wake(cap::current_process(), frame.rdi, frame.rsi),
+        Some(Syscall::VmoCreate) => vmo_create(cap::current_process(), frame.rdi, frame.rsi),
+        Some(Syscall::VmoMap) => vmo_map(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+            frame.r8,
+        ),
+        Some(Syscall::VmoUnmap) => {
+            vmo_unmap(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
+        Some(Syscall::VmoRead) => vmo_read(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
+        Some(Syscall::VmoWrite) => vmo_write(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
+        Some(Syscall::RingSetup) => ring_setup(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
+        Some(Syscall::RingEnter) => ring_enter(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
+        Some(Syscall::RingRegister) => {
+            ring_register(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
+        Some(Syscall::Nop) => Ok(0),
+        Some(Syscall::WaitMany) => wait_many_call(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
         None => Err(Error::Enosys),
     };
     frame.rax = encode(result);
@@ -540,6 +622,677 @@ fn snapshot_delete(
     fs::delete_snapshot(&name)
         .map(|()| 0)
         .map_err(fs::map_error)
+}
+
+/// Reject a null process pointer.
+fn ensure_process(process: *mut process::Process) -> Result<*mut process::Process, Error> {
+    if process.is_null() {
+        Err(Error::Eperm)
+    } else {
+        Ok(process)
+    }
+}
+
+/// Resolve a handle to its kernel object and table rights.
+fn resolve_object(
+    process: *mut process::Process,
+    handle_raw: u64,
+) -> Result<(crate::kobject::KernelObject, Rights), Error> {
+    let process = ensure_process(process)?;
+    let handle = Handle::from_raw(handle_raw);
+    // SAFETY: the calling thread owns the process handle table; the clone ends
+    // before any user memory is touched.
+    let object = unsafe { (*process).handles.get(handle) }
+        .cloned()
+        .ok_or(Error::Ebadf)?;
+    // SAFETY: as above; `rights` only reads the table entry.
+    let rights = unsafe { (*process).handles.rights(handle) }.ok_or(Error::Ebadf)?;
+    Ok((object, rights))
+}
+
+/// Resolve a channel-end handle.
+fn resolve_channel(
+    process: *mut process::Process,
+    handle_raw: u64,
+) -> Result<(alloc::sync::Arc<channel::ChannelEnd>, Rights), Error> {
+    let (object, rights) = resolve_object(process, handle_raw)?;
+    match object {
+        crate::kobject::KernelObject::Channel(end) => Ok((end, rights)),
+        _ => Err(Error::Einval),
+    }
+}
+
+/// Resolve a signal handle.
+fn resolve_signal(
+    process: *mut process::Process,
+    handle_raw: u64,
+) -> Result<(alloc::sync::Arc<signal::Signal>, Rights), Error> {
+    let (object, rights) = resolve_object(process, handle_raw)?;
+    match object {
+        crate::kobject::KernelObject::Signal(signal) => Ok((signal, rights)),
+        _ => Err(Error::Einval),
+    }
+}
+
+/// Resolve a VMO handle.
+fn resolve_vmo(
+    process: *mut process::Process,
+    handle_raw: u64,
+) -> Result<(alloc::sync::Arc<vmo::Vmo>, Rights), Error> {
+    let (object, rights) = resolve_object(process, handle_raw)?;
+    match object {
+        crate::kobject::KernelObject::Vmo(vmo) => Ok((vmo, rights)),
+        _ => Err(Error::Einval),
+    }
+}
+
+/// `channel_create(out_ptr)`: create a channel and write both endpoint handles.
+fn channel_create(process: *mut process::Process, out_pointer: u64) -> Result<u64, Error> {
+    let process = ensure_process(process)?;
+    let (first, second) = channel::Channel::create();
+    let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER | Rights::DUP | Rights::WAIT;
+    // SAFETY: `process` is live and this is the owning thread.
+    let first_handle = unsafe {
+        (*process)
+            .handles
+            .insert(crate::kobject::KernelObject::Channel(first), rights)
+    };
+    // SAFETY: as above.
+    let second_handle = unsafe {
+        (*process)
+            .handles
+            .insert(crate::kobject::KernelObject::Channel(second), rights)
+    };
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&first_handle.to_raw().to_le_bytes());
+    bytes[8..16].copy_from_slice(&second_handle.to_raw().to_le_bytes());
+    if mm::usercopy::copy_to_user(out_pointer, &bytes).is_err() {
+        // SAFETY: neither handle has escaped to userland; drop both.
+        unsafe {
+            (*process).handles.drop(first_handle);
+            (*process).handles.drop(second_handle);
+        }
+        return Err(Error::Efault);
+    }
+    Ok(0)
+}
+
+/// `channel_send(end, data, len, handles, count, flags)`.
+fn channel_send(
+    process: *mut process::Process,
+    handle_raw: u64,
+    data_pointer: u64,
+    data_len: u64,
+    handles_pointer: u64,
+    handle_count: u64,
+    flags: u64,
+) -> Result<u64, Error> {
+    if flags > u32::MAX as u64 || flags as u32 & !CHANNEL_NONBLOCK != 0 {
+        return Err(Error::Einval);
+    }
+    let data_len = usize::try_from(data_len).map_err(|_| Error::Einval)?;
+    if data_len as u64 > CHANNEL_MAX_BYTES {
+        return Err(Error::Einval);
+    }
+    let handle_count = usize::try_from(handle_count).map_err(|_| Error::Einval)?;
+    if handle_count as u64 > CHANNEL_MAX_HANDLES {
+        return Err(Error::Einval);
+    }
+    let (end, rights) = resolve_channel(process, handle_raw)?;
+    if !rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    let mut data = alloc::vec![0u8; data_len];
+    if data_len > 0 {
+        mm::usercopy::copy_from_user(&mut data, data_pointer).map_err(|_| Error::Efault)?;
+    }
+    let mut descriptors = alloc::vec![ChannelHandle::default(); handle_count];
+    if handle_count > 0 {
+        let byte_len = handle_count
+            .checked_mul(core::mem::size_of::<ChannelHandle>())
+            .ok_or(Error::Einval)?;
+        // SAFETY: `descriptors` is a `Vec<ChannelHandle>`; the byte slice covers
+        // the whole allocation and is immediately overwritten by the copy.
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(descriptors.as_mut_ptr().cast::<u8>(), byte_len)
+        };
+        mm::usercopy::copy_from_user(bytes, handles_pointer).map_err(|_| Error::Efault)?;
+    }
+    let transfers: alloc::vec::Vec<channel::Transfer> = descriptors
+        .iter()
+        .map(|descriptor| channel::Transfer {
+            handle: Handle::from_raw(descriptor.handle),
+            rights: Rights::from_bits_retain(descriptor.rights as u32),
+        })
+        .collect();
+    let block = flags as u32 & CHANNEL_NONBLOCK == 0;
+    // SAFETY: `process` is the live process whose thread is making the syscall.
+    unsafe { channel::send_from_process(process, &end, &data, &transfers, block) }?;
+    Ok(0)
+}
+
+/// `channel_recv(end, buffer, len, handles, cap, flags)`.
+fn channel_recv(
+    process: *mut process::Process,
+    handle_raw: u64,
+    buffer: u64,
+    buffer_len: u64,
+    handles_pointer: u64,
+    handle_cap: u64,
+    flags: u64,
+) -> Result<u64, Error> {
+    if flags > u32::MAX as u64 || flags as u32 & !CHANNEL_NONBLOCK != 0 {
+        return Err(Error::Einval);
+    }
+    let process = ensure_process(process)?;
+    let max_data = usize::try_from(buffer_len).map_err(|_| Error::Einval)?;
+    let handle_cap = usize::try_from(handle_cap).map_err(|_| Error::Einval)?;
+    if handle_cap as u64 > CHANNEL_MAX_HANDLES {
+        return Err(Error::Einval);
+    }
+    let (end, rights) = resolve_channel(process, handle_raw)?;
+    if !rights.contains(Rights::READ) {
+        return Err(Error::Eperm);
+    }
+    let block = flags as u32 & CHANNEL_NONBLOCK == 0;
+    let Some(message) = end.recv(max_data, handle_cap, block)? else {
+        return Ok(0);
+    };
+    let length = message.data.len();
+    if length > 0 && mm::usercopy::copy_to_user(buffer, &message.data).is_err() {
+        end.reinsert(message);
+        return Err(Error::Efault);
+    }
+    let handles = &message.handles;
+    let mut raw = alloc::vec::Vec::with_capacity(handles.len());
+    for (object, rights) in handles {
+        // SAFETY: this thread owns the handle table and does not block here.
+        let handle = unsafe { (*process).handles.insert(object.clone(), *rights) };
+        raw.push(handle.to_raw());
+    }
+    if !raw.is_empty() {
+        let mut bytes = alloc::vec![0u8; raw.len() * 8];
+        for (index, handle) in raw.iter().enumerate() {
+            bytes[index * 8..index * 8 + 8].copy_from_slice(&handle.to_le_bytes());
+        }
+        if mm::usercopy::copy_to_user(handles_pointer, &bytes).is_err() {
+            // The payload copy already consumed the message; drop the handles
+            // we inserted so the failed receive does not leak authority.
+            for handle in raw {
+                // SAFETY: the handles were inserted above in this table.
+                unsafe {
+                    (*process).handles.drop(Handle::from_raw(handle));
+                }
+            }
+            return Err(Error::Efault);
+        }
+    }
+    Ok(length as u64)
+}
+
+/// `signal_create()`.
+fn signal_create(process: *mut process::Process) -> Result<u64, Error> {
+    let process = ensure_process(process)?;
+    let object = crate::kobject::KernelObject::Signal(alloc::sync::Arc::new(signal::Signal::new()));
+    let rights = Rights::READ
+        | Rights::WRITE
+        | Rights::WAIT
+        | Rights::SIGNAL
+        | Rights::DUP
+        | Rights::TRANSFER;
+    // SAFETY: this thread owns the handle table.
+    let handle = unsafe { (*process).handles.insert(object, rights) };
+    Ok(handle.to_raw())
+}
+
+/// `signal_set(handle)`.
+fn signal_set(process: *mut process::Process, handle_raw: u64) -> Result<u64, Error> {
+    let (signal, rights) = resolve_signal(process, handle_raw)?;
+    if !rights.contains(Rights::SIGNAL) {
+        return Err(Error::Eperm);
+    }
+    signal.set();
+    Ok(0)
+}
+
+/// `signal_clear(handle)`.
+fn signal_clear(process: *mut process::Process, handle_raw: u64) -> Result<u64, Error> {
+    let (signal, rights) = resolve_signal(process, handle_raw)?;
+    if !rights.contains(Rights::SIGNAL) {
+        return Err(Error::Eperm);
+    }
+    signal.clear();
+    Ok(0)
+}
+
+/// `signal_wait(handle, timeout_ns)`.
+fn signal_wait(
+    process: *mut process::Process,
+    handle_raw: u64,
+    timeout_ns: u64,
+) -> Result<u64, Error> {
+    let (signal, rights) = resolve_signal(process, handle_raw)?;
+    if !rights.contains(Rights::WAIT) {
+        return Err(Error::Eperm);
+    }
+    signal.wait(timeout_ns)?;
+    Ok(0)
+}
+
+/// `wait_on(address, expected, timeout_ns)`.
+fn wait_on(
+    process: *mut process::Process,
+    address: u64,
+    expected: u64,
+    timeout_ns: u64,
+) -> Result<u64, Error> {
+    if expected > u32::MAX as u64 {
+        return Err(Error::Einval);
+    }
+    futex::wait_on(process, address, expected as u32, timeout_ns)
+}
+
+/// `wake(address, n)`.
+fn wake(process: *mut process::Process, address: u64, n: u64) -> Result<u64, Error> {
+    if n > u32::MAX as u64 {
+        return Err(Error::Einval);
+    }
+    futex::wake(process, address, n as u32)
+}
+
+/// `vmo_create(size, flags)`.
+fn vmo_create(process: *mut process::Process, size: u64, flags: u64) -> Result<u64, Error> {
+    let process = ensure_process(process)?;
+    if flags != 0 {
+        return Err(Error::Einval);
+    }
+    if size == 0 || size > vmo::MAX_VMO_BYTES {
+        return Err(Error::Einval);
+    }
+    let object = vmo::Vmo::create(size).ok_or(Error::Enomem)?;
+    let rights = Rights::READ | Rights::WRITE | Rights::MAP | Rights::DUP | Rights::TRANSFER;
+    // SAFETY: this thread owns the handle table.
+    let handle = unsafe {
+        (*process).handles.insert(
+            crate::kobject::KernelObject::Vmo(alloc::sync::Arc::new(object)),
+            rights,
+        )
+    };
+    Ok(handle.to_raw())
+}
+
+/// Decode a VMO protection mask into page permissions.
+fn vmo_permissions(prot: u64) -> Result<Permissions, Error> {
+    let prot = prot as u32;
+    if prot & !(VMO_PROT_READ | VMO_PROT_WRITE) != 0 || prot == 0 {
+        return Err(Error::Einval);
+    }
+    Ok(if prot & VMO_PROT_WRITE != 0 {
+        Permissions::user_read_write()
+    } else {
+        Permissions::user_read()
+    })
+}
+
+/// `vmo_map(handle, address, offset, length, prot)`.
+fn vmo_map(
+    process: *mut process::Process,
+    handle_raw: u64,
+    address: u64,
+    offset: u64,
+    length: u64,
+    prot: u64,
+) -> Result<u64, Error> {
+    let (object, rights) = resolve_vmo(process, handle_raw)?;
+    if !rights.contains(Rights::MAP) {
+        return Err(Error::Eperm);
+    }
+    if prot > u32::MAX as u64 {
+        return Err(Error::Einval);
+    }
+    let permissions = vmo_permissions(prot)?;
+    let requested = prot as u32;
+    if requested & VMO_PROT_READ != 0 && !rights.contains(Rights::READ) {
+        return Err(Error::Eperm);
+    }
+    if requested & VMO_PROT_WRITE != 0 && !rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    if address == 0
+        || !address.is_multiple_of(PAGE_SIZE)
+        || !offset.is_multiple_of(PAGE_SIZE)
+        || !length.is_multiple_of(PAGE_SIZE)
+        || length == 0
+    {
+        return Err(Error::Einval);
+    }
+    // Checked before the physical base is used.
+    if offset
+        .checked_add(length)
+        .is_none_or(|end| end > object.size())
+    {
+        return Err(Error::Einval);
+    }
+    let base = object.physical_base().ok_or(Error::Enotsup)?;
+    let physical = base.checked_add(offset).ok_or(Error::Einval)?;
+    let Some(virtual_address) = VirtAddr::try_new(address) else {
+        return Err(Error::Efault);
+    };
+    // SAFETY: `process` is the live process whose thread is calling; it owns
+    // its address space and no other thread mutates it concurrently. The pin
+    // keeps the VMO alive even if the caller drops the capability handle while
+    // the mapping still exists.
+    let mapped = unsafe {
+        (*process)
+            .address_space
+            .map_vmo(virtual_address, physical, length, permissions, object)
+    }
+    .is_ok();
+    if mapped {
+        Ok(0)
+    } else {
+        Err(Error::Einval)
+    }
+}
+
+/// `vmo_unmap(handle, address, length)`.
+fn vmo_unmap(
+    process: *mut process::Process,
+    handle_raw: u64,
+    address: u64,
+    length: u64,
+) -> Result<u64, Error> {
+    let (object, rights) = resolve_vmo(process, handle_raw)?;
+    if !rights.contains(Rights::MAP) {
+        return Err(Error::Eperm);
+    }
+    if !address.is_multiple_of(PAGE_SIZE) || !length.is_multiple_of(PAGE_SIZE) || length == 0 {
+        return Err(Error::Einval);
+    }
+    let base = object.physical_base().ok_or(Error::Enotsup)?;
+    let end = base.get().checked_add(object.size()).ok_or(Error::Einval)?;
+    let Some(virtual_address) = VirtAddr::try_new(address) else {
+        return Err(Error::Efault);
+    };
+    // SAFETY: `process` is live and owns the address space being changed.
+    let unmapped = unsafe {
+        let space = &mut (*process).address_space;
+        // Only unmap pages that this VMO actually backs; a VMO handle must not
+        // become authority over unrelated anonymous memory.
+        for page in 0..length / PAGE_SIZE {
+            let Some(page_address) = address.checked_add(page * PAGE_SIZE) else {
+                return Err(Error::Eperm);
+            };
+            let Some(vma) = space.vmas().find(page_address) else {
+                return Err(Error::Eperm);
+            };
+            let Some(physical) = vma.physical_at(page_address) else {
+                return Err(Error::Eperm);
+            };
+            if physical.get() < base.get() || physical.get() >= end {
+                return Err(Error::Eperm);
+            }
+            if !matches!(vma.kind, VmaKind::Physical(_)) {
+                return Err(Error::Eperm);
+            }
+        }
+        space.unmap(virtual_address, length).is_ok()
+    };
+    if unmapped {
+        Ok(0)
+    } else {
+        Err(Error::Eperm)
+    }
+}
+
+/// Maximum bytes copied per VMO read/write chunk.
+const VMO_IO_CHUNK: usize = 4096;
+
+/// `vmo_read(handle, offset, buffer, length)`.
+fn vmo_read(
+    process: *mut process::Process,
+    handle_raw: u64,
+    offset: u64,
+    buffer: u64,
+    length: u64,
+) -> Result<u64, Error> {
+    let (object, rights) = resolve_vmo(process, handle_raw)?;
+    if !rights.contains(Rights::READ) {
+        return Err(Error::Eperm);
+    }
+    let length = usize::try_from(length).map_err(|_| Error::Einval)?;
+    let end = usize::try_from(offset)
+        .ok()
+        .and_then(|start| start.checked_add(length))
+        .ok_or(Error::Einval)?;
+    if end as u64 > object.size() {
+        return Err(Error::Einval);
+    }
+    let mut scratch = [0u8; VMO_IO_CHUNK];
+    let mut copied = 0usize;
+    while copied < length {
+        let chunk = (length - copied).min(VMO_IO_CHUNK);
+        object
+            .read_at(offset + copied as u64, &mut scratch[..chunk])
+            .map_err(|_| Error::Einval)?;
+        let destination = buffer.checked_add(copied as u64).ok_or(Error::Efault)?;
+        mm::usercopy::copy_to_user(destination, &scratch[..chunk]).map_err(|_| Error::Efault)?;
+        copied += chunk;
+    }
+    Ok(copied as u64)
+}
+
+/// `vmo_write(handle, offset, buffer, length)`.
+fn vmo_write(
+    process: *mut process::Process,
+    handle_raw: u64,
+    offset: u64,
+    buffer: u64,
+    length: u64,
+) -> Result<u64, Error> {
+    let (object, rights) = resolve_vmo(process, handle_raw)?;
+    if !rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    let length = usize::try_from(length).map_err(|_| Error::Einval)?;
+    let end = usize::try_from(offset)
+        .ok()
+        .and_then(|start| start.checked_add(length))
+        .ok_or(Error::Einval)?;
+    if end as u64 > object.size() {
+        return Err(Error::Einval);
+    }
+    let mut scratch = [0u8; VMO_IO_CHUNK];
+    let mut copied = 0usize;
+    while copied < length {
+        let chunk = (length - copied).min(VMO_IO_CHUNK);
+        let source = buffer.checked_add(copied as u64).ok_or(Error::Efault)?;
+        mm::usercopy::copy_from_user(&mut scratch[..chunk], source).map_err(|_| Error::Efault)?;
+        object
+            .write_at(offset + copied as u64, &scratch[..chunk])
+            .map_err(|_| Error::Einval)?;
+        copied += chunk;
+    }
+    Ok(copied as u64)
+}
+
+/// Next user address tried for a ring mapping.
+static NEXT_RING_ADDRESS: AtomicU64 = AtomicU64::new(0x3000_0000);
+
+/// Reserve a page-aligned virtual range for a ring mapping.
+fn allocate_ring_address(size: u64) -> Option<u64> {
+    let size = size.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+    let mut current = NEXT_RING_ADDRESS.load(Ordering::Relaxed);
+    loop {
+        let end = current.checked_add(size)?;
+        if end > centaur_mm::USER_SPACE_END {
+            return None;
+        }
+        match NEXT_RING_ADDRESS.compare_exchange(current, end, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return Some(current),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// `ring_setup(sq_entries, cq_entries, flags, out)`.
+fn ring_setup(
+    process: *mut process::Process,
+    sq_entries: u64,
+    cq_entries: u64,
+    flags: u64,
+    out_pointer: u64,
+) -> Result<u64, Error> {
+    let process = ensure_process(process)?;
+    if flags != 0 {
+        return Err(Error::Einval);
+    }
+    let sq_entries = u32::try_from(sq_entries).map_err(|_| Error::Einval)?;
+    let cq_entries = u32::try_from(cq_entries).map_err(|_| Error::Einval)?;
+    let layout = RingLayout::new(sq_entries, cq_entries).map_err(|_| Error::Einval)?;
+    let object = ring::Ring::create(sq_entries, cq_entries)?;
+
+    let mut base = None;
+    let mut mapped = false;
+    for _ in 0..64 {
+        let Some(candidate) = allocate_ring_address(layout.size) else {
+            break;
+        };
+        let Some(address) = VirtAddr::try_new(candidate) else {
+            break;
+        };
+        // SAFETY: `process` is live and owns its address space.
+        let result = unsafe {
+            (*process).address_space.map_vmo(
+                address,
+                object.physical_base(),
+                layout.size,
+                Permissions::user_read_write(),
+                alloc::sync::Arc::clone(object.vmo()),
+            )
+        };
+        if result.is_ok() {
+            base = Some(candidate);
+            mapped = true;
+            break;
+        }
+    }
+    if !mapped {
+        return Err(Error::Enomem);
+    }
+    let base = base.ok_or(Error::Enomem)?;
+
+    let rights =
+        Rights::READ | Rights::WRITE | Rights::MAP | Rights::WAIT | Rights::DUP | Rights::TRANSFER;
+    // SAFETY: this thread owns the process handle table.
+    let handle = unsafe {
+        (*process)
+            .handles
+            .insert(crate::kobject::KernelObject::Ring(object), rights)
+    };
+
+    let setup = RingSetup {
+        handle: handle.to_raw(),
+        base,
+        sq_entries: layout.sq_entries,
+        cq_entries: layout.cq_entries,
+        sq_offset: layout.sq_offset as u32,
+        cq_offset: layout.cq_offset as u32,
+        header_offset: layout.header_offset as u32,
+        flags: 0,
+    };
+    let mut bytes = [0u8; 40];
+    bytes[0..8].copy_from_slice(&setup.handle.to_le_bytes());
+    bytes[8..16].copy_from_slice(&setup.base.to_le_bytes());
+    bytes[16..20].copy_from_slice(&setup.sq_entries.to_le_bytes());
+    bytes[20..24].copy_from_slice(&setup.cq_entries.to_le_bytes());
+    bytes[24..28].copy_from_slice(&setup.sq_offset.to_le_bytes());
+    bytes[28..32].copy_from_slice(&setup.cq_offset.to_le_bytes());
+    bytes[32..36].copy_from_slice(&setup.header_offset.to_le_bytes());
+    bytes[36..40].copy_from_slice(&setup.flags.to_le_bytes());
+    if mm::usercopy::copy_to_user(out_pointer, &bytes).is_err() {
+        // SAFETY: the handle never escaped and the mapping is owned by this
+        // process; drop both.
+        unsafe {
+            (*process).handles.drop(handle);
+            if let Some(address) = VirtAddr::try_new(base) {
+                let _ = (*process).address_space.unmap(address, layout.size);
+            }
+        }
+        return Err(Error::Efault);
+    }
+    Ok(0)
+}
+
+/// `ring_enter(handle, to_submit, min_complete, flags)`.
+fn ring_enter(
+    process: *mut process::Process,
+    handle_raw: u64,
+    to_submit: u64,
+    min_complete: u64,
+    flags: u64,
+) -> Result<u64, Error> {
+    let (object, rights) = resolve_object(process, handle_raw)?;
+    if !rights.contains(Rights::READ) || !rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    let crate::kobject::KernelObject::Ring(ring) = object else {
+        return Err(Error::Einval);
+    };
+    ring.enter(process, to_submit, min_complete, flags)
+}
+
+/// `ring_register(handle, buffers, count)`.
+fn ring_register(
+    process: *mut process::Process,
+    handle_raw: u64,
+    buffers_pointer: u64,
+    count: u64,
+) -> Result<u64, Error> {
+    let (object, rights) = resolve_object(process, handle_raw)?;
+    if !rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    let crate::kobject::KernelObject::Ring(ring) = object else {
+        return Err(Error::Einval);
+    };
+    let count = usize::try_from(count).map_err(|_| Error::Einval)?;
+    if count == 0 || count > 64 {
+        return Err(Error::Einval);
+    }
+    let mut buffers = alloc::vec![RingBuffer::default(); count];
+    let byte_len = count
+        .checked_mul(core::mem::size_of::<RingBuffer>())
+        .ok_or(Error::Einval)?;
+    // SAFETY: `buffers` is a live `Vec<RingBuffer>` and the byte slice covers
+    // its whole allocation.
+    let bytes =
+        unsafe { core::slice::from_raw_parts_mut(buffers.as_mut_ptr().cast::<u8>(), byte_len) };
+    mm::usercopy::copy_from_user(bytes, buffers_pointer).map_err(|_| Error::Efault)?;
+    ring.register(process, &buffers)?;
+    Ok(0)
+}
+
+/// `wait_many(handles, count, mask, timeout_ns)`.
+fn wait_many_call(
+    process: *mut process::Process,
+    handles_pointer: u64,
+    count: u64,
+    mask: u64,
+    timeout_ns: u64,
+) -> Result<u64, Error> {
+    let count = usize::try_from(count).map_err(|_| Error::Einval)?;
+    if count == 0 || count > WAIT_MANY_MAX {
+        return Err(Error::Einval);
+    }
+    let mut handles = alloc::vec![0u64; count];
+    let byte_len = count.checked_mul(8).ok_or(Error::Einval)?;
+    // SAFETY: `handles` is a live `Vec<u64>` and the byte slice covers it.
+    let bytes =
+        unsafe { core::slice::from_raw_parts_mut(handles.as_mut_ptr().cast::<u8>(), byte_len) };
+    mm::usercopy::copy_from_user(bytes, handles_pointer).map_err(|_| Error::Efault)?;
+    crate::wait_many::wait_many(process, &handles, mask, timeout_ns)
 }
 
 /// Convert a VFS file kind to the ABI discriminant.

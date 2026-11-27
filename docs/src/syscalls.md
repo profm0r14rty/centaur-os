@@ -65,6 +65,25 @@ privilege-escalation bug.
 | 20 | `snapshot_list` | List CentaurFS snapshots |
 | 21 | `snapshot_rollback` | Roll CentaurFS back to a snapshot |
 | 22 | `snapshot_delete` | Delete a CentaurFS snapshot |
+| 23 | `channel_create` | Create a bidirectional channel and return both endpoints |
+| 24 | `channel_send` | Send a payload and up to eight handles |
+| 25 | `channel_recv` | Receive a payload and its handles |
+| 26 | `signal_create` | Create a manual-reset signal/event |
+| 27 | `signal_set` | Set a signal and wake every waiter |
+| 28 | `signal_clear` | Clear a signal |
+| 29 | `signal_wait` | Wait for a signal with a timeout |
+| 30 | `wait_on` | Futex-style compare-and-wait |
+| 31 | `wake` | Futex-style wake |
+| 32 | `vmo_create` | Create a zeroed virtual memory object |
+| 33 | `vmo_map` | Map a VMO range into the caller |
+| 34 | `vmo_unmap` | Unmap a VMO range |
+| 35 | `vmo_read` | Copy bytes out of a VMO |
+| 36 | `vmo_write` | Copy bytes into a VMO |
+| 37 | `ring_setup` | Create a ring and map its header/SQ/CQ |
+| 38 | `ring_enter` | Submit SQEs and wait for completions |
+| 39 | `ring_register` | Register pinned buffers with a ring |
+| 40 | `nop` | No-op syscall used by the benchmark baseline |
+| 41 | `wait_many` | Wait for one of several objects |
 
 Unknown numbers return `-ENOSYS`.
 
@@ -93,6 +112,58 @@ one snapshot name per line and returns the byte count. These calls return
 `ENOTSUP` when the root is the initramfs and `ENOENT` for an unknown snapshot.
 See [CentaurFS](./centaurfs.md).
 
+### Channels, signals, futexes, and VMOs
+
+`channel_create(out)` writes two endpoint handles to the 16-byte user buffer.
+`channel_send(end, data, len, handles, count, flags)` copies at most 4 KiB and
+moves up to eight `ChannelHandle { handle, rights }` entries out of the sender's
+table; each needs `TRANSFER`, and the receiver gets `old & rights`. `flags` is
+`CHANNEL_NONBLOCK` to return `EAGAIN` instead of blocking. `channel_recv`
+returns the payload length, or `0` after the peer has closed and the queue has
+drained; `EPIPE` means the peer is gone while sending.
+
+`signal_create` returns a manual-reset event. `signal_set` wakes every waiter
+and leaves the event set; `signal_clear` clears it; `signal_wait(handle,
+timeout_ns)` blocks until set or `ETIMEDOUT`, with `IPC_INFINITE` meaning
+forever.
+
+`wait_on(address, expected, timeout_ns)` reads a 32-bit word, returns `EAGAIN`
+if it differs from `expected`, and otherwise blocks. `wake(address, n)` releases
+the oldest `n` waiters (`u32::MAX` wakes all). The wait bucket is keyed by the
+word's physical address, so a futex in a shared VMO works across processes.
+
+`vmo_create(size, 0)` allocates zeroed, page-aligned memory. `vmo_map(handle,
+address, offset, length, prot)` requires `MAP` plus `READ`/`WRITE` for the
+requested protections; the address must be page-aligned and non-zero.
+`vmo_unmap` only unmaps pages that the same VMO backs, `vmo_read` requires
+`READ`, and `vmo_write` requires `WRITE`. Shared mappings are coherent because
+both processes map the same physical frames.
+
+### Rings and `wait_many`
+
+`ring_setup(sq_entries, cq_entries, flags, out)` validates the geometry
+(power-of-two counts, `cq_entries >= sq_entries`), creates a VMO-backed ring,
+maps it writable, and writes a 40-byte `RingSetup` (`handle`, `base`,
+`sq_entries`, `cq_entries`, `sq_offset`, `cq_offset`, `header_offset`, `flags`).
+
+`ring_enter(handle, to_submit, min_complete, flags)` copies each 64-byte SQE
+into private memory before decoding, validates the opcode/handle/rights/buffer,
+executes it, and writes a 16-byte CQE. `min_complete` must not exceed
+`to_submit`; execution is synchronous today. Ring opcodes are `NOP`, `READ`,
+`WRITE`, `CHANNEL_SEND`, `CHANNEL_RECV`, `TIMEOUT`, `FUTEX_WAIT`, and
+`WAIT_SIGNAL`. A full CQ increments the overflow counter in the header instead
+of overwriting memory.
+
+`ring_register(handle, buffers, count)` copies an array of
+`RingBuffer { addr, len }` descriptors once, validates every page, and pins the
+ranges so `vmo_unmap`/`unmap` returns `EBUSY` while they are registered.
+
+`wait_many(handles, count, mask, timeout_ns)` returns the index of the first
+ready signal, channel end, or ring selected by `mask` (zero selects all). It
+returns `ETIMEDOUT` if nothing is ready in time.
+
+`nop` returns zero and exists only for the synchronous-versus-ring benchmark.
+
 ### `input_read`
 
 `input_read(handle, buffer, max_events)` copies up to `max_events` (clamped to
@@ -119,6 +190,8 @@ table.
 `cargo xtask qtest` drives the dispatcher directly from the kernel with
 synthetic frames: an unknown number returns `ENOSYS`, a bad pointer returns
 `EFAULT`, and the capability and lifecycle handlers are exercised in
-`QTEST: cap ok` and `QTEST: lifecycle ok`. The full `SYSCALL`→`SYSRET` round
-trip is proven by PID 1 printing `hello from userland` and exiting with status
-`0`.
+`QTEST: cap ok` and `QTEST: lifecycle ok`. The Phase 8.1 IPC paths add
+`QTEST: channel ok`, `QTEST: signal ok`, and `QTEST: futex ok`, while PID 1
+exercises the ring-3 wrappers and prints `QTEST: ipc ok`. The full
+`SYSCALL`→`SYSRET` round trip is proven by PID 1 printing
+`hello from userland` and exiting with status `0`.

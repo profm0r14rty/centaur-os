@@ -24,6 +24,7 @@ mod acpi;
 mod apic;
 mod block;
 mod cap;
+mod channel;
 mod console;
 mod cpu;
 mod dma;
@@ -31,6 +32,7 @@ mod extable;
 mod fb;
 mod features;
 mod fs;
+mod futex;
 mod gdt;
 mod idt;
 mod input;
@@ -48,9 +50,11 @@ mod phase4;
 mod power;
 mod process;
 mod rand;
+mod ring;
 mod rtc;
 mod sched;
 mod serial;
+mod signal;
 mod sync;
 mod syscall;
 mod thread;
@@ -60,6 +64,7 @@ mod trap;
 mod virtio;
 mod virtio_blk;
 mod vmo;
+mod wait_many;
 
 use core::fmt::Write;
 
@@ -434,6 +439,21 @@ extern "C" fn kmain_after_switch() -> ! {
         }
         if !syscall::self_test() {
             warn!(target: "syscall", "syscall self-test failed");
+        }
+        if !channel::self_test() {
+            warn!(target: "channel", "channel self-test failed");
+        }
+        if !signal::self_test() {
+            warn!(target: "signal", "signal self-test failed");
+        }
+        if !futex::self_test() {
+            warn!(target: "futex", "futex self-test failed");
+        }
+        if !ring::self_test() {
+            warn!(target: "ring", "ring self-test failed");
+        }
+        if !wait_many::self_test() {
+            warn!(target: "wait", "wait_many self-test failed");
         }
     }
 

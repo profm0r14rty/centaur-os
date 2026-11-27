@@ -50,7 +50,12 @@ static LAST_RUNNER: AtomicU64 = AtomicU64::new(0);
 static ALTERNATION_ERRORS: AtomicU64 = AtomicU64::new(0);
 static STATE_ERRORS: AtomicU64 = AtomicU64::new(0);
 static THREAD_DONE: AtomicU64 = AtomicU64::new(0);
-static DONE_QUEUE: WaitQueue = WaitQueue::new();
+/// Workers do not start their swap loop until the boot thread has spawned both.
+///
+/// `thread_start` executes `sti` before calling the entry function, so a timer
+/// tick can preempt a worker between entry and its first `cli`. Arming after
+/// both are runnable keeps that window out of the strict A/B sequence.
+static YIELD_ARMED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn worker_a() -> ! {
     yield_worker(1, &A_COUNT)
@@ -65,6 +70,9 @@ fn yield_worker(marker: u64, count: &AtomicU64) -> ! {
     // interleave an extra preemption and make the A/B sequence ambiguous; the
     // preemption test covers timer-driven switches separately.
     cpu::disable_interrupts();
+    while !YIELD_ARMED.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
     for _ in 0..1000 {
         let previous = LAST_RUNNER.swap(marker, Ordering::AcqRel);
         if previous != 0 && previous == marker {
@@ -76,7 +84,6 @@ fn yield_worker(marker: u64, count: &AtomicU64) -> ! {
         check_running();
     }
     THREAD_DONE.fetch_add(1, Ordering::Release);
-    DONE_QUEUE.wake_all();
     thread::exit_current()
 }
 
@@ -93,6 +100,7 @@ fn threads_test() -> bool {
     ALTERNATION_ERRORS.store(0, Ordering::Release);
     STATE_ERRORS.store(0, Ordering::Release);
     THREAD_DONE.store(0, Ordering::Release);
+    YIELD_ARMED.store(false, Ordering::Release);
 
     // Keep the boot thread on the CPU while both workers are created: a timer
     // tick between the two spawns would let A run before B exists and break the
@@ -108,8 +116,9 @@ fn threads_test() -> bool {
     let (Some(a), Some(b)) = (a, b) else {
         return false;
     };
+    YIELD_ARMED.store(true, Ordering::Release);
     while THREAD_DONE.load(Ordering::Acquire) < 2 {
-        DONE_QUEUE.wait();
+        sched::yield_now();
     }
     let a_count = A_COUNT.load(Ordering::Acquire);
     let b_count = B_COUNT.load(Ordering::Acquire);
@@ -442,6 +451,6 @@ fn synchronisation_test() -> bool {
 /// Block until `counter` reaches `target`.
 fn wait_until(counter: &AtomicU64, target: u64) {
     while counter.load(Ordering::Acquire) < target {
-        sched::block_current();
+        sched::yield_now();
     }
 }

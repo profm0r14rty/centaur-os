@@ -9,8 +9,11 @@ use alloc::sync::Arc;
 
 use centaur_vfs::FileHandle;
 
+use crate::channel::ChannelEnd;
 use crate::input::InputDevice;
 use crate::process::Process;
+use crate::ring::Ring;
+use crate::signal::Signal;
 use crate::thread::Thread;
 use crate::vmo::Vmo;
 
@@ -24,6 +27,12 @@ pub const KIND_VMO: u32 = 2;
 pub const KIND_INPUT: u32 = 3;
 /// Object kind: an open file or directory.
 pub const KIND_FILE: u32 = 4;
+/// Object kind: one endpoint of a bidirectional channel.
+pub const KIND_CHANNEL: u32 = 5;
+/// Object kind: a manual-reset signal/event.
+pub const KIND_SIGNAL: u32 = 6;
+/// Object kind: an asynchronous submission/completion ring.
+pub const KIND_RING: u32 = 7;
 
 /// A reference-counted kernel object behind a capability handle.
 #[derive(Clone)]
@@ -35,12 +44,17 @@ pub enum KernelObject {
     #[allow(dead_code)] // inner Arc is dereferenced by MG 5.5
     Thread(Arc<Thread>),
     /// A virtual memory object.
-    #[allow(dead_code)] // inner Arc is dereferenced by MG 5.5
     Vmo(Arc<Vmo>),
     /// An input device with a bounded event queue.
     Input(Arc<InputDevice>),
     /// An open file or directory handle.
     File(Arc<FileHandle>),
+    /// One endpoint of a bidirectional channel.
+    Channel(Arc<ChannelEnd>),
+    /// A manual-reset signal/event object.
+    Signal(Arc<Signal>),
+    /// An asynchronous submission/completion ring.
+    Ring(Arc<Ring>),
 }
 
 // SAFETY: each variant is an `Arc` whose pointee has a matching `unsafe impl`
@@ -58,6 +72,9 @@ impl KernelObject {
             KernelObject::Vmo(_) => KIND_VMO,
             KernelObject::Input(_) => KIND_INPUT,
             KernelObject::File(_) => KIND_FILE,
+            KernelObject::Channel(_) => KIND_CHANNEL,
+            KernelObject::Signal(_) => KIND_SIGNAL,
+            KernelObject::Ring(_) => KIND_RING,
         }
     }
 }

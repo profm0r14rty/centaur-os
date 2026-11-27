@@ -139,6 +139,13 @@ name = "centaur-input"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-ipc"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "centaur-lock"
 version = "0.1.0"
 dependencies = [
@@ -167,6 +174,14 @@ version = "0.1.0"
 [[package]]
 name = "centaur-rand"
 version = "0.1.0"
+
+[[package]]
+name = "centaur-ring"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "proptest",
+]
 
 [[package]]
 name = "centaur-sched"
@@ -246,12 +261,14 @@ dependencies = [
  "centaur-font",
  "centaur-fs",
  "centaur-input",
+ "centaur-ipc",
  "centaur-lock",
  "centaur-log",
  "centaur-mm",
  "centaur-nvme",
  "centaur-pci",
  "centaur-rand",
+ "centaur-ring",
  "centaur-sched",
  "centaur-term",
  "centaur-time",
