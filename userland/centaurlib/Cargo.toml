@@ -1,0 +1,12 @@
+[package]
+name = "centaurlib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CentaurOS userland runtime: _start, syscalls, and console output"
+
+[dependencies]
+centaur-abi = { path = "../../crates/centaur-abi" }
+
+[lints]
+workspace = true

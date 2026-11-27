@@ -1,0 +1,27 @@
+# Standalone cargo-fuzz crate for centaur-elf. This is deliberately its own
+# workspace (note the empty `[workspace]` table) so `libfuzzer-sys` never enters
+# the kernel/userland dependency graph and `cargo xtask check` does not build it.
+# Run with `cargo fuzz run elf_parse` from the `fuzz/` directory.
+
+[package]
+name = "centaur-elf-fuzz"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+centaur-elf = { path = "../crates/centaur-elf" }
+
+[[bin]]
+name = "elf_parse"
+path = "fuzz_targets/elf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

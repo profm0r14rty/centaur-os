@@ -33,6 +33,8 @@ const IDLE_OFFSET: u32 = 16;
 const PREEMPT_OFFSET: u32 = 24;
 /// Byte offset of `need_resched` in [`PerCpu`].
 const NEED_RESCHED_OFFSET: u32 = 28;
+/// Byte offset of `kernel_stack` in [`PerCpu`].
+const KERNEL_STACK_OFFSET: u32 = 40;
 
 /// Scheduler state owned by one CPU.
 #[repr(C)]
@@ -48,6 +50,14 @@ pub struct PerCpu {
     pub preempt_disable: u32,
     /// Set when `schedule` should run at the next safe point.
     pub need_resched: u32,
+    /// User `RSP` stashed on system-call entry.
+    // Read and written only by the system-call entry assembly through its fixed
+    // GS offset, so Rust cannot see the accesses.
+    #[allow(dead_code)]
+    pub user_rsp: u64,
+    /// Top of the current thread's kernel stack, used by the system-call entry
+    /// to switch off the user stack.
+    pub kernel_stack: u64,
 }
 
 impl PerCpu {
@@ -60,6 +70,8 @@ impl PerCpu {
             idle: core::ptr::null_mut(),
             preempt_disable: 0,
             need_resched: 0,
+            user_rsp: 0,
+            kernel_stack: 0,
         }
     }
 }
@@ -187,6 +199,42 @@ pub unsafe fn set_idle(thread: *mut Thread) {
             options(nostack, preserves_flags),
         );
     }
+}
+
+/// Store the current thread's kernel stack top for the system-call entry path.
+///
+/// The scheduler updates this in lockstep with `TSS.RSP0` so the `syscall`
+/// entry can switch from the user stack to the right kernel stack.
+///
+/// # Safety
+///
+/// `top` must be the exclusive top of the current thread's mapped kernel stack.
+pub unsafe fn set_kernel_stack(top: u64) {
+    // SAFETY: the caller guarantees `top` is a valid kernel-stack top; the
+    // store only updates per-CPU scratch used by the syscall entry.
+    unsafe {
+        core::arch::asm!(
+            "mov qword ptr gs:[{offset}], {value}",
+            offset = const KERNEL_STACK_OFFSET,
+            value = in(reg) top,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// The current thread's kernel stack top recorded by the scheduler.
+pub fn kernel_stack() -> u64 {
+    let value: u64;
+    // SAFETY: offset 40 holds the `kernel_stack` field installed by `init`.
+    unsafe {
+        core::arch::asm!(
+            "mov {value}, qword ptr gs:[{offset}]",
+            value = out(reg) value,
+            offset = const KERNEL_STACK_OFFSET,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    value
 }
 
 /// RAII guard that keeps the scheduler from preempting the current thread.

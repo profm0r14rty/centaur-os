@@ -22,6 +22,7 @@ extern crate alloc;
 
 mod acpi;
 mod apic;
+mod cap;
 mod console;
 mod cpu;
 mod extable;
@@ -29,6 +30,7 @@ mod fb;
 mod features;
 mod gdt;
 mod idt;
+mod kobject;
 #[cfg(feature = "lockdep")]
 mod lockdep;
 mod log;
@@ -37,14 +39,17 @@ mod mmio;
 mod panic;
 mod percpu;
 mod phase4;
+mod process;
 mod rand;
 mod sched;
 mod serial;
 mod sync;
+mod syscall;
 mod thread;
 mod time;
 mod timer;
 mod trap;
+mod vmo;
 
 use core::fmt::Write;
 
@@ -233,6 +238,10 @@ extern "C" fn kmain_after_switch() -> ! {
         extable::len()
     );
 
+    if !syscall::init() {
+        warn!(target: "syscall", "SYSCALL/SYSRET MSRs did not program correctly");
+    }
+
     // ACPI tables are reached through the HHDM, which is now our mapping.
     let hhdm = crate::mm::frame::hhdm().map_or(0, |hhdm| hhdm.offset());
     let acpi = match RSDP.response() {
@@ -334,6 +343,7 @@ extern "C" fn kmain_after_switch() -> ! {
         feature = "qtest-lockdep"
     )))]
     {
+        load_init();
         if !mm::heap::stress_test(10_000) {
             warn!(target: "heap", "heap stress test failed");
         }
@@ -342,6 +352,18 @@ extern "C" fn kmain_after_switch() -> ! {
         }
         if !phase4::run() {
             warn!(target: "sched", "Phase 4 self-tests failed");
+        }
+        if !process::self_test() {
+            warn!(target: "process", "process self-test failed");
+        }
+        if !process::lifecycle_self_test() {
+            warn!(target: "process", "lifecycle self-test failed");
+        }
+        if !cap::self_test() {
+            warn!(target: "cap", "capability self-test failed");
+        }
+        if !syscall::self_test() {
+            warn!(target: "syscall", "syscall self-test failed");
         }
     }
 
@@ -603,6 +625,35 @@ fn user_memory_self_test() -> bool {
         crate::kprintln!("QTEST: usercopy EFAULT");
     }
     passed
+}
+
+/// Load the `init` boot module as PID 1.
+///
+/// The module is still reachable through the HHDM at this point (it lives in
+/// "executable and modules" memory, which `reclaim_bootloader` leaves alone).
+fn load_init() -> bool {
+    let Some(response) = MODULES.response() else {
+        warn!(target: "boot", "no boot modules; cannot load init");
+        return false;
+    };
+    let Some(module) = response
+        .modules()
+        .iter()
+        .find(|module| module.path().contains("init"))
+    else {
+        warn!(target: "boot", "no init module found");
+        return false;
+    };
+    match process::spawn_from_elf(module.data(), "init", &[]) {
+        Some(pid) => {
+            info!(target: "boot", "loaded init as PID {pid}");
+            true
+        }
+        None => {
+            warn!(target: "boot", "failed to load the init module");
+            false
+        }
+    }
 }
 
 /// Human-readable name for a Limine memory-map entry type.

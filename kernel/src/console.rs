@@ -53,6 +53,23 @@ impl Console {
             fb.write_str(text);
         }
     }
+
+    /// Write raw bytes to every active sink.
+    ///
+    /// The serial port receives every byte verbatim. The framebuffer only
+    /// renders text, so bytes that do not form a UTF-8 sequence are dropped
+    /// there (serial is authoritative). This is the backend for the
+    /// `debug_write` syscall.
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.serial.write_byte(byte);
+        }
+        if let Some(fb) = &mut self.fb {
+            if let Ok(text) = core::str::from_utf8(bytes) {
+                fb.write_str(text);
+            }
+        }
+    }
 }
 
 impl fmt::Write for Console {

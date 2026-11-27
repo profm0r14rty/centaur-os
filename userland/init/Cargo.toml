@@ -1,0 +1,16 @@
+[package]
+name = "centaur-init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CentaurOS PID 1: prints a banner and exits"
+
+[[bin]]
+name = "init"
+path = "src/main.rs"
+
+[dependencies]
+centaurlib = { path = "../centaurlib" }
+
+[lints]
+workspace = true

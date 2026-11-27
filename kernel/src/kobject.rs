@@ -1,0 +1,50 @@
+//! Kernel objects referenced by capability handles.
+//!
+//! A [`KernelObject`] is what a handle resolves to. Each variant holds an
+//! `Arc` so a single object can be shared by many handles (and, for processes,
+//! by the process registry). `Channel`, `File`, and `Socket` variants are added
+//! later.
+
+use alloc::sync::Arc;
+
+use crate::process::Process;
+use crate::thread::Thread;
+use crate::vmo::Vmo;
+
+/// Object kinds reported by `cap_info`.
+pub const KIND_PROCESS: u32 = 0;
+/// Object kind: a thread.
+pub const KIND_THREAD: u32 = 1;
+/// Object kind: a virtual memory object.
+pub const KIND_VMO: u32 = 2;
+
+/// A reference-counted kernel object behind a capability handle.
+#[derive(Clone)]
+pub enum KernelObject {
+    /// A process.
+    #[allow(dead_code)] // inner Arc is dereferenced by MG 5.5
+    Process(Arc<Process>),
+    /// A thread.
+    #[allow(dead_code)] // inner Arc is dereferenced by MG 5.5
+    Thread(Arc<Thread>),
+    /// A virtual memory object.
+    #[allow(dead_code)] // inner Arc is dereferenced by MG 5.5
+    Vmo(Arc<Vmo>),
+}
+
+// SAFETY: each variant is an `Arc` whose pointee has a matching `unsafe impl`
+// of `Send`/`Sync`; access is serialised by the owning process's lock.
+unsafe impl Send for KernelObject {}
+// SAFETY: see the `Send` impl above.
+unsafe impl Sync for KernelObject {}
+
+impl KernelObject {
+    /// The object kind (for `cap_info`).
+    pub const fn kind(&self) -> u32 {
+        match self {
+            KernelObject::Process(_) => KIND_PROCESS,
+            KernelObject::Thread(_) => KIND_THREAD,
+            KernelObject::Vmo(_) => KIND_VMO,
+        }
+    }
+}

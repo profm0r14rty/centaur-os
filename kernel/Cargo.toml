@@ -6,8 +6,11 @@ license.workspace = true
 description = "The Chiron kernel for CentaurOS"
 
 [dependencies]
+centaur-abi = { path = "../crates/centaur-abi" }
 centaur-acpi = { path = "../crates/centaur-acpi" }
+centaur-cap = { path = "../crates/centaur-cap" }
 centaur-cpu = { path = "../crates/centaur-cpu" }
+centaur-elf = { path = "../crates/centaur-elf" }
 centaur-font = { path = "../crates/centaur-font" }
 centaur-lock = { path = "../crates/centaur-lock" }
 centaur-log = { path = "../crates/centaur-log" }

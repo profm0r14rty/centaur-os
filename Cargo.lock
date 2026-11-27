@@ -91,12 +91,34 @@ name = "centaur-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-cap"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "proptest",
+]
+
+[[package]]
 name = "centaur-cpu"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-elf"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "centaur-font"
 version = "0.1.0"
+
+[[package]]
+name = "centaur-init"
+version = "0.1.0"
+dependencies = [
+ "centaurlib",
+]
 
 [[package]]
 name = "centaur-lock"
@@ -136,6 +158,13 @@ name = "centaur-time"
 version = "0.1.0"
 
 [[package]]
+name = "centaurlib"
+version = "0.1.0"
+dependencies = [
+ "centaur-abi",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -162,8 +191,11 @@ dependencies = [
 name = "chiron"
 version = "0.1.0"
 dependencies = [
+ "centaur-abi",
  "centaur-acpi",
+ "centaur-cap",
  "centaur-cpu",
+ "centaur-elf",
  "centaur-font",
  "centaur-lock",
  "centaur-log",

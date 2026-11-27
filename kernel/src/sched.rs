@@ -24,8 +24,8 @@
 //! charges the running thread's time slice, and asks for a reschedule when the
 //! slice is exhausted or a higher-priority thread became runnable.
 
-use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -44,7 +44,7 @@ pub const THREAD_STACK_SIZE: u64 = 32 * 1024;
 
 /// Scheduler state.
 struct Scheduler {
-    threads: Vec<Box<Thread>>,
+    threads: Vec<Arc<Thread>>,
     wheel: TimerWheel,
     now: u64,
     last_id: u64,
@@ -84,23 +84,19 @@ pub fn init() -> bool {
         warn!(target: "sched", "cannot allocate the idle stack");
         return false;
     };
-    let idle = Box::new(Thread::new(
+    let idle = Arc::new(Thread::new(
         1,
         String::from("idle"),
         idle_stack,
         idle_entry,
         Class::Idle,
     ));
-    let idle_pointer = &*idle as *const Thread as *mut Thread;
+    let idle_pointer = Arc::as_ptr(&idle).cast_mut();
 
-    let mut boot = Box::new(Thread::bootstrap(
-        0,
-        String::from("boot"),
-        boot_top,
-        Class::Normal,
-    ));
+    let mut boot = Thread::bootstrap(0, String::from("boot"), boot_top, Class::Normal);
     boot.state = ThreadState::Running;
-    let boot_pointer = &*boot as *const Thread as *mut Thread;
+    let boot = Arc::new(boot);
+    let boot_pointer = Arc::as_ptr(&boot).cast_mut();
 
     let mut threads = Vec::with_capacity(MAX_THREADS);
     threads.push(boot);
@@ -121,6 +117,8 @@ pub fn init() -> bool {
         percpu::set_idle(idle_pointer);
     }
     gdt::set_rsp0(boot_top);
+    // SAFETY: the boot thread runs on the bootstrap stack, whose top is valid.
+    unsafe { percpu::set_kernel_stack(boot_top) };
     *SCHED.lock() = Some(scheduler);
     READY.store(1, Ordering::Release);
     // SAFETY: the idle pointer was installed from a live boxed thread above.
@@ -149,10 +147,21 @@ pub fn spawn_kernel(name: &str, entry: extern "C" fn() -> !) -> Option<u64> {
 /// Spawn a kernel thread in an explicit class.
 pub fn spawn(name: &str, entry: extern "C" fn() -> !, class: Class) -> Option<u64> {
     let stack = stack::alloc(THREAD_STACK_SIZE)?;
-    // Allocate the box and name before taking the scheduler lock so the locked
-    // section stays allocation-free.
-    let boxed = Box::new(Thread::new(0, String::from(name), stack, entry, class));
-    let pointer = &*boxed as *const Thread as *mut Thread;
+    let boxed = Arc::new(Thread::new(0, String::from(name), stack, entry, class));
+    let id = insert_thread(boxed)?;
+    if class == Class::Realtime {
+        percpu::request_resched();
+    }
+    Some(id)
+}
+
+/// Insert an already-constructed thread into the run queue and assign its id.
+///
+/// The thread must not yet have an id (`0`). Returns the assigned id, or `None`
+/// when the run queue is full.
+pub fn insert_thread(boxed: Arc<Thread>) -> Option<u64> {
+    let pointer = Arc::as_ptr(&boxed).cast_mut();
+    let class = boxed.class;
     let (id, stored_name) = {
         let mut guard = SCHED.lock();
         let scheduler = guard.as_mut()?;
@@ -161,8 +170,8 @@ pub fn spawn(name: &str, entry: extern "C" fn() -> !, class: Class) -> Option<u6
         }
         let id = scheduler.next_id;
         scheduler.next_id += 1;
-        // SAFETY: `pointer` refers to the box we are about to move into the
-        // vector. Moving a `Box` does not move its heap allocation, so the
+        // SAFETY: `pointer` refers to the `Arc` we are about to move into the
+        // vector. Moving an `Arc` does not move its heap allocation, so the
         // pointer remains valid.
         let stored_name = unsafe {
             (*pointer).id = id;
@@ -171,9 +180,6 @@ pub fn spawn(name: &str, entry: extern "C" fn() -> !, class: Class) -> Option<u6
         scheduler.threads.push(boxed);
         (id, stored_name)
     };
-    if class == Class::Realtime {
-        percpu::request_resched();
-    }
     info!(
         target: "sched",
         "spawned thread {} '{}' ({:?})",
@@ -272,8 +278,19 @@ pub fn sleep_until(deadline: u64) {
 
 /// Sleep for at least `milliseconds`.
 pub fn sleep_ms(milliseconds: u64) {
+    sleep_ns(milliseconds.saturating_mul(1_000_000));
+}
+
+/// Sleep for at least `nanoseconds`.
+///
+/// The deadline is expressed in timer ticks (currently 1 ms), so the sleep is
+/// rounded up to the next tick and never returns early.
+pub fn sleep_ns(nanoseconds: u64) {
     let hz = u64::from(timer::tick_hz().max(1));
-    let ticks = (milliseconds * hz).div_ceil(1000).max(1);
+    let ticks = nanoseconds
+        .saturating_mul(hz)
+        .div_ceil(1_000_000_000)
+        .max(1);
     sleep_until(timer::ticks().saturating_add(ticks));
 }
 
@@ -378,11 +395,17 @@ pub fn on_tick() {
             }
         }
 
-        for thread in scheduler.threads.iter_mut() {
-            if thread.state == ThreadState::Runnable {
-                thread.waited = thread.waited.saturating_add(1);
-                if thread.effective_class() < current_class {
-                    resched = true;
+        for thread in scheduler.threads.iter() {
+            let pointer = Arc::as_ptr(thread).cast_mut();
+            // SAFETY: the run-queue lock is held and each thread's address is
+            // stable (the `Arc` lives in the scheduler's `Vec`), so the mutable
+            // access below is exclusive.
+            unsafe {
+                if (*pointer).state == ThreadState::Runnable {
+                    (*pointer).waited = (*pointer).waited.saturating_add(1);
+                    if (*pointer).effective_class() < current_class {
+                        resched = true;
+                    }
                 }
             }
         }
@@ -474,6 +497,9 @@ fn schedule() {
         cpu::write_cr3(next_cr3);
     }
     gdt::set_rsp0(next_top);
+    // SAFETY: `next_top` is the incoming thread's kernel stack top, kept in
+    // lockstep with `TSS.RSP0` so the syscall entry switches correctly.
+    unsafe { percpu::set_kernel_stack(next_top) };
     // SAFETY: the scheduler lock is released, interrupts are disabled, and the
     // outgoing field belongs to the live current thread. `next_pointer` was
     // prepared by `Thread::new` or saved by a previous switch.
@@ -497,9 +523,9 @@ extern "C" fn idle_entry() -> ! {
 fn find_thread(scheduler: &mut Scheduler, id: u64) -> Option<*mut Thread> {
     scheduler
         .threads
-        .iter_mut()
+        .iter()
         .find(|thread| thread.id == id)
-        .map(|thread| &mut **thread as *mut Thread)
+        .map(|thread| Arc::as_ptr(thread).cast_mut())
 }
 
 impl Thread {
@@ -515,7 +541,7 @@ impl Thread {
                 guard: 0,
             },
             saved_rsp: 0,
-            address_space: None,
+            process: core::ptr::null_mut(),
             fpu: thread::FpuArea::new(),
             class,
             slice: slice_for(class),

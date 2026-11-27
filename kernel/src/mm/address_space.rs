@@ -56,6 +56,22 @@ impl AddressSpace {
         self.vmas.map_anon(start, length, permissions)
     }
 
+    /// Map one user page backed by `physical` with `permissions`.
+    ///
+    /// The caller is responsible for recording a VMA (via [`AddressSpace::map_anon`])
+    /// so `unmap`/`destroy` free the frame and the fault handler sees the range.
+    /// Used by the program loader to map individual file-backed frames.
+    pub fn map_user_frame(
+        &mut self,
+        virtual_address: VirtAddr,
+        physical: PhysAddr,
+        permissions: Permissions,
+    ) -> Result<(), VmError> {
+        self.table
+            .map(virtual_address, physical, permissions)
+            .map_err(|_| VmError::InvalidRange)
+    }
+
     /// Record and eagerly map a physically backed range.
     #[allow(dead_code)] // used by the syscall/mmap work in Phase 4
     pub fn map_phys(

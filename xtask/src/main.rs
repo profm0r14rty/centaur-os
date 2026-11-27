@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 /// Name of the custom target JSON, relative to the workspace root.
 const KERNEL_TARGET: &str = "targets/x86_64-centaur-kernel.json";
+/// Name of the userland target JSON, relative to the workspace root.
+const USER_TARGET: &str = "targets/x86_64-centaur-user.json";
 /// Crates built for the kernel via `-Zbuild-std`.
 const BUILD_STD: &str = "core,alloc,compiler_builtins";
 /// Features enabled on the `compiler_builtins` crate (provides memcpy & co).
@@ -23,6 +25,8 @@ const ISO_ROOT: &str = "iso_root";
 const ISO_OUTPUT: &str = "centaur.iso";
 /// Name of the kernel binary and of the crate.
 const KERNEL_BIN: &str = "chiron";
+/// Name of the userland `init` binary.
+const INIT_BIN: &str = "init";
 
 /// QEMU configuration shared by `run` and `qtest`.
 struct RunConfig {
@@ -89,6 +93,22 @@ fn kernel(subcommand: &str, extra: &[&str], features: &[&str]) -> Result<(), Str
         args.push("--features".to_string());
         args.push(features.join(","));
     }
+    args.extend(extra.iter().map(|s| s.to_string()));
+    run_owned("cargo", &args)
+}
+
+/// Run a cargo subcommand against the `init` userland binary.
+fn userland(subcommand: &str, extra: &[&str]) -> Result<(), String> {
+    let mut args = vec![
+        subcommand.to_string(),
+        "-p".to_string(),
+        "centaur-init".to_string(),
+        "-Zjson-target-spec".to_string(),
+        "--target".to_string(),
+        USER_TARGET.to_string(),
+        format!("-Zbuild-std={BUILD_STD}"),
+        format!("-Zbuild-std-features={BUILD_STD_FEATURES}"),
+    ];
     args.extend(extra.iter().map(|s| s.to_string()));
     run_owned("cargo", &args)
 }
@@ -220,6 +240,9 @@ fn iso(args: &[String]) -> Result<(), String> {
     step("build kernel (release)");
     kernel("build", &["--release"], &features)?;
 
+    step("build userland (release)");
+    userland("build", &["--release"])?;
+
     step("assemble ISO");
     let root = root();
     let limine = limine_dir();
@@ -237,6 +260,12 @@ fn iso(args: &[String]) -> Result<(), String> {
         .join(KERNEL_BIN);
     fs::copy(&kernel_elf, iso_root.join("boot").join(KERNEL_BIN))
         .map_err(|e| format!("copy kernel: {e}"))?;
+
+    let init_elf = root
+        .join("target/x86_64-centaur-user/release")
+        .join(INIT_BIN);
+    fs::copy(&init_elf, iso_root.join("boot").join(INIT_BIN))
+        .map_err(|e| format!("copy init: {e}"))?;
 
     fs::copy(
         root.join("boot/limine.conf"),
@@ -398,6 +427,12 @@ fn normal_case() -> Result<(), String> {
             "QTEST: sleep ok",
             "QTEST: preempt ok",
             "QTEST: sync ok",
+            "QTEST: process ok",
+            "QTEST: lifecycle ok",
+            "QTEST: cap ok",
+            "QTEST: syscall ok",
+            "hello from userland",
+            "exited with status 0",
             "QTEST: boot ok",
         ],
         33,

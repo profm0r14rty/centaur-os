@@ -46,12 +46,21 @@ use alloc::string::String;
 
 use centaur_sched::Class;
 
-use crate::mm::address_space::AddressSpace;
 use crate::mm::stack::Stack;
+use crate::process::Process;
 use crate::{percpu, sched};
 
 /// Number of 8-byte slots in the initial switch frame.
 const INITIAL_FRAME_SLOTS: u64 = 7;
+/// Number of 8-byte slots in the ring-3 entry frame: six callee-saved
+/// registers, the `user_entry` return address, and the five-slot `iretq` frame.
+const USER_FRAME_SLOTS: u64 = 6 + 1 + 5;
+/// User code selector (`0x20 | 3`).
+const USER_CODE_SELECTOR: u64 = 0x23;
+/// User data selector (`0x18 | 3`).
+const USER_DATA_SELECTOR: u64 = 0x1B;
+/// Initial user RFLAGS: the reserved bit plus `IF`.
+const USER_RFLAGS: u64 = 0x202;
 /// Size of the reserved FXSAVE/XSAVE area per thread.
 pub const FPU_AREA_SIZE: usize = 4096;
 
@@ -109,8 +118,9 @@ pub struct Thread {
     pub stack: Stack,
     /// Saved `RSP` while the thread is not running.
     pub saved_rsp: u64,
-    /// Optional user address space owned by this thread.
-    pub address_space: Option<AddressSpace>,
+    /// Owning process, or null for a kernel thread. The process owns the user
+    /// address space this thread runs in.
+    pub process: *mut Process,
     /// Reserved FPU/XSAVE state. Not touched until the XSAVE work lands.
     // The field is deliberately kept in the object so the layout is stable.
     #[allow(dead_code)]
@@ -124,6 +134,13 @@ pub struct Thread {
     /// Total ticks this thread has run.
     pub run_ticks: u64,
 }
+
+// SAFETY: a `Thread` is only ever touched through the scheduler's interrupt-safe
+// lock or the per-CPU record of the CPU that currently owns it, and there is a
+// single CPU. `process` points at a `Process` owned by the (locked) registry.
+unsafe impl Send for Thread {}
+// SAFETY: see the `Send` impl above; access is serialised by the scheduler lock.
+unsafe impl Sync for Thread {}
 
 impl Thread {
     /// Build a thread around an already allocated stack.
@@ -140,7 +157,7 @@ impl Thread {
             name,
             stack,
             saved_rsp: 0,
-            address_space: None,
+            process: core::ptr::null_mut(),
             fpu: FpuArea::new(),
             class,
             slice: centaur_sched::slice_for(class),
@@ -151,11 +168,46 @@ impl Thread {
         thread
     }
 
+    /// Build a thread that enters user mode for `process` on its first run.
+    ///
+    /// `entry_rip` is the user instruction pointer and `user_rsp` the initial
+    /// user stack pointer, both in `process`'s address space.
+    pub fn new_user(
+        id: u64,
+        name: String,
+        stack: Stack,
+        process: *mut Process,
+        entry_rip: u64,
+        user_rsp: u64,
+        class: Class,
+    ) -> Self {
+        let mut thread = Self {
+            id,
+            state: ThreadState::Runnable,
+            name,
+            stack,
+            saved_rsp: 0,
+            process,
+            fpu: FpuArea::new(),
+            class,
+            slice: centaur_sched::slice_for(class),
+            waited: 0,
+            run_ticks: 0,
+        };
+        thread.saved_rsp = prepare_user_stack(&thread.stack, entry_rip, user_rsp);
+        thread
+    }
+
     /// Physical `CR3` root this thread must run with.
     pub fn cr3(&self) -> u64 {
-        match &self.address_space {
-            Some(space) => space.root().get(),
-            None => crate::mm::paging::root().get(),
+        if self.process.is_null() {
+            crate::mm::paging::root().get()
+        } else {
+            // SAFETY: `process` points at a `Process` boxed in the process
+            // registry, which is never moved or freed while a thread references
+            // it (a thread is always reparented or reaped before its process is
+            // dropped).
+            unsafe { (*self.process).address_space.root().get() }
         }
     }
 
@@ -215,9 +267,39 @@ fn prepare_initial_stack(stack: &Stack, entry: extern "C" fn() -> !) -> u64 {
     frame
 }
 
+/// Build the initial kernel stack frame that enters ring 3 on the first run.
+///
+/// `switch_to` pops six callee-saved registers and `ret`s into [`user_entry`],
+/// which `swapgs` and `iretq`s. The frame therefore holds six dummy slots, the
+/// `user_entry` address, then the `iretq` frame (RIP, CS, RFLAGS, RSP, SS).
+fn prepare_user_stack(stack: &Stack, entry_rip: u64, user_rsp: u64) -> u64 {
+    let frame = stack.top - USER_FRAME_SLOTS * 8;
+    let slots = frame as *mut u64;
+    // SAFETY: `stack` is a mapped, exclusively owned thread stack, and the
+    // twelve slots lie just below its page-aligned top, so they are mapped and
+    // 8-byte aligned.
+    unsafe {
+        core::ptr::write_volatile(slots.add(0), 0); // R15
+        core::ptr::write_volatile(slots.add(1), 0); // R14
+        core::ptr::write_volatile(slots.add(2), 0); // R13
+        core::ptr::write_volatile(slots.add(3), 0); // R12
+        core::ptr::write_volatile(slots.add(4), 0); // RBP
+        core::ptr::write_volatile(slots.add(5), 0); // RBX
+        core::ptr::write_volatile(slots.add(6), user_entry as *const () as u64); // return
+        core::ptr::write_volatile(slots.add(7), entry_rip);
+        core::ptr::write_volatile(slots.add(8), USER_CODE_SELECTOR);
+        core::ptr::write_volatile(slots.add(9), USER_RFLAGS);
+        core::ptr::write_volatile(slots.add(10), user_rsp);
+        core::ptr::write_volatile(slots.add(11), USER_DATA_SELECTOR);
+    }
+    frame
+}
+
 extern "C" {
     /// Assembly trampoline entered on a thread's first run.
     fn thread_start();
+    /// Assembly trampoline that `swapgs` and `iretq`s into ring 3.
+    fn user_entry();
 }
 
 core::arch::global_asm!(
@@ -231,6 +313,13 @@ core::arch::global_asm!(
     "    call r12",
     "    call centaur_thread_exit",
     "    ud2",
+    // First entry to ring 3: `switch_to` has restored the callee-saved registers
+    // and `ret`ed here. The stack holds the five-slot iretq frame prepared by
+    // `prepare_user_stack`. Swap GS back to the user base and drop into ring 3.
+    ".global user_entry",
+    "user_entry:",
+    "    swapgs",
+    "    iretq",
 );
 
 /// Rust half of the trampoline tail.
