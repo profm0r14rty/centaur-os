@@ -140,10 +140,11 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("qtest") => qtest(&args[1..]),
         Some("loom") => loom(),
         Some("disk") => disk(&args[1..]),
+        Some("mkdisk") => mkdisk(&args[1..]),
         Some("symbolize") => symbolize(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|disk|symbolize>"
+                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|disk|mkdisk|symbolize>"
             );
             Err("unknown or missing subcommand".to_string())
         }
@@ -267,8 +268,35 @@ fn iso(args: &[String]) -> Result<(), String> {
     let init_elf = root
         .join("target/x86_64-centaur-user/release")
         .join(INIT_BIN);
-    fs::copy(&init_elf, iso_root.join("boot").join(INIT_BIN))
-        .map_err(|e| format!("copy init: {e}"))?;
+    let init_bytes = fs::read(&init_elf).map_err(|e| format!("read init: {e}"))?;
+
+    step("build initramfs");
+    let hello = b"hello from userland\n";
+    let archive = centaur_vfs::cpio::encode(&[
+        centaur_vfs::cpio::Entry {
+            name: "bin",
+            mode: 0o040755,
+            data: &[],
+        },
+        centaur_vfs::cpio::Entry {
+            name: "bin/init",
+            mode: 0o100755,
+            data: &init_bytes,
+        },
+        centaur_vfs::cpio::Entry {
+            name: "etc",
+            mode: 0o040755,
+            data: &[],
+        },
+        centaur_vfs::cpio::Entry {
+            name: "etc/hello.txt",
+            mode: 0o100644,
+            data: hello,
+        },
+    ]);
+    fs::write(iso_root.join("boot").join("initramfs.cpio"), &archive)
+        .map_err(|e| format!("write initramfs: {e}"))?;
+    println!("initramfs: {} bytes, {} entries", archive.len(), 4);
 
     fs::copy(
         root.join("boot/limine.conf"),
@@ -391,6 +419,7 @@ fn qtest(args: &[String]) -> Result<(), String> {
             virtio_blk_case()?;
             nvme_case()?;
             shutdown_case()?;
+            cfs_case()?;
         }
         "normal" => normal_case()?,
         "panic" => panic_case()?,
@@ -403,6 +432,7 @@ fn qtest(args: &[String]) -> Result<(), String> {
         "virtio-blk" => virtio_blk_case()?,
         "nvme" => nvme_case()?,
         "shutdown" => shutdown_case()?,
+        "cfs" => cfs_case()?,
         other => return Err(format!("unknown qtest case `{other}`")),
     }
     Ok(())
@@ -444,7 +474,10 @@ fn normal_case() -> Result<(), String> {
             "QTEST: lifecycle ok",
             "QTEST: cap ok",
             "QTEST: syscall ok",
+            "QTEST: initramfs ok",
+            "QTEST: vfs ok",
             "hello from userland",
+            "QTEST: initramfs read ok bytes=20",
             "exited with status 0",
             "QTEST: boot ok",
         ],
@@ -593,6 +626,58 @@ fn nvme_case() -> Result<(), String> {
         None,
         120,
     )
+}
+
+/// Boot twice on the same CentaurFS image and exercise persistence/rollback.
+fn cfs_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-cfs.img");
+    let _ = fs::remove_file(&disk);
+    mkdisk(&[
+        "--path".to_string(),
+        disk.display().to_string(),
+        "--size-mb".to_string(),
+        "16".to_string(),
+    ])?;
+    let extra = vec![
+        "-drive".to_string(),
+        format!("if=none,id=cfs0,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "virtio-blk-pci,drive=cfs0".to_string(),
+    ];
+    run_qtest_full(
+        "cfs-boot1",
+        &[],
+        &[
+            "QTEST: centaurfs mounted",
+            "QTEST: persist data=original",
+            "QTEST: snapshot base created",
+            "QTEST: persist wrote modified",
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &extra,
+        true,
+        None,
+        180,
+    )?;
+    run_qtest_full(
+        "cfs-boot2",
+        &[],
+        &[
+            "QTEST: centaurfs mounted",
+            "QTEST: persist data=modified",
+            "QTEST: rollback data=original",
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &extra,
+        true,
+        None,
+        180,
+    )?;
+    Ok(())
 }
 
 /// Power off through ACPI and expect QEMU to exit with status 0.
@@ -839,6 +924,81 @@ fn disk(args: &[String]) -> Result<(), String> {
     }
     create_disk(&path, megabytes)?;
     println!("disk image {} ({} MiB)", path.display(), megabytes);
+    Ok(())
+}
+
+/// `mkdisk [--path PATH] [--size-mb N]` — build a populated CentaurFS image.
+fn mkdisk(args: &[String]) -> Result<(), String> {
+    let mut path = root().join("target/centaur-root.img");
+    let mut megabytes = 16u64;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--path" => {
+                index += 1;
+                path = PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--path requires a path".to_string())?,
+                );
+            }
+            "--size-mb" => {
+                index += 1;
+                megabytes = args
+                    .get(index)
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(|| "--size-mb requires a number".to_string())?;
+            }
+            other => return Err(format!("unknown `mkdisk` flag: {other}")),
+        }
+        index += 1;
+    }
+    step("build userland (release)");
+    userland("build", &["--release"])?;
+    let init_elf = root()
+        .join("target/x86_64-centaur-user/release")
+        .join(INIT_BIN);
+    let init_bytes = fs::read(&init_elf).map_err(|e| format!("read init: {e}"))?;
+
+    step("mkfs-centaurfs");
+    let device =
+        centaur_fs::mem::MemDevice::from_bytes(vec![0u8; megabytes as usize * 1024 * 1024], 512);
+    let mut filesystem =
+        centaur_fs::FileSystem::format(device.clone()).map_err(|e| format!("format: {e}"))?;
+    let bin = filesystem
+        .create(centaur_fs::ROOT_INO, "bin", centaur_fs::FileType::Directory)
+        .map_err(|e| format!("mkdir bin: {e}"))?;
+    let init = filesystem
+        .create(bin, "init", centaur_fs::FileType::File)
+        .map_err(|e| format!("create init: {e}"))?;
+    filesystem
+        .write(init, 0, &init_bytes)
+        .map_err(|e| format!("write init: {e}"))?;
+    let etc = filesystem
+        .create(centaur_fs::ROOT_INO, "etc", centaur_fs::FileType::Directory)
+        .map_err(|e| format!("mkdir etc: {e}"))?;
+    let hello = filesystem
+        .create(etc, "hello.txt", centaur_fs::FileType::File)
+        .map_err(|e| format!("create hello: {e}"))?;
+    filesystem
+        .write(hello, 0, b"hello from disk\n")
+        .map_err(|e| format!("write hello: {e}"))?;
+    let persist = filesystem
+        .create(etc, "persist.txt", centaur_fs::FileType::File)
+        .map_err(|e| format!("create persist: {e}"))?;
+    filesystem
+        .write(persist, 0, b"original\n")
+        .map_err(|e| format!("write persist: {e}"))?;
+    filesystem.fsync().map_err(|e| format!("fsync: {e}"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create disk dir: {e}"))?;
+    }
+    fs::write(&path, device.image()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    println!(
+        "centaurfs image {} ({} MiB, init {} bytes)",
+        path.display(),
+        megabytes,
+        init_bytes.len()
+    );
     Ok(())
 }
 

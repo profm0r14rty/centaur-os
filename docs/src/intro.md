@@ -19,8 +19,11 @@ The project is organised as a cargo workspace:
   encoding and PRP planning), `centaur-pci` (configuration space, BARs,
   capabilities, driver registry), `centaur-rand` (ChaCha20 CSPRNG),
   `centaur-sched` (priority policy and timer wheel), `centaur-term` (ANSI SGR),
-  `centaur-time` (monotonic clock and CMOS RTC arithmetic), and
+  `centaur-time` (monotonic clock and CMOS RTC arithmetic),
+  `centaur-fs` (CentaurFS: CoW B+tree, extents, snapshots, scrub),
+  `centaur-vfs` (capability-relative VFS, tmpfs, and cpio initramfs), and
   `centaur-virtio` (feature negotiation, split queues, virtio-blk requests).
+- `tools/` — host `mkfs-centaurfs` and `cfsck` binaries.
 - `userland/` — `centaurlib` (the userland runtime) and `init` (PID 1).
 - `xtask/` — build, test, run, and symbolization tooling.
 

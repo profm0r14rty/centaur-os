@@ -1,0 +1,19 @@
+[package]
+name = "centaur-vfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Capability-relative VFS, tmpfs, and cpio newc initramfs for CentaurOS"
+
+[dependencies]
+centaur-cap = { path = "../centaur-cap" }
+centaur-lock = { path = "../centaur-lock" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true
+
+[features]
+default = []

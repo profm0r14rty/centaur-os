@@ -63,7 +63,7 @@ unsafe fn syscall(number: u64, args: [u64; 6]) -> u64 {
 /// System-call wrappers.
 pub mod sys {
     use super::{syscall, Syscall};
-    use centaur_abi::Timespec;
+    use centaur_abi::{FileStat, Timespec};
 
     /// Write `bytes` to the kernel debug console. Returns the byte count or a
     /// negative errno.
@@ -109,6 +109,153 @@ pub mod sys {
     pub fn getpid() -> u64 {
         // SAFETY: the syscall is safe to issue.
         unsafe { syscall(Syscall::GetPid.number(), [0; 6]) }
+    }
+
+    /// Open `path` relative to directory capability `dir`.
+    ///
+    /// Returns a new file-capability handle or a negative errno. `rights` is
+    /// the mask requested from the directory capability; the kernel attenuates
+    /// it, so a handle can never gain rights its parent directory lacks.
+    pub fn open_at(dir: u64, path: &[u8], flags: u32, rights: u64) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel validates `path`.
+        unsafe {
+            syscall(
+                Syscall::OpenAt.number(),
+                [
+                    dir,
+                    path.as_ptr() as u64,
+                    path.len() as u64,
+                    flags as u64,
+                    rights,
+                    0,
+                ],
+            ) as i64
+        }
+    }
+
+    /// Read up to `buffer.len()` bytes from a file capability.
+    pub fn read(handle: u64, buffer: &mut [u8]) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel validates `buffer`.
+        unsafe {
+            syscall(
+                Syscall::Read.number(),
+                [
+                    handle,
+                    buffer.as_mut_ptr() as u64,
+                    buffer.len() as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            ) as i64
+        }
+    }
+
+    /// Write all of `data` to a file capability.
+    pub fn write(handle: u64, data: &[u8]) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel validates `data`.
+        unsafe {
+            syscall(
+                Syscall::Write.number(),
+                [handle, data.as_ptr() as u64, data.len() as u64, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Seek a file capability. `whence` is one of `SEEK_SET`, `SEEK_CUR`, or
+    /// `SEEK_END`.
+    pub fn seek(handle: u64, offset: i64, whence: u32) -> i64 {
+        // SAFETY: the syscall is safe to issue.
+        unsafe {
+            syscall(
+                Syscall::Seek.number(),
+                [handle, offset as u64, whence as u64, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Read metadata for a file capability.
+    pub fn stat(handle: u64, stat: &mut FileStat) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel writes at most a
+        // `FileStat` into the provided object.
+        unsafe {
+            syscall(
+                Syscall::Stat.number(),
+                [handle, stat as *mut FileStat as u64, 0, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Read one directory entry. The kernel writes a
+    /// `DirEntryHeader` followed by the name into `buffer`, and returns the
+    /// next cursor (zero at end-of-directory).
+    pub fn readdir(handle: u64, cursor: u64, buffer: &mut [u8]) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel bounds the copy by
+        // `buffer.len()`.
+        unsafe {
+            syscall(
+                Syscall::Readdir.number(),
+                [
+                    handle,
+                    cursor,
+                    buffer.as_mut_ptr() as u64,
+                    buffer.len() as u64,
+                    0,
+                    0,
+                ],
+            ) as i64
+        }
+    }
+
+    /// Create a CentaurFS snapshot. The handle must grant READ|WRITE.
+    pub fn snapshot_create(root: u64, name: &[u8]) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel validates `name`.
+        unsafe {
+            syscall(
+                Syscall::SnapshotCreate.number(),
+                [root, name.as_ptr() as u64, name.len() as u64, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// List CentaurFS snapshots as newline-separated names.
+    pub fn snapshot_list(root: u64, buffer: &mut [u8]) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel bounds the copy.
+        unsafe {
+            syscall(
+                Syscall::SnapshotList.number(),
+                [
+                    root,
+                    buffer.as_mut_ptr() as u64,
+                    buffer.len() as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            ) as i64
+        }
+    }
+
+    /// Roll CentaurFS back to a snapshot.
+    pub fn snapshot_rollback(root: u64, name: &[u8]) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel validates `name`.
+        unsafe {
+            syscall(
+                Syscall::SnapshotRollback.number(),
+                [root, name.as_ptr() as u64, name.len() as u64, 0, 0, 0],
+            ) as i64
+        }
+    }
+
+    /// Delete a CentaurFS snapshot.
+    pub fn snapshot_delete(root: u64, name: &[u8]) -> i64 {
+        // SAFETY: the syscall is safe to issue; the kernel validates `name`.
+        unsafe {
+            syscall(
+                Syscall::SnapshotDelete.number(),
+                [root, name.as_ptr() as u64, name.len() as u64, 0, 0, 0],
+            ) as i64
+        }
     }
 }
 

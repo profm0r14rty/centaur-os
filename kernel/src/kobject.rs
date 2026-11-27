@@ -7,6 +7,8 @@
 
 use alloc::sync::Arc;
 
+use centaur_vfs::FileHandle;
+
 use crate::input::InputDevice;
 use crate::process::Process;
 use crate::thread::Thread;
@@ -20,6 +22,8 @@ pub const KIND_THREAD: u32 = 1;
 pub const KIND_VMO: u32 = 2;
 /// Object kind: an input device.
 pub const KIND_INPUT: u32 = 3;
+/// Object kind: an open file or directory.
+pub const KIND_FILE: u32 = 4;
 
 /// A reference-counted kernel object behind a capability handle.
 #[derive(Clone)]
@@ -35,6 +39,8 @@ pub enum KernelObject {
     Vmo(Arc<Vmo>),
     /// An input device with a bounded event queue.
     Input(Arc<InputDevice>),
+    /// An open file or directory handle.
+    File(Arc<FileHandle>),
 }
 
 // SAFETY: each variant is an `Arc` whose pointee has a matching `unsafe impl`
@@ -51,6 +57,7 @@ impl KernelObject {
             KernelObject::Thread(_) => KIND_THREAD,
             KernelObject::Vmo(_) => KIND_VMO,
             KernelObject::Input(_) => KIND_INPUT,
+            KernelObject::File(_) => KIND_FILE,
         }
     }
 }

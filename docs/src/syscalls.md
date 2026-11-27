@@ -55,8 +55,43 @@ privilege-escalation bug.
 | 10 | `kill` | Terminate a process (requires `KILL`) |
 | 11 | `thread_create` | Create a thread in the current process |
 | 12 | `input_read` | Read keyboard/mouse events from an `Input` capability |
+| 13 | `open_at` | Open a path relative to a directory capability |
+| 14 | `read` | Read from a file capability |
+| 15 | `write` | Write to a file capability |
+| 16 | `seek` | Seek a file capability |
+| 17 | `stat` | Read metadata through a file capability |
+| 18 | `readdir` | Read one directory entry |
+| 19 | `snapshot_create` | Create a CentaurFS snapshot |
+| 20 | `snapshot_list` | List CentaurFS snapshots |
+| 21 | `snapshot_rollback` | Roll CentaurFS back to a snapshot |
+| 22 | `snapshot_delete` | Delete a CentaurFS snapshot |
 
 Unknown numbers return `-ENOSYS`.
+
+### Filesystem calls
+
+`open_at(dir, path, len, flags, rights)` resolves `path` relative to the
+directory capability `dir` and returns a new handle. A leading `/` is still
+relative to `dir`; `..` may move back toward `dir` but never above it. Flags
+are `OPEN_READ`, `OPEN_WRITE`, `OPEN_CREATE`, and `OPEN_DIRECTORY`. The new
+handle's rights are the requested mask intersected with the directory's rights,
+so a handle can never gain authority its parent lacks.
+
+`read`, `write`, `seek`, `stat`, and `readdir` operate on a file capability.
+`close` is `cap_drop`: dropping the last capability to a file releases it.
+`stat` writes a 24-byte `FileStat` (`ino`, `size`, `kind`, `mode`). `readdir`
+writes a 16-byte `DirEntryHeader` followed by the name and returns the next
+cursor, or zero at end-of-directory. See the [Filesystems](./filesystems.md)
+chapter for the object model and path rules.
+
+### Snapshot calls
+
+`snapshot_create(root, name, len)`, `snapshot_rollback(root, name, len)`, and
+`snapshot_delete(root, name, len)` require the CentaurFS root handle with
+`READ|WRITE`; `snapshot_list(root, buffer, len)` requires `READ`. Listing writes
+one snapshot name per line and returns the byte count. These calls return
+`ENOTSUP` when the root is the initramfs and `ENOENT` for an unknown snapshot.
+See [CentaurFS](./centaurfs.md).
 
 ### `input_read`
 

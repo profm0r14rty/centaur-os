@@ -6,5 +6,9 @@ license.workspace = true
 description = "Build, test, and run tooling for CentaurOS"
 publish = false
 
+[dependencies]
+centaur-fs = { path = "../crates/centaur-fs" }
+centaur-vfs = { path = "../crates/centaur-vfs" }
+
 [lints]
 workspace = true

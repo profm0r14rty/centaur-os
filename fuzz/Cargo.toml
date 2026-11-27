@@ -16,10 +16,18 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 centaur-elf = { path = "../crates/centaur-elf" }
+centaur-fs = { path = "../crates/centaur-fs" }
 
 [[bin]]
 name = "elf_parse"
 path = "fuzz_targets/elf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cfs_mount"
+path = "fuzz_targets/cfs_mount.rs"
 test = false
 doc = false
 bench = false

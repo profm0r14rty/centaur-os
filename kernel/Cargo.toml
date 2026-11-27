@@ -12,6 +12,7 @@ centaur-block = { path = "../crates/centaur-block" }
 centaur-cap = { path = "../crates/centaur-cap" }
 centaur-cpu = { path = "../crates/centaur-cpu" }
 centaur-elf = { path = "../crates/centaur-elf" }
+centaur-fs = { path = "../crates/centaur-fs" }
 centaur-font = { path = "../crates/centaur-font" }
 centaur-input = { path = "../crates/centaur-input" }
 centaur-lock = { path = "../crates/centaur-lock" }
@@ -23,6 +24,7 @@ centaur-rand = { path = "../crates/centaur-rand" }
 centaur-sched = { path = "../crates/centaur-sched" }
 centaur-term = { path = "../crates/centaur-term" }
 centaur-time = { path = "../crates/centaur-time" }
+centaur-vfs = { path = "../crates/centaur-vfs" }
 centaur-virtio = { path = "../crates/centaur-virtio" }
 limine = "0.6.5"
 

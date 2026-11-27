@@ -1,0 +1,16 @@
+[package]
+name = "centaur-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CentaurFS: copy-on-write B+tree filesystem with snapshots"
+
+[dependencies]
+centaur-block = { path = "../centaur-block" }
+centaur-lock = { path = "../centaur-lock" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

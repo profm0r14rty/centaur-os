@@ -11,5 +11,7 @@
 - [Locking rules](./locking.md)
 - [System calls and ABI](./syscalls.md)
 - [Capabilities](./capabilities.md)
+- [Filesystems](./filesystems.md)
+- [CentaurFS](./centaurfs.md)
 - [Driver model](./drivers.md)
 - [Tutorial: your first driver](./driver-tutorial.md)

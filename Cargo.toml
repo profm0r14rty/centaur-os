@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "kernel",
+    "tools",
     "crates/centaur-abi",
     "crates/centaur-acpi",
     "crates/centaur-block",
@@ -9,6 +10,7 @@ members = [
     "crates/centaur-cpu",
     "crates/centaur-elf",
     "crates/centaur-font",
+    "crates/centaur-fs",
     "crates/centaur-input",
     "crates/centaur-lock",
     "crates/centaur-log",
@@ -19,12 +21,14 @@ members = [
     "crates/centaur-sched",
     "crates/centaur-term",
     "crates/centaur-time",
+    "crates/centaur-vfs",
     "crates/centaur-virtio",
     "userland/centaurlib",
     "userland/init",
     "xtask",
 ]
 default-members = [
+    "tools",
     "crates/centaur-abi",
     "crates/centaur-acpi",
     "crates/centaur-block",
@@ -32,6 +36,7 @@ default-members = [
     "crates/centaur-cpu",
     "crates/centaur-elf",
     "crates/centaur-font",
+    "crates/centaur-fs",
     "crates/centaur-input",
     "crates/centaur-lock",
     "crates/centaur-log",
@@ -42,6 +47,7 @@ default-members = [
     "crates/centaur-sched",
     "crates/centaur-term",
     "crates/centaur-time",
+    "crates/centaur-vfs",
     "crates/centaur-virtio",
     "xtask",
 ]

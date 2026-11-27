@@ -118,9 +118,19 @@ name = "centaur-font"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-fs"
+version = "0.1.0"
+dependencies = [
+ "centaur-block",
+ "centaur-lock",
+ "proptest",
+]
+
+[[package]]
 name = "centaur-init"
 version = "0.1.0"
 dependencies = [
+ "centaur-abi",
  "centaurlib",
 ]
 
@@ -174,6 +184,22 @@ name = "centaur-time"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-tools"
+version = "0.1.0"
+dependencies = [
+ "centaur-fs",
+]
+
+[[package]]
+name = "centaur-vfs"
+version = "0.1.0"
+dependencies = [
+ "centaur-cap",
+ "centaur-lock",
+ "proptest",
+]
+
+[[package]]
 name = "centaur-virtio"
 version = "0.1.0"
 
@@ -218,6 +244,7 @@ dependencies = [
  "centaur-cpu",
  "centaur-elf",
  "centaur-font",
+ "centaur-fs",
  "centaur-input",
  "centaur-lock",
  "centaur-log",
@@ -228,6 +255,7 @@ dependencies = [
  "centaur-sched",
  "centaur-term",
  "centaur-time",
+ "centaur-vfs",
  "centaur-virtio",
  "limine",
 ]
@@ -836,3 +864,7 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "centaur-fs",
+ "centaur-vfs",
+]

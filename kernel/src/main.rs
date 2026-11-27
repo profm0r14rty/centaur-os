@@ -30,6 +30,7 @@ mod dma;
 mod extable;
 mod fb;
 mod features;
+mod fs;
 mod gdt;
 mod idt;
 mod input;
@@ -65,8 +66,8 @@ use core::fmt::Write;
 use centaur_log::{info, warn};
 use limine::request::MemmapResponse;
 use limine::request::{
-    ExecutableAddressRequest, FramebufferRequest, HhdmRequest, MemmapRequest, ModulesRequest,
-    RsdpRequest,
+    ExecutableAddressRequest, ExecutableCmdlineRequest, FramebufferRequest, HhdmRequest,
+    MemmapRequest, ModulesRequest, RsdpRequest,
 };
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
@@ -114,6 +115,11 @@ static EXECUTABLE_ADDRESS: ExecutableAddressRequest = ExecutableAddressRequest::
 #[used]
 #[link_section = ".requests"]
 static MODULES: ModulesRequest = ModulesRequest::new();
+
+/// Request the kernel command line.
+#[used]
+#[link_section = ".requests"]
+static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 
 /// Limine requests end marker; the bootloader ignores requests after it.
 #[used]
@@ -372,7 +378,39 @@ extern "C" fn kmain_after_switch() -> ! {
         info!(target: "driver", "{} PCI driver(s) attached", attached);
         let _ = block::init();
 
-        load_init();
+        let cmdline = CMDLINE
+            .response()
+            .map(|response| response.cmdline())
+            .unwrap_or("");
+        let mut disk_root = false;
+        if let Some(device_name) = cmdline_value(cmdline, "root") {
+            match block::by_name(device_name) {
+                Some(device) => {
+                    disk_root = fs::init_from_cfs(device);
+                    if !disk_root {
+                        warn!(target: "cfs", "root={} mount failed; falling back to initramfs", device_name);
+                    }
+                }
+                None => warn!(target: "cfs", "unknown root device '{}'", device_name),
+            }
+        }
+        if disk_root {
+            if let Some(snapshot) = cmdline_value(cmdline, "snapshot") {
+                if fs::rollback_snapshot(snapshot) {
+                    crate::kprintln!("QTEST: cfs rollback {snapshot}");
+                } else {
+                    warn!(target: "cfs", "snapshot '{}' rollback failed", snapshot);
+                }
+            }
+            if !fs::start_writeback() {
+                warn!(target: "cfs", "could not start the writeback thread");
+            }
+            if !spawn_init_from_root() {
+                warn!(target: "boot", "disk root has no usable /bin/init");
+            }
+        } else {
+            load_init();
+        }
         if !input::grant_to_init() {
             warn!(target: "input", "could not grant the input capability to PID 1");
         }
@@ -447,6 +485,9 @@ extern "C" fn kmain_after_switch() -> ! {
 
     #[cfg(feature = "qtest-shutdown")]
     {
+        if fs::cfs_mounted() && !fs::flush() {
+            warn!(target: "cfs", "flush before shutdown failed");
+        }
         crate::kprintln!("QTEST: shutdown ok");
         power::shutdown();
     }
@@ -490,6 +531,9 @@ extern "C" fn kmain_after_switch() -> ! {
         // QTEST marker, then exit QEMU via isa-debug-exit with value 0x10,
         // which QEMU turns into exit code (0x10 << 1) | 1 == 33. Without the
         // device attached this write is ignored and the kernel idles.
+        if fs::cfs_mounted() && !fs::flush() {
+            warn!(target: "cfs", "flush before exit failed");
+        }
         crate::kprintln!("QTEST: boot ok");
         cpu::isa_debug_exit(cpu::QTEST_BOOT_OK);
     }
@@ -698,10 +742,12 @@ fn user_memory_self_test() -> bool {
     passed
 }
 
-/// Load the `init` boot module as PID 1.
+/// Load PID 1 from the `initramfs.cpio` boot module.
 ///
-/// The module is still reachable through the HHDM at this point (it lives in
-/// "executable and modules" memory, which `reclaim_bootloader` leaves alone).
+/// The archive is parsed into a tmpfs, `/bin/init` is read from it, and the
+/// resulting process receives the filesystem root as its first capability
+/// (handle 0). The kernel never exposes a global root path: userspace opens
+/// everything relative to that capability.
 fn load_init() -> bool {
     let Some(response) = MODULES.response() else {
         warn!(target: "boot", "no boot modules; cannot load init");
@@ -710,21 +756,73 @@ fn load_init() -> bool {
     let Some(module) = response
         .modules()
         .iter()
-        .find(|module| module.path().contains("init"))
+        .find(|module| module.path().contains("initramfs"))
     else {
-        warn!(target: "boot", "no init module found");
+        warn!(target: "boot", "no initramfs module found");
         return false;
     };
-    match process::spawn_from_elf(module.data(), "init", &[]) {
+    if !fs::init_from_cpio(module.data()) {
+        warn!(target: "boot", "could not mount the initramfs");
+        return false;
+    }
+    if !fs::self_test() {
+        warn!(target: "boot", "initramfs self-test failed");
+        return false;
+    }
+    spawn_init_from_root()
+}
+
+/// Spawn `/bin/init` from whichever filesystem is the current root.
+fn spawn_init_from_root() -> bool {
+    let Some(root_handle) = fs::root_handle() else {
+        warn!(target: "boot", "root filesystem has no root node");
+        return false;
+    };
+    let init_file =
+        match root_handle.open_at("bin/init", 0, centaur_cap::Rights::READ, fs::mounts()) {
+            Ok(file) => file,
+            Err(error) => {
+                warn!(target: "boot", "cannot open /bin/init: {:?}", error);
+                return false;
+            }
+        };
+    let bytes = match fs::read_all(init_file.node()) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warn!(target: "boot", "cannot read /bin/init: {:?}", error);
+            return false;
+        }
+    };
+    let caps = [(
+        crate::kobject::KernelObject::File(alloc::sync::Arc::clone(&root_handle)),
+        fs::root_rights(),
+    )];
+    match process::spawn_from_elf_with_caps(&bytes, "init", &[], &caps) {
         Some(pid) => {
-            info!(target: "boot", "loaded init as PID {pid}");
+            info!(
+                target: "boot",
+                "loaded init from root as PID {pid} (root handle 0, {} bytes)",
+                bytes.len()
+            );
             true
         }
         None => {
-            warn!(target: "boot", "failed to load the init module");
+            warn!(target: "boot", "failed to load init from the root filesystem");
             false
         }
     }
+}
+
+/// Return the value of `key=` in a space-separated kernel command line.
+fn cmdline_value<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
+    for word in cmdline.split_ascii_whitespace() {
+        if let Some((name, value)) = word.split_once('=') {
+            if name == key && !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 /// Human-readable name for a Limine memory-map entry type.

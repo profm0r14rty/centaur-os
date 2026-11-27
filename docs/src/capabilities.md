@@ -42,13 +42,20 @@ so it can be tested on the host. The kernel instantiates it with
 [`KernelObject`], an enum of reference-counted objects:
 
 ```text
-KernelObject = Process(Arc<Process>) | Thread(Arc<Thread>) | Vmo(Arc<Vmo>)
+KernelObject = Process(Arc<Process>) | Thread(Arc<Thread>)
+             | Vmo(Arc<Vmo>) | Input(Arc<InputDevice>)
+             | File(Arc<FileHandle>)
 ```
 
-`Channel`, `File`, and `Socket` variants are added later. Each `Process` owns
-one handle table. `cap_dup`/`cap_drop`/`cap_info` resolve a handle in the
-current process's table; `proc_spawn` populates the child's table with exactly
-the capabilities its parent listed, each attenuated.
+`Channel` and `Socket` variants are added later. Each `Process` owns one handle
+table. `cap_dup`/`cap_drop`/`cap_info` resolve a handle in the current
+process's table; `proc_spawn` populates the child's table with exactly the
+capabilities its parent listed, each attenuated.
+
+A `File` capability is a directory or file handle from the [capability-relative
+VFS](./filesystems.md). PID 1's root directory is inserted as its first handle
+(handle `0`); children receive a root capability from their parent. A process
+has no ambient `/`, and dropping the last file handle closes the file.
 
 ## Process lifecycle
 

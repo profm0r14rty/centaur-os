@@ -41,3 +41,16 @@ pub fn init() -> usize {
 pub fn primary() -> Option<&'static dyn BlockDevice> {
     devices().into_iter().flatten().next()
 }
+
+/// Select a block device by kernel-cmdline name.
+///
+/// The values are deliberately small and stable: `virtio` and `nvme` are the
+/// only drivers Phase 7 ships. `disk` is accepted as an alias for virtio-blk
+/// because that is the common QEMU default.
+pub fn by_name(name: &str) -> Option<&'static dyn BlockDevice> {
+    match name {
+        "virtio" | "virtio-blk" | "disk" => virtio_blk::block_device(),
+        "nvme" => nvme::block_device(),
+        _ => None,
+    }
+}

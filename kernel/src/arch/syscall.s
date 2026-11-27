@@ -23,6 +23,20 @@
 .equ SYSCALL_VECTOR, 0x100
 .equ USER_RSP_OFF, 32
 .equ KERNEL_STACK_OFF, 40
+.equ FRAME_R15, 0
+.equ FRAME_R14, 8
+.equ FRAME_R13, 16
+.equ FRAME_R12, 24
+.equ FRAME_R11, 32
+.equ FRAME_R10, 40
+.equ FRAME_R9, 48
+.equ FRAME_R8, 56
+.equ FRAME_RDI, 64
+.equ FRAME_RSI, 72
+.equ FRAME_RBP, 80
+.equ FRAME_RDX, 88
+.equ FRAME_RCX, 96
+.equ FRAME_RBX, 104
 .equ FRAME_RAX, 112
 .equ FRAME_RIP, 136
 .equ FRAME_RFLAGS, 152
@@ -72,7 +86,25 @@ syscall_return:
     mov rdx, rcx
     shr rdx, 47
     jnz .Lsyscall_iretq
+
+    // Restore every user register except RAX/RCX/R11 (the ABI's result and
+    // architecturally clobbered values). RBX/RBP/R12-R15 are callee-saved, so
+    // forgetting them corrupts ordinary user code after its first syscall.
+    // RSP is restored before RBP so the frame stays addressable; no stack
+    // access happens after RSP changes.
+    mov rbx, [rbp + FRAME_RBX]
+    mov rdx, [rbp + FRAME_RDX]
+    mov rsi, [rbp + FRAME_RSI]
+    mov rdi, [rbp + FRAME_RDI]
+    mov r8, [rbp + FRAME_R8]
+    mov r9, [rbp + FRAME_R9]
+    mov r10, [rbp + FRAME_R10]
+    mov r12, [rbp + FRAME_R12]
+    mov r13, [rbp + FRAME_R13]
+    mov r14, [rbp + FRAME_R14]
+    mov r15, [rbp + FRAME_R15]
     mov rsp, [rbp + FRAME_RSP]      // restore the user RSP
+    mov rbp, [rbp + FRAME_RBP]
     swapgs
     sysretq
 

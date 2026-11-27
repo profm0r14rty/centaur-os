@@ -16,7 +16,7 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 5;
 
 /// System-call numbers.
 ///
@@ -52,6 +52,26 @@ pub enum Syscall {
     ThreadCreate = 11,
     /// Read keyboard/mouse events from an `InputDevice` capability.
     InputRead = 12,
+    /// Open a path relative to a directory capability.
+    OpenAt = 13,
+    /// Read from a file capability.
+    Read = 14,
+    /// Write to a file capability.
+    Write = 15,
+    /// Seek a file capability.
+    Seek = 16,
+    /// Query metadata through a file capability.
+    Stat = 17,
+    /// Read one directory entry through a file capability.
+    Readdir = 18,
+    /// Create a CentaurFS snapshot.
+    SnapshotCreate = 19,
+    /// List CentaurFS snapshots.
+    SnapshotList = 20,
+    /// Roll CentaurFS back to a snapshot.
+    SnapshotRollback = 21,
+    /// Delete a CentaurFS snapshot.
+    SnapshotDelete = 22,
 }
 
 impl Syscall {
@@ -71,6 +91,16 @@ impl Syscall {
             10 => Some(Self::Kill),
             11 => Some(Self::ThreadCreate),
             12 => Some(Self::InputRead),
+            13 => Some(Self::OpenAt),
+            14 => Some(Self::Read),
+            15 => Some(Self::Write),
+            16 => Some(Self::Seek),
+            17 => Some(Self::Stat),
+            18 => Some(Self::Readdir),
+            19 => Some(Self::SnapshotCreate),
+            20 => Some(Self::SnapshotList),
+            21 => Some(Self::SnapshotRollback),
+            22 => Some(Self::SnapshotDelete),
             _ => None,
         }
     }
@@ -116,14 +146,26 @@ pub enum Error {
     Ebusy = 16,
     /// File exists.
     Eexist = 17,
+    /// Not a directory.
+    Enotdir = 20,
+    /// Is a directory.
+    Eisdir = 21,
     /// Invalid argument.
     Einval = 22,
     /// No space left on device.
     Enospc = 28,
+    /// Read-only filesystem.
+    Erofs = 30,
+    /// Result too large for the buffer.
+    Erange = 34,
     /// Resource deadlock avoided.
     Edeadlk = 35,
+    /// File name too long.
+    Enametoolong = 36,
     /// Function not implemented.
     Enosys = 38,
+    /// Directory not empty.
+    Enotempty = 39,
     /// Operation not supported.
     Enotsup = 95,
 }
@@ -156,10 +198,16 @@ impl Error {
             14 => Some(Self::Efault),
             16 => Some(Self::Ebusy),
             17 => Some(Self::Eexist),
+            20 => Some(Self::Enotdir),
+            21 => Some(Self::Eisdir),
             22 => Some(Self::Einval),
             28 => Some(Self::Enospc),
+            30 => Some(Self::Erofs),
+            34 => Some(Self::Erange),
             35 => Some(Self::Edeadlk),
+            36 => Some(Self::Enametoolong),
             38 => Some(Self::Enosys),
+            39 => Some(Self::Enotempty),
             95 => Some(Self::Enotsup),
             _ => None,
         }
@@ -235,6 +283,73 @@ pub struct CapTransfer {
     pub rights: u64,
 }
 
+/// The raw handle that PID 1 receives as its bootstrap root directory.
+///
+/// A fresh process has an empty handle table, so the kernel inserts the init
+/// root capability first: index 0, generation 0. Other processes receive their
+/// root capability from their parent through [`Syscall::ProcSpawn`] and use the
+/// handle value the parent passes them.
+pub const BOOTSTRAP_ROOT_HANDLE: u64 = 0;
+
+/// Open flag: the returned handle may read.
+pub const OPEN_READ: u32 = 1 << 0;
+/// Open flag: the returned handle may write.
+pub const OPEN_WRITE: u32 = 1 << 1;
+/// Open flag: create a regular file if the final component is missing.
+pub const OPEN_CREATE: u32 = 1 << 2;
+/// Open flag: fail unless the object is a directory.
+pub const OPEN_DIRECTORY: u32 = 1 << 3;
+
+/// Capability right: read (`centaur_cap::Rights::READ`).
+pub const RIGHT_READ: u64 = 1 << 0;
+/// Capability right: write (`centaur_cap::Rights::WRITE`).
+pub const RIGHT_WRITE: u64 = 1 << 1;
+/// Capability right: duplicate (`centaur_cap::Rights::DUP`).
+pub const RIGHT_DUP: u64 = 1 << 3;
+/// Capability right: transfer to a child (`centaur_cap::Rights::TRANSFER`).
+pub const RIGHT_TRANSFER: u64 = 1 << 4;
+
+/// Seek origin: the start of the file.
+pub const SEEK_SET: u32 = 0;
+/// Seek origin: the current file offset.
+pub const SEEK_CUR: u32 = 1;
+/// Seek origin: the end of the file.
+pub const SEEK_END: u32 = 2;
+
+/// File kind: a regular file.
+pub const FILE_KIND_FILE: u32 = 0;
+/// File kind: a directory.
+pub const FILE_KIND_DIRECTORY: u32 = 1;
+
+/// Metadata returned by [`Syscall::Stat`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileStat {
+    /// Stable inode number within the filesystem.
+    pub ino: u64,
+    /// File size in bytes (zero for directories).
+    pub size: u64,
+    /// [`FILE_KIND_FILE`] or [`FILE_KIND_DIRECTORY`].
+    pub kind: u32,
+    /// Unix-style mode bits, including the file type.
+    pub mode: u32,
+}
+
+/// Header copied before a directory-entry name by [`Syscall::Readdir`].
+///
+/// The syscall writes this header followed immediately by `name_len` bytes of
+/// UTF-8 name and returns the next cursor. A zero return means end-of-directory.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirEntryHeader {
+    /// Inode number of the entry.
+    pub ino: u64,
+    /// [`FILE_KIND_FILE`] or [`FILE_KIND_DIRECTORY`].
+    pub kind: u32,
+    /// Number of name bytes that follow the header.
+    pub name_len: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{decode_ret, Error, Syscall, ABI_VERSION};
@@ -246,11 +361,11 @@ mod tests {
 
     #[test]
     fn syscall_numbers_round_trip() {
-        for number in 0..=12u64 {
+        for number in 0..=22u64 {
             let syscall = Syscall::from_u64(number).expect("known syscall");
             assert_eq!(syscall.number(), number);
         }
-        assert_eq!(Syscall::from_u64(13), None);
+        assert_eq!(Syscall::from_u64(23), None);
         assert_eq!(Syscall::from_u64(u64::MAX), None);
     }
 
@@ -259,8 +374,19 @@ mod tests {
         assert_eq!(Error::Enosys.errno(), 38);
         assert_eq!(Error::Enosys.to_ret(), -38);
         assert_eq!(Error::Efault.to_ret(), -14);
+        assert_eq!(Error::Enotdir.to_ret(), -20);
+        assert_eq!(Error::Enametoolong.to_ret(), -36);
+        assert_eq!(Error::Enotempty.to_ret(), -39);
         assert_eq!(Error::from_errno(38), Some(Error::Enosys));
+        assert_eq!(Error::from_errno(20), Some(Error::Enotdir));
         assert_eq!(Error::from_errno(0), None);
+    }
+
+    #[test]
+    fn filesystem_structs_have_stable_layouts() {
+        assert_eq!(core::mem::size_of::<super::FileStat>(), 24);
+        assert_eq!(core::mem::size_of::<super::DirEntryHeader>(), 16);
+        assert_eq!(super::BOOTSTRAP_ROOT_HANDLE, 0);
     }
 
     #[test]

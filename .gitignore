@@ -1,5 +1,9 @@
 # Rust build output
 /target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/Cargo.lock
 
 # ISO images and the staging tree used to build them
 *.iso

@@ -131,8 +131,27 @@ pub fn load(bytes: &[u8], args: &[&[u8]]) -> Option<LoadedImage> {
 
 /// Load `bytes` and spawn it as a new process. Returns the new pid, or `None`
 /// when loading or spawning fails.
+#[allow(dead_code)] // the no-capability spawn path, kept for future exec/spawn callers
 pub fn spawn_from_elf(bytes: &[u8], name: &str, args: &[&[u8]]) -> Option<u64> {
+    spawn_from_elf_with_caps(bytes, name, args, &[])
+}
+
+/// Load `bytes` and spawn it with an initial capability set.
+///
+/// The capabilities are inserted in order, so PID 1's first capability is its
+/// bootstrap root (handle index 0, generation 0) when the kernel supplies one.
+pub fn spawn_from_elf_with_caps(
+    bytes: &[u8],
+    name: &str,
+    args: &[&[u8]],
+    caps: &[(KernelObject, Rights)],
+) -> Option<u64> {
     let image = load(bytes, args)?;
+
+    let mut handles = HandleTable::new();
+    for (object, rights) in caps {
+        handles.insert(object.clone(), *rights);
+    }
 
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let process = Arc::new(Process {
@@ -140,7 +159,7 @@ pub fn spawn_from_elf(bytes: &[u8], name: &str, args: &[&[u8]]) -> Option<u64> {
         address_space: image.space,
         threads: Vec::new(),
         exit_status: None,
-        handles: HandleTable::new(),
+        handles,
         parent: None,
         state: ProcessState::Running,
         exited: WaitQueue::new(),

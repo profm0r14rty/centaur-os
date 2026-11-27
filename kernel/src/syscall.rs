@@ -10,12 +10,16 @@
 //! `MG 5.2`, so [`Syscall::GetPid`] returns a placeholder and [`Syscall::Exit`]
 //! terminates the calling thread.
 
-use centaur_abi::{Error, InputEvent, Syscall, Timespec};
+use centaur_abi::{
+    Error, InputEvent, Syscall, Timespec, FILE_KIND_DIRECTORY, FILE_KIND_FILE, SEEK_CUR, SEEK_END,
+    SEEK_SET,
+};
 use centaur_cap::{Handle, Rights};
 use centaur_cpu::TrapFrame;
 use centaur_log::info;
+use centaur_vfs::{FileHandle, SeekFrom};
 
-use crate::{cap, console, cpu, input, mm, process, sched};
+use crate::{cap, console, cpu, fs, input, mm, process, sched};
 
 /// `IA32_EFER` model-specific register.
 const EFER: u32 = 0xC000_0080;
@@ -99,6 +103,42 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         Some(Syscall::InputRead) => {
             input_read(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
         }
+        Some(Syscall::OpenAt) => open_at(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+            frame.r8,
+        ),
+        Some(Syscall::Read) => file_read(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
+        Some(Syscall::Write) => file_write(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
+        Some(Syscall::Seek) => file_seek(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi as i64,
+            frame.rdx,
+        ),
+        Some(Syscall::Stat) => file_stat(cap::current_process(), frame.rdi, frame.rsi),
+        Some(Syscall::Readdir) => readdir(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
+        Some(Syscall::SnapshotCreate) => {
+            snapshot_create(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
+        Some(Syscall::SnapshotList) => {
+            snapshot_list(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
+        Some(Syscall::SnapshotRollback) => {
+            snapshot_rollback(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
+        Some(Syscall::SnapshotDelete) => {
+            snapshot_delete(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
         None => Err(Error::Enosys),
     };
     frame.rax = encode(result);
@@ -178,6 +218,336 @@ fn input_read(
     };
     mm::usercopy::copy_to_user(buffer, bytes).map_err(|_| Error::Efault)?;
     Ok(copied as u64)
+}
+
+/// Resolve a handle to a file object and the rights of the table entry.
+///
+/// Rights on the table entry and rights inside the [`FileHandle`] are kept in
+/// sync when the handle is created; `cap_dup` can attenuate the table entry, so
+/// every syscall checks the table rights before touching the object.
+fn resolve_file(
+    process: *mut process::Process,
+    handle_raw: u64,
+) -> Result<(alloc::sync::Arc<FileHandle>, Rights), Error> {
+    if process.is_null() {
+        return Err(Error::Eperm);
+    }
+    let handle = Handle::from_raw(handle_raw);
+    // SAFETY: the calling thread owns the process handle table; this clone
+    // releases the borrow before any user memory is touched.
+    let object = unsafe { (*process).handles.get(handle) }
+        .cloned()
+        .ok_or(Error::Ebadf)?;
+    // SAFETY: as above; `rights` only reads the table entry.
+    let rights = unsafe { (*process).handles.rights(handle) }.ok_or(Error::Ebadf)?;
+    let crate::kobject::KernelObject::File(file) = object else {
+        return Err(Error::Einval);
+    };
+    Ok((file, rights))
+}
+
+/// Maximum bytes in a path passed to `open_at`.
+const PATH_MAX: usize = centaur_vfs::PATH_MAX;
+/// Maximum bytes copied in one read/write syscall chunk.
+const FILE_IO_CHUNK: usize = 4096;
+/// Size of the metadata record written by `stat`.
+const FILE_STAT_LEN: usize = 24;
+/// Size of the header written by `readdir`.
+const DIRENT_HEADER_LEN: usize = 16;
+
+/// `open_at(dir, path, len, flags, rights)`: open a path below a directory
+/// capability and return a new file-capability handle.
+fn open_at(
+    process: *mut process::Process,
+    dir_raw: u64,
+    path_pointer: u64,
+    path_len: u64,
+    flags: u64,
+    rights_mask: u64,
+) -> Result<u64, Error> {
+    let (dir, table_rights) = resolve_file(process, dir_raw)?;
+    let length = usize::try_from(path_len).map_err(|_| Error::Enametoolong)?;
+    if length > PATH_MAX {
+        return Err(Error::Enametoolong);
+    }
+    let mut bytes = alloc::vec![0u8; length];
+    if length > 0 {
+        mm::usercopy::copy_from_user(&mut bytes, path_pointer).map_err(|_| Error::Efault)?;
+    }
+    let path = core::str::from_utf8(&bytes).map_err(|_| Error::Einval)?;
+    if path.as_bytes().contains(&0) {
+        return Err(Error::Einval);
+    }
+    if !table_rights.contains(Rights::READ) {
+        return Err(Error::Eperm);
+    }
+    let create = flags & (centaur_abi::OPEN_CREATE as u64) != 0;
+    if create && !table_rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    let requested = Rights::from_bits_retain(rights_mask as u32) & table_rights;
+    let file = dir
+        .open_at(path, flags as u32, requested, fs::mounts())
+        .map_err(fs::map_error)?;
+    let rights = file.rights();
+    let handle = if process.is_null() {
+        return Err(Error::Eperm);
+    } else {
+        // SAFETY: `process` is live; the syscall runs on its owning thread.
+        unsafe {
+            (*process).handles.insert(
+                crate::kobject::KernelObject::File(alloc::sync::Arc::new(file)),
+                rights,
+            )
+        }
+    };
+    Ok(handle.to_raw())
+}
+
+/// `read(handle, buffer, len)`: copy file bytes to user memory.
+fn file_read(
+    process: *mut process::Process,
+    handle_raw: u64,
+    buffer: u64,
+    len: u64,
+) -> Result<u64, Error> {
+    let (file, rights) = resolve_file(process, handle_raw)?;
+    if !rights.contains(Rights::READ) {
+        return Err(Error::Eperm);
+    }
+    let mut remaining = usize::try_from(len).map_err(|_| Error::Einval)?;
+    let mut offset = 0u64;
+    let mut scratch = [0u8; FILE_IO_CHUNK];
+    let mut total = 0usize;
+    while remaining > 0 {
+        let chunk = remaining.min(FILE_IO_CHUNK);
+        let count = file.read(&mut scratch[..chunk]).map_err(fs::map_error)?;
+        if count == 0 {
+            break;
+        }
+        let destination = buffer.checked_add(offset).ok_or(Error::Efault)?;
+        mm::usercopy::copy_to_user(destination, &scratch[..count]).map_err(|_| Error::Efault)?;
+        offset += count as u64;
+        total += count;
+        remaining -= count;
+        if count < chunk {
+            break;
+        }
+    }
+    Ok(total as u64)
+}
+
+/// `write(handle, buffer, len)`: copy user bytes into a file.
+fn file_write(
+    process: *mut process::Process,
+    handle_raw: u64,
+    buffer: u64,
+    len: u64,
+) -> Result<u64, Error> {
+    let (file, rights) = resolve_file(process, handle_raw)?;
+    if !rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    let mut remaining = usize::try_from(len).map_err(|_| Error::Einval)?;
+    let mut offset = 0u64;
+    let mut scratch = [0u8; FILE_IO_CHUNK];
+    let mut total = 0usize;
+    while remaining > 0 {
+        let chunk = remaining.min(FILE_IO_CHUNK);
+        let source = buffer.checked_add(offset).ok_or(Error::Efault)?;
+        mm::usercopy::copy_from_user(&mut scratch[..chunk], source).map_err(|_| Error::Efault)?;
+        let count = file.write(&scratch[..chunk]).map_err(fs::map_error)?;
+        offset += count as u64;
+        total += count;
+        remaining -= count;
+        if count < chunk {
+            break;
+        }
+    }
+    Ok(total as u64)
+}
+
+/// `seek(handle, offset, whence)`: reposition a file handle.
+fn file_seek(
+    process: *mut process::Process,
+    handle_raw: u64,
+    offset: i64,
+    whence: u64,
+) -> Result<u64, Error> {
+    let (file, _) = resolve_file(process, handle_raw)?;
+    let from = match whence as u32 {
+        SEEK_SET => SeekFrom::Start,
+        SEEK_CUR => SeekFrom::Current,
+        SEEK_END => SeekFrom::End,
+        _ => return Err(Error::Einval),
+    };
+    file.seek(from, offset).map_err(fs::map_error)
+}
+
+/// `stat(handle, buffer)`: copy a 24-byte metadata record to user memory.
+fn file_stat(process: *mut process::Process, handle_raw: u64, buffer: u64) -> Result<u64, Error> {
+    let (file, rights) = resolve_file(process, handle_raw)?;
+    if !rights.contains(Rights::READ) {
+        return Err(Error::Eperm);
+    }
+    let metadata = file.stat().map_err(fs::map_error)?;
+    let mut bytes = [0u8; FILE_STAT_LEN];
+    bytes[0..8].copy_from_slice(&metadata.ino.to_le_bytes());
+    bytes[8..16].copy_from_slice(&metadata.size.to_le_bytes());
+    let kind = kind_number(metadata.kind);
+    bytes[16..20].copy_from_slice(&kind.to_le_bytes());
+    bytes[20..24].copy_from_slice(&metadata.mode.to_le_bytes());
+    mm::usercopy::copy_to_user(buffer, &bytes).map_err(|_| Error::Efault)?;
+    Ok(FILE_STAT_LEN as u64)
+}
+
+/// `readdir(handle, cursor, buffer, len)`: copy one entry header and name.
+///
+/// Returns the next cursor, or zero at end-of-directory.
+fn readdir(
+    process: *mut process::Process,
+    handle_raw: u64,
+    cursor: u64,
+    buffer: u64,
+    buffer_len: u64,
+) -> Result<u64, Error> {
+    let (file, rights) = resolve_file(process, handle_raw)?;
+    if !rights.contains(Rights::READ) {
+        return Err(Error::Eperm);
+    }
+    let Some(entry) = file.readdir(cursor).map_err(fs::map_error)? else {
+        return Ok(0);
+    };
+    let name = entry.name.as_bytes();
+    let needed = DIRENT_HEADER_LEN
+        .checked_add(name.len())
+        .ok_or(Error::Einval)?;
+    let available = usize::try_from(buffer_len).map_err(|_| Error::Einval)?;
+    if available < needed {
+        return Err(Error::Erange);
+    }
+    let mut header = [0u8; DIRENT_HEADER_LEN];
+    header[0..8].copy_from_slice(&entry.ino.to_le_bytes());
+    let kind = kind_number(entry.kind);
+    header[8..12].copy_from_slice(&kind.to_le_bytes());
+    header[12..16].copy_from_slice(&(name.len() as u32).to_le_bytes());
+    mm::usercopy::copy_to_user(buffer, &header).map_err(|_| Error::Efault)?;
+    let name_pointer = buffer
+        .checked_add(DIRENT_HEADER_LEN as u64)
+        .ok_or(Error::Efault)?;
+    mm::usercopy::copy_to_user(name_pointer, name).map_err(|_| Error::Efault)?;
+    cursor.checked_add(1).ok_or(Error::Einval)
+}
+
+/// Copy a user string argument of bounded length.
+fn user_string(pointer: u64, length: u64) -> Result<alloc::string::String, Error> {
+    let length = usize::try_from(length).map_err(|_| Error::Enametoolong)?;
+    if length > 255 {
+        return Err(Error::Enametoolong);
+    }
+    let mut bytes = alloc::vec![0u8; length];
+    if length > 0 {
+        mm::usercopy::copy_from_user(&mut bytes, pointer).map_err(|_| Error::Efault)?;
+    }
+    if bytes.contains(&0) {
+        return Err(Error::Einval);
+    }
+    core::str::from_utf8(&bytes)
+        .map(alloc::string::String::from)
+        .map_err(|_| Error::Einval)
+}
+
+/// Require a handle that refers to the CentaurFS root node.
+fn cfs_capability(
+    process: *mut process::Process,
+    handle_raw: u64,
+    required: Rights,
+) -> Result<(), Error> {
+    let (file, rights) = resolve_file(process, handle_raw)?;
+    if !rights.contains(required) {
+        return Err(Error::Eperm);
+    }
+    let node = file.node();
+    if node
+        .as_any()
+        .and_then(|any| any.downcast_ref::<crate::fs::CfsNode>())
+        .is_none()
+    {
+        return Err(Error::Enotsup);
+    }
+    Ok(())
+}
+
+/// `snapshot_create(root, name, len)`.
+fn snapshot_create(
+    process: *mut process::Process,
+    handle_raw: u64,
+    name_pointer: u64,
+    name_len: u64,
+) -> Result<u64, Error> {
+    cfs_capability(process, handle_raw, Rights::READ | Rights::WRITE)?;
+    let name = user_string(name_pointer, name_len)?;
+    fs::create_snapshot(&name).map_err(fs::map_error)
+}
+
+/// `snapshot_list(root, buffer, len)` writes one name per line.
+fn snapshot_list(
+    process: *mut process::Process,
+    handle_raw: u64,
+    buffer: u64,
+    buffer_len: u64,
+) -> Result<u64, Error> {
+    cfs_capability(process, handle_raw, Rights::READ)?;
+    let snapshots = fs::list_snapshots().ok_or(Error::Enotsup)?;
+    let mut bytes = alloc::vec::Vec::new();
+    for snapshot in snapshots {
+        bytes.extend_from_slice(snapshot.name.as_bytes());
+        bytes.push(b'\n');
+    }
+    let available = usize::try_from(buffer_len).map_err(|_| Error::Einval)?;
+    if available < bytes.len() {
+        return Err(Error::Erange);
+    }
+    mm::usercopy::copy_to_user(buffer, &bytes).map_err(|_| Error::Efault)?;
+    Ok(bytes.len() as u64)
+}
+
+/// `snapshot_rollback(root, name, len)`.
+fn snapshot_rollback(
+    process: *mut process::Process,
+    handle_raw: u64,
+    name_pointer: u64,
+    name_len: u64,
+) -> Result<u64, Error> {
+    cfs_capability(process, handle_raw, Rights::READ | Rights::WRITE)?;
+    let name = user_string(name_pointer, name_len)?;
+    if fs::rollback_snapshot(&name) {
+        Ok(0)
+    } else {
+        Err(Error::Enoent)
+    }
+}
+
+/// `snapshot_delete(root, name, len)`.
+fn snapshot_delete(
+    process: *mut process::Process,
+    handle_raw: u64,
+    name_pointer: u64,
+    name_len: u64,
+) -> Result<u64, Error> {
+    cfs_capability(process, handle_raw, Rights::READ | Rights::WRITE)?;
+    let name = user_string(name_pointer, name_len)?;
+    fs::delete_snapshot(&name)
+        .map(|()| 0)
+        .map_err(fs::map_error)
+}
+
+/// Convert a VFS file kind to the ABI discriminant.
+fn kind_number(kind: centaur_vfs::FileType) -> u32 {
+    match kind {
+        centaur_vfs::FileType::File => FILE_KIND_FILE,
+        centaur_vfs::FileType::Directory => FILE_KIND_DIRECTORY,
+    }
 }
 
 /// Sleep for the duration in the user [`Timespec`] at `pointer`.

@@ -1,0 +1,20 @@
+[package]
+name = "centaur-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host tools for CentaurFS: mkfs-centaurfs and cfsck"
+
+[dependencies]
+centaur-fs = { path = "../crates/centaur-fs" }
+
+[[bin]]
+name = "mkfs-centaurfs"
+path = "src/mkfs.rs"
+
+[[bin]]
+name = "cfsck"
+path = "src/cfsck.rs"
+
+[lints]
+workspace = true
