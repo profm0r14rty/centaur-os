@@ -1,22 +1,36 @@
 //! Chiron kernel entry point and early boot.
 //!
-//! [`_start`] hands off to [`kmain`], which initialises COM1, prints a banner,
-//! dumps the memory map and HHDM offset reported by Limine, emits the
-//! `QTEST: boot ok` marker, then halts.
+//! [`_start`] records the stack bounds and hands off to [`kmain`], which
+//! initialises COM1, validates and attaches Limine's framebuffer, installs the
+//! console and logger, prints the boot banner and memory map, and finally emits
+//! the `QTEST: boot ok` marker before halting.
+//!
+//! With the `qtest-panic` feature the kernel deliberately panics after the boot
+//! information instead, which lets `cargo xtask qtest` exercise the panic path.
 
 #![no_std]
 #![no_main]
 
+mod console;
+mod cpu;
+mod fb;
+mod log;
+mod panic;
 mod serial;
+mod time;
 
 use core::fmt::Write;
-use core::panic::PanicInfo;
 
+use centaur_log::{debug, info, warn};
 use limine::request::{
     ExecutableAddressRequest, FramebufferRequest, HhdmRequest, MemmapRequest, ModulesRequest,
     RsdpRequest,
 };
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
+
+use crate::console::Console;
+use crate::fb::FbConsole;
+use crate::serial::SerialPort;
 
 /// Limine requests start marker; the bootloader ignores requests before it.
 #[used]
@@ -28,7 +42,7 @@ static REQUESTS_START: RequestsStartMarker = RequestsStartMarker::new();
 #[link_section = ".requests"]
 static BASE_REVISION: BaseRevision = BaseRevision::new();
 
-/// Request a framebuffer (not drawn to yet, but part of the boot contract).
+/// Request a framebuffer.
 #[used]
 #[link_section = ".requests"]
 static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
@@ -69,28 +83,51 @@ static REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
 /// set up; there is no C runtime, so we cannot unwind or return.
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    cpu::init_stack_bounds();
     kmain();
 }
 
-/// Main kernel routine: initialise serial, report boot information, then halt.
+/// Main kernel routine: bring up the console and logger, report boot
+/// information, then either run the normal smoke-test exit or panic on purpose.
 fn kmain() -> ! {
-    let mut serial = serial::SerialPort::com1();
+    let mut serial = SerialPort::com1();
     serial.init();
-
-    let _ = writeln!(serial, "CentaurOS / Chiron kernel booting");
+    let _ = writeln!(serial, "CentaurOS / Chiron kernel booting (early serial)");
 
     if !BASE_REVISION.is_supported() {
         let _ = writeln!(serial, "warning: unsupported Limine base revision");
     }
 
+    let framebuffer = attach_framebuffer(&mut serial);
+    let mut boot_console = Console::new(serial);
+    boot_console.set_fb(framebuffer);
+    console::init(boot_console);
+    log::init();
+
+    info!(target: "boot", "CentaurOS / Chiron kernel booting");
+    if !BASE_REVISION.is_supported() {
+        warn!(target: "boot", "unsupported Limine base revision");
+    }
+
+    if let Some((width, height, cols, rows)) = console::with(|c| c.fb_geometry()).flatten() {
+        info!(
+            target: "fb",
+            "framebuffer {}x{} text {}x{}",
+            width,
+            height,
+            cols,
+            rows
+        );
+    }
+
     if let Some(resp) = HHDM.response() {
-        let _ = writeln!(serial, "HHDM offset: {:#x}", resp.offset);
+        info!(target: "mm", "HHDM offset: {:#x}", resp.offset);
     }
 
     if let Some(resp) = MEMORY_MAP.response() {
         for entry in resp.entries() {
-            let _ = writeln!(
-                serial,
+            info!(
+                target: "mm",
                 "memmap: {:#x}-{:#x} type={} ({})",
                 entry.base,
                 entry.base + entry.length,
@@ -100,23 +137,55 @@ fn kmain() -> ! {
         }
     }
 
-    // QTEST marker, then exit QEMU via isa-debug-exit with value 0x10, which
-    // QEMU turns into exit code (0x10 << 1) | 1 == 33.
-    let _ = writeln!(serial, "QTEST: boot ok");
-    // SAFETY: port 0xf4 is the isa-debug-exit device when attached; writing
-    // 0x10 asks QEMU to exit with code 33. Without the device the write is a
-    // no-op.
-    unsafe {
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") 0xf4u16,
-            in("al") 0x10u8,
-            options(nomem, nostack, preserves_flags),
-        );
+    // A debug record is filtered out at the default Info level; it documents
+    // that the runtime filter is in effect without adding noise to the boot
+    // log.
+    debug!(target: "boot", "logger filter is Info by default");
+
+    // Exercise the RX path without blocking: if a byte was typed into the
+    // serial console during boot, report it. qtest sends no input, so this is
+    // normally silent.
+    if let Some(byte) = console::with(|c| c.serial_mut().try_read_byte()).flatten() {
+        info!(target: "serial", "RX: {:#04x}", byte);
     }
 
-    loop {
-        hlt();
+    #[cfg(feature = "qtest-panic")]
+    {
+        info!(target: "qtest", "panic-expected: triggering");
+        crate::kprintln!("QTEST: panic-expected");
+        panic!("qtest panic-expected");
+    }
+
+    #[cfg(not(feature = "qtest-panic"))]
+    {
+        // QTEST marker, then exit QEMU via isa-debug-exit with value 0x10,
+        // which QEMU turns into exit code (0x10 << 1) | 1 == 33. Without the
+        // device attached this write is ignored and the kernel idles.
+        crate::kprintln!("QTEST: boot ok");
+        cpu::isa_debug_exit(cpu::QTEST_BOOT_OK);
+        cpu::halt_loop();
+    }
+}
+
+/// Validate and construct the framebuffer console.
+///
+/// Any failure is reported on serial and leaves the kernel with serial-only
+/// output; a broken framebuffer must never prevent boot.
+fn attach_framebuffer(serial: &mut SerialPort) -> Option<FbConsole> {
+    let response = FRAMEBUFFER.response()?;
+    let framebuffer = response.framebuffers().first()?;
+    match FbConsole::from_limine(framebuffer) {
+        Ok(console) => Some(console),
+        Err(error) => {
+            let _ = writeln!(
+                serial,
+                "warning: framebuffer disabled: {} (bpp={}, pitch={})",
+                error.message(),
+                framebuffer.bpp,
+                framebuffer.pitch,
+            );
+            None
+        }
     }
 }
 
@@ -138,23 +207,5 @@ fn memmap_type(type_: u64) -> &'static str {
         MEMMAP_FRAMEBUFFER => "framebuffer",
         MEMMAP_MAPPED_RESERVED => "mapped-reserved",
         _ => "unknown",
-    }
-}
-
-/// Halt the CPU until the next interrupt.
-#[inline]
-fn hlt() {
-    // SAFETY: `hlt` only idles the CPU until an interrupt arrives; it is
-    // always safe to execute.
-    unsafe {
-        core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-    }
-}
-
-/// Kernel panic handler: halt forever.
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {
-        hlt();
     }
 }

@@ -1,7 +1,22 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "crates/centaur-abi", "xtask"]
-default-members = ["crates/centaur-abi", "xtask"]
+members = [
+    "kernel",
+    "crates/centaur-abi",
+    "crates/centaur-font",
+    "crates/centaur-lock",
+    "crates/centaur-log",
+    "crates/centaur-term",
+    "xtask",
+]
+default-members = [
+    "crates/centaur-abi",
+    "crates/centaur-font",
+    "crates/centaur-lock",
+    "crates/centaur-log",
+    "crates/centaur-term",
+    "xtask",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,3 +29,8 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+
+# Keep enough DWARF in release kernels for `cargo xtask symbolize` to resolve
+# panic backtraces to file:line without affecting generated code.
+[profile.release]
+debug = "line-tables-only"

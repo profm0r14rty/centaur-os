@@ -6,7 +6,16 @@ license.workspace = true
 description = "The Chiron kernel for CentaurOS"
 
 [dependencies]
+centaur-font = { path = "../crates/centaur-font" }
+centaur-lock = { path = "../crates/centaur-lock" }
+centaur-log = { path = "../crates/centaur-log" }
+centaur-term = { path = "../crates/centaur-term" }
 limine = "0.6.5"
+
+[features]
+# Deliberately panic during boot so `cargo xtask qtest` can exercise the panic
+# path (expected QEMU exit code 35).
+qtest-panic = []
 
 [lints]
 workspace = true

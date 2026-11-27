@@ -1,0 +1,125 @@
+//! Console multiplexer.
+//!
+//! Every formatted write goes to all active sinks. Serial is always present
+//! (it is the only sink available before Limine's framebuffer is validated);
+//! the framebuffer is attached once it has been checked.
+//!
+//! The global console lives behind an [`IrqSpinLock`], so logging from an
+//! interrupt handler cannot interleave with a foreground write. The panic path
+//! uses [`panic_write`], which tries the same lock without spinning and falls
+//! back to serial if the lock is unavailable.
+
+use core::fmt::{self, Write};
+
+use centaur_lock::IrqSpinLock;
+
+use crate::fb::FbConsole;
+use crate::serial::SerialPort;
+
+/// A console that writes to serial and, when available, the framebuffer.
+pub struct Console {
+    serial: SerialPort,
+    fb: Option<FbConsole>,
+}
+
+impl Console {
+    /// Create a serial-only console.
+    pub fn new(serial: SerialPort) -> Self {
+        Self { serial, fb: None }
+    }
+
+    /// Attach (or detach) a framebuffer console.
+    pub fn set_fb(&mut self, fb: Option<FbConsole>) {
+        self.fb = fb;
+    }
+
+    /// Borrow the serial port, for example to poll for received bytes.
+    pub fn serial_mut(&mut self) -> &mut SerialPort {
+        &mut self.serial
+    }
+
+    /// Return framebuffer dimensions as `(width, height, cols, rows)`, if one
+    /// is attached.
+    pub fn fb_geometry(&self) -> Option<(usize, usize, usize, usize)> {
+        self.fb
+            .as_ref()
+            .map(|fb| (fb.width(), fb.height(), fb.cols(), fb.rows()))
+    }
+
+    /// Write a string to every active sink.
+    pub fn write_str(&mut self, text: &str) {
+        let _ = self.serial.write_str(text);
+        if let Some(fb) = &mut self.fb {
+            fb.write_str(text);
+        }
+    }
+}
+
+impl fmt::Write for Console {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        Console::write_str(self, text);
+        Ok(())
+    }
+}
+
+/// The global console, installed by [`init`].
+static CONSOLE: IrqSpinLock<Option<Console>> = IrqSpinLock::new(None);
+
+/// Install the global console. Called once from `kmain`.
+pub fn init(console: Console) {
+    *CONSOLE.lock() = Some(console);
+}
+
+/// Run `f` with exclusive access to the console, if it has been installed.
+///
+/// Returns `None` when no console exists yet.
+pub fn with<R>(f: impl FnOnce(&mut Console) -> R) -> Option<R> {
+    let mut guard = CONSOLE.lock();
+    guard.as_mut().map(f)
+}
+
+/// Like [`with`], but never spins. Used by the panic path.
+///
+/// Returns `None` if the console is not installed or the lock is busy.
+pub fn try_with<R>(f: impl FnOnce(&mut Console) -> R) -> Option<R> {
+    let mut guard = CONSOLE.try_lock()?;
+    guard.as_mut().map(f)
+}
+
+/// Write formatted arguments to the global console.
+///
+/// This is the implementation behind [`kprint!`] and [`kprintln!`].
+pub fn write_args(args: fmt::Arguments<'_>) {
+    let _ = with(|console| console.write_fmt(args));
+}
+
+/// Best-effort write for the panic path.
+///
+/// Returns `true` if the console was written, or `false` if the console was
+/// not installed or its lock was busy. The caller can then fall back to raw
+/// serial output.
+pub fn panic_write(args: fmt::Arguments<'_>) -> bool {
+    try_with(|console| {
+        let _ = console.write_fmt(args);
+    })
+    .is_some()
+}
+
+/// Print formatted text to the console without a trailing newline.
+#[macro_export]
+macro_rules! kprint {
+    ($($arg:tt)*) => {
+        $crate::console::write_args(format_args!($($arg)*))
+    };
+}
+
+/// Print formatted text to the console followed by a newline.
+#[macro_export]
+macro_rules! kprintln {
+    () => {
+        $crate::console::write_args(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::console::write_args(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}

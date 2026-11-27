@@ -73,7 +73,7 @@ fn cargo(args: &[&str]) -> Result<(), String> {
 }
 
 /// Run a cargo subcommand against the kernel crate using the custom target.
-fn kernel(subcommand: &str, extra: &[&str]) -> Result<(), String> {
+fn kernel(subcommand: &str, extra: &[&str], features: &[&str]) -> Result<(), String> {
     let mut args = vec![
         subcommand.to_string(),
         "-p".to_string(),
@@ -84,6 +84,10 @@ fn kernel(subcommand: &str, extra: &[&str]) -> Result<(), String> {
         format!("-Zbuild-std={BUILD_STD}"),
         format!("-Zbuild-std-features={BUILD_STD_FEATURES}"),
     ];
+    if !features.is_empty() {
+        args.push("--features".to_string());
+        args.push(features.join(","));
+    }
     args.extend(extra.iter().map(|s| s.to_string()));
     run_owned("cargo", &args)
 }
@@ -108,21 +112,50 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("clippy") => clippy(),
         Some("test") => test(),
         Some("check") => check(),
-        Some("iso") => iso(),
+        Some("iso") => iso(&args[1..]),
         Some("run") => run_qemu(&args[1..]),
-        Some("qtest") => qtest(),
+        Some("qtest") => qtest(&args[1..]),
+        Some("symbolize") => symbolize(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest>");
+            eprintln!("usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|symbolize>");
             Err("unknown or missing subcommand".to_string())
         }
     }
 }
 
-/// `build [--release]` — build the kernel ELF.
+/// `build [--release] [--features a,b]` — build the kernel ELF.
 fn build(args: &[String]) -> Result<(), String> {
     let release = args.iter().any(|a| a == "--release");
+    let features = parse_features(args)?;
     step("build kernel");
-    kernel("build", if release { &["--release"] } else { &[] })
+    kernel(
+        "build",
+        if release { &["--release"] } else { &[] },
+        &features,
+    )
+}
+
+/// Parse an optional `--features a,b` flag into a borrowed string list.
+fn parse_features(args: &[String]) -> Result<Vec<&str>, String> {
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--features" {
+            let value = args
+                .get(index + 1)
+                .ok_or("--features requires a comma-separated argument")?;
+            let features: Vec<&str> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if features.is_empty() {
+                return Err("--features requires at least one feature".to_string());
+            }
+            return Ok(features);
+        }
+        index += 1;
+    }
+    Ok(Vec::new())
 }
 
 /// `fmt` — format the whole workspace in place.
@@ -136,7 +169,7 @@ fn clippy() -> Result<(), String> {
     step("clippy (host)");
     cargo(&["clippy", "--all-targets", "--", "-D", "warnings"])?;
     step("clippy (kernel)");
-    kernel("clippy", &["--", "-D", "warnings"])
+    kernel("clippy", &["--", "-D", "warnings"], &[])
 }
 
 /// `test` — run host unit tests (workspace default members).
@@ -152,18 +185,19 @@ fn check() -> Result<(), String> {
     step("clippy (host)");
     cargo(&["clippy", "--all-targets", "--", "-D", "warnings"])?;
     step("clippy (kernel)");
-    kernel("clippy", &["--", "-D", "warnings"])?;
+    kernel("clippy", &["--", "-D", "warnings"], &[])?;
     step("test (host)");
     cargo(&["test"])?;
     step("build (kernel)");
-    kernel("build", &[])?;
+    kernel("build", &[], &[])?;
     Ok(())
 }
 
-/// `iso` — build the kernel and assemble a hybrid BIOS+UEFI ISO.
-fn iso() -> Result<(), String> {
+/// `iso [--features a,b]` — build the kernel and assemble a hybrid BIOS+UEFI ISO.
+fn iso(args: &[String]) -> Result<(), String> {
+    let features = parse_features(args)?;
     step("build kernel (release)");
-    kernel("build", &["--release"])?;
+    kernel("build", &["--release"], &features)?;
 
     step("assemble ISO");
     let root = root();
@@ -267,7 +301,7 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    iso()?;
+    iso(&[])?;
     step("run");
     let mut cmd = qemu_command(&config)?;
     let status = cmd.status().map_err(|e| format!("run QEMU: {e}"))?;
@@ -278,10 +312,75 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// `qtest` — boot headless, read the serial marker, and expect QEMU exit 33.
-fn qtest() -> Result<(), String> {
-    iso()?;
-    step("qtest (headless UEFI, TCG)");
+/// `qtest [--case normal|panic|all]` — boot headless and verify serial markers
+/// and the QEMU exit code.
+///
+/// The default (`all`) runs the normal boot case (exit 33) and then the
+/// `qtest-panic` case (exit 35), rebuilding the ISO with the corresponding
+/// kernel feature in between.
+fn qtest(args: &[String]) -> Result<(), String> {
+    let case = parse_case(args)?;
+    match case.as_str() {
+        "all" => {
+            run_qtest_case("normal", &[], &["QTEST: boot ok"], 33)?;
+            run_qtest_case(
+                "panic",
+                &["qtest-panic"],
+                &["PANIC: qtest panic-expected", "BACKTRACE:"],
+                35,
+            )?;
+        }
+        "normal" => {
+            run_qtest_case("normal", &[], &["QTEST: boot ok"], 33)?;
+        }
+        "panic" => {
+            run_qtest_case(
+                "panic",
+                &["qtest-panic"],
+                &["PANIC: qtest panic-expected", "BACKTRACE:"],
+                35,
+            )?;
+        }
+        other => return Err(format!("unknown qtest case `{other}`")),
+    }
+    Ok(())
+}
+
+/// Parse `--case <name>` from the qtest argument list.
+fn parse_case(args: &[String]) -> Result<String, String> {
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--case" {
+            return args
+                .get(index + 1)
+                .cloned()
+                .ok_or_else(|| "--case requires normal, panic, or all".to_string());
+        }
+        index += 1;
+    }
+    Ok("all".to_string())
+}
+
+/// Turn a feature list into an `iso` argument vector.
+fn feature_args(features: &[&str]) -> Vec<String> {
+    if features.is_empty() {
+        Vec::new()
+    } else {
+        vec!["--features".to_string(), features.join(",")]
+    }
+}
+
+/// Build the ISO for one feature set, boot it headless under QEMU with
+/// `isa-debug-exit`, and check the serial markers and exit code.
+fn run_qtest_case(
+    name: &str,
+    features: &[&str],
+    markers: &[&str],
+    expected_exit: i32,
+) -> Result<(), String> {
+    step(&format!("qtest case '{name}' (headless UEFI, TCG)"));
+    iso(&feature_args(features))?;
+
     let config = RunConfig {
         bios: false,
         headless: true,
@@ -293,7 +392,11 @@ fn qtest() -> Result<(), String> {
     cmd.arg("-device")
         .arg("isa-debug-exit,iobase=0xf4,iosize=0x04");
 
-    let log = root().join(ISO_ROOT).join("qtest.log");
+    // Keep logs under `target/`: `iso()` rebuilds and removes `iso_root/`, so
+    // storing them there would delete the previous case's evidence.
+    let log_dir = root().join("target");
+    fs::create_dir_all(&log_dir).map_err(|e| format!("create target dir: {e}"))?;
+    let log = log_dir.join(format!("qtest-{name}.log"));
     let log_file = fs::File::create(&log).map_err(|e| format!("create qtest log: {e}"))?;
 
     let mut child = cmd
@@ -306,12 +409,12 @@ fn qtest() -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         match child.try_wait().map_err(|e| format!("wait QEMU: {e}"))? {
-            Some(s) => break s,
+            Some(status) => break status,
             None => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("qtest timed out after 30 s".to_string());
+                    return Err(format!("qtest case '{name}' timed out after 30 s"));
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -319,16 +422,222 @@ fn qtest() -> Result<(), String> {
     };
 
     let output = fs::read_to_string(&log).map_err(|e| format!("read qtest log: {e}"))?;
-    if !output.contains("QTEST: boot ok") {
+    for marker in markers {
+        if !output.contains(*marker) {
+            return Err(format!(
+                "qtest case '{name}': marker '{marker}' not found in serial output:\n{output}"
+            ));
+        }
+    }
+    if status.code() != Some(expected_exit) {
         return Err(format!(
-            "marker 'QTEST: boot ok' not found in serial output:\n{output}"
+            "qtest case '{name}': expected QEMU exit code {expected_exit}, got {status}\n{output}"
         ));
     }
-    if status.code() != Some(33) {
-        return Err(format!("expected QEMU exit code 33, got {status}"));
-    }
-    println!("qtest passed: marker seen, QEMU exited with code 33");
+    println!("qtest case '{name}' passed: markers seen, QEMU exited with code {expected_exit}");
     Ok(())
+}
+
+/// `symbolize [--debug|--release] [--elf PATH] <addr>...` — resolve return
+/// addresses from a panic backtrace against the kernel ELF.
+fn symbolize(args: &[String]) -> Result<(), String> {
+    let mut use_debug = false;
+    let mut exact = false;
+    let mut elf_override: Option<PathBuf> = None;
+    let mut addresses: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--debug" => use_debug = true,
+            "--release" => use_debug = false,
+            "--exact" => exact = true,
+            "--elf" => {
+                index += 1;
+                let path = args
+                    .get(index)
+                    .ok_or_else(|| "--elf requires a path".to_string())?;
+                elf_override = Some(PathBuf::from(path));
+            }
+            other => addresses.push(other.to_string()),
+        }
+        index += 1;
+    }
+    if addresses.is_empty() {
+        return Err(
+            "usage: cargo xtask symbolize [--debug|--release] [--exact] [--elf PATH] <addr>..."
+                .to_string(),
+        );
+    }
+
+    let elf = match elf_override {
+        Some(path) => path,
+        None => default_kernel_elf(use_debug)?,
+    };
+    if !elf.is_file() {
+        return Err(format!("kernel ELF not found: {}", elf.display()));
+    }
+    let parsed: Vec<String> = addresses
+        .iter()
+        .map(|address| parse_address(address))
+        .map(|result| {
+            result.map(|value| {
+                // A backtrace stores the address *after* the call instruction.
+                // Bias by one so line tables point at the call site rather
+                // than the next statement.
+                let value = if exact {
+                    value
+                } else {
+                    value.saturating_sub(1)
+                };
+                format!("0x{value:016x}")
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let tool = find_symbolizer()?;
+
+    step(&format!("symbolize ({})", elf.display()));
+    match tool {
+        Symbolizer::Llvm(path) => {
+            let mut cmd = Command::new(path);
+            cmd.arg(format!("--obj={}", elf.display()))
+                .arg("--functions=linkage")
+                .arg("--inlines")
+                .arg("--demangle")
+                .args(&parsed)
+                .current_dir(root());
+            run_command(&mut cmd)
+        }
+        Symbolizer::Addr2Line(path) => {
+            let mut cmd = Command::new(path);
+            cmd.arg("-Cfipe")
+                .arg(&elf)
+                .args(&parsed)
+                .current_dir(root());
+            run_command(&mut cmd)
+        }
+    }
+}
+
+/// Choose the kernel ELF to symbolize.
+fn default_kernel_elf(use_debug: bool) -> Result<PathBuf, String> {
+    let base = root().join("target/x86_64-centaur-kernel");
+    let debug = base.join("debug").join(KERNEL_BIN);
+    let release = base.join("release").join(KERNEL_BIN);
+    if use_debug {
+        return Ok(debug);
+    }
+    if release.is_file() {
+        Ok(release)
+    } else if debug.is_file() {
+        Ok(debug)
+    } else {
+        Err("no kernel ELF found; run `cargo xtask build` or `cargo xtask iso` first".to_string())
+    }
+}
+
+/// Parse a user-supplied hexadecimal address.
+fn parse_address(input: &str) -> Result<u64, String> {
+    let trimmed = input.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hexadecimal address: {input}"))
+}
+
+/// A symbolizer binary and the command-line dialect it understands.
+enum Symbolizer {
+    /// `llvm-symbolizer`
+    Llvm(PathBuf),
+    /// GNU or LLVM `addr2line`
+    Addr2Line(PathBuf),
+}
+
+/// Locate `llvm-symbolizer` (preferred) or `addr2line`.
+fn find_symbolizer() -> Result<Symbolizer, String> {
+    if let Ok(path) = env::var("LLVM_SYMBOLIZER") {
+        if !path.is_empty() && Path::new(&path).is_file() {
+            return Ok(Symbolizer::Llvm(PathBuf::from(path)));
+        }
+    }
+    if let Ok(path) = env::var("ADDR2LINE") {
+        if !path.is_empty() && Path::new(&path).is_file() {
+            return Ok(Symbolizer::Addr2Line(PathBuf::from(path)));
+        }
+    }
+    if let Some(sysroot) = rustc_sysroot() {
+        if let Some(host) = rustc_host() {
+            let bin = PathBuf::from(sysroot)
+                .join("lib/rustlib")
+                .join(host)
+                .join("bin");
+            let llvm = bin.join("llvm-symbolizer");
+            if llvm.is_file() {
+                return Ok(Symbolizer::Llvm(llvm));
+            }
+            let addr2line = bin.join("llvm-addr2line");
+            if addr2line.is_file() {
+                return Ok(Symbolizer::Addr2Line(addr2line));
+            }
+        }
+    }
+    for name in ["llvm-symbolizer", "llvm-addr2line", "addr2line"] {
+        if let Some(path) = find_in_path(name) {
+            if name == "addr2line" || name == "llvm-addr2line" {
+                return Ok(Symbolizer::Addr2Line(path));
+            }
+            return Ok(Symbolizer::Llvm(path));
+        }
+    }
+    Err(
+        "no symbolizer found; install the llvm-tools-preview component or set LLVM_SYMBOLIZER"
+            .to_string(),
+    )
+}
+
+/// Ask rustc for its sysroot.
+fn rustc_sysroot() -> Option<String> {
+    let output = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
+}
+
+/// Ask rustc for its host triple (the `host: ...` line of `rustc -vV`).
+fn rustc_host() -> Option<String> {
+    let output = Command::new("rustc").arg("-vV").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(|host| host.trim().to_string())
+}
+
+/// Search `PATH` for a file named `name`.
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Run a command, converting a non-zero exit into an error.
+fn run_command(cmd: &mut Command) -> Result<(), String> {
+    let program = cmd.get_program().to_os_string();
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to run {program:?}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("symbolizer exited with status {status}"))
+    }
 }
 
 /// Build the base `qemu-system-x86_64` invocation (q35, 512M, serial on stdio).

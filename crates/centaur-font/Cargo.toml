@@ -1,0 +1,9 @@
+[package]
+name = "centaur-font"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PSF1/PSF2 console font parser for CentaurOS"
+
+[lints]
+workspace = true

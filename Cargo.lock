@@ -7,9 +7,29 @@ name = "centaur-abi"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-font"
+version = "0.1.0"
+
+[[package]]
+name = "centaur-lock"
+version = "0.1.0"
+
+[[package]]
+name = "centaur-log"
+version = "0.1.0"
+
+[[package]]
+name = "centaur-term"
+version = "0.1.0"
+
+[[package]]
 name = "chiron"
 version = "0.1.0"
 dependencies = [
+ "centaur-font",
+ "centaur-lock",
+ "centaur-log",
+ "centaur-term",
  "limine",
 ]
 

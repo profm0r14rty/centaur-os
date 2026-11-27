@@ -1,0 +1,9 @@
+[package]
+name = "centaur-lock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Spin locks and interrupt-safe locks for CentaurOS"
+
+[lints]
+workspace = true

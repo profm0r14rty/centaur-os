@@ -1,0 +1,9 @@
+[package]
+name = "centaur-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ANSI SGR parser and colour palette for the CentaurOS console"
+
+[lints]
+workspace = true
