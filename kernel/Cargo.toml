@@ -1,0 +1,12 @@
+[package]
+name = "chiron"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The Chiron kernel for CentaurOS"
+
+[dependencies]
+limine = "0.6.5"
+
+[lints]
+workspace = true

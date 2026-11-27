@@ -1,0 +1,14 @@
+# Rust build output
+/target/
+
+# ISO images and the staging tree used to build them
+*.iso
+/iso_root/
+
+# Log files
+*.log
+
+# mdBook build output
+/docs/book/
+
+# OVMF variable-store copies (QEMU mutates these at runtime; kept under iso_root/)

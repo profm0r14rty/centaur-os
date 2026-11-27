@@ -1,0 +1,4 @@
+[toolchain]
+channel = "nightly-2026-11-26"
+components = ["rust-src", "llvm-tools-preview", "clippy", "rustfmt"]
+profile = "minimal"

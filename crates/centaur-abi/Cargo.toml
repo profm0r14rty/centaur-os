@@ -1,0 +1,9 @@
+[package]
+name = "centaur-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ABI shared between the Chiron kernel and future userland"
+
+[lints]
+workspace = true

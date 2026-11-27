@@ -1,0 +1,6 @@
+[book]
+title = "CentaurOS"
+authors = ["CentaurOS contributors"]
+language = "en"
+
+[output.html]

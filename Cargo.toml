@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["kernel", "crates/centaur-abi", "xtask"]
+default-members = ["crates/centaur-abi", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-and-qtest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf xorriso mtools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-26
+          components: rust-src, llvm-tools-preview, clippy, rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch Limine (pinned release + checksum)
+        run: |
+          curl -sSL \
+            https://github.com/limine-bootloader/limine/releases/download/v12.11.1/limine-binary.tar.xz \
+            -o limine-binary.tar.xz
+          echo "493312624a0a7a3afadcf8e9993f5418a87258d6b54f9d7ebb914037fe089220  limine-binary.tar.xz" \
+            | sha256sum -c -
+          tar -xf limine-binary.tar.xz
+          make -C limine-binary
+          echo "LIMINE_DIR=$PWD/limine-binary" >> "$GITHUB_ENV"
+          echo "$PWD/limine-binary" >> "$GITHUB_PATH"
+
+      - name: Check (fmt, clippy, tests, kernel build)
+        run: cargo xtask check
+
+      - name: Boot smoke test (TCG, no KVM)
+        run: cargo xtask qtest
