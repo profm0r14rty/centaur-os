@@ -23,7 +23,8 @@ User data must precede user code: `SYSRET` loads `CS = STAR.SYSRET + 16` and
 
 The TSS is a 104-byte packed structure. It carries:
 
-* `RSP0`: a 128 KiB ring-0 stack for interrupts taken from ring 3.
+* `RSP0`: the current thread's kernel stack top. The scheduler updates it on
+  every context switch; before Phase 4 it was the 128 KiB bootstrap stack.
 * `IST1`: the 16 KiB double-fault stack.
 * `IST2`: the 16 KiB NMI stack.
 * `IST3`: the 16 KiB machine-check stack.

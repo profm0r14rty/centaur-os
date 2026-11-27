@@ -47,6 +47,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PML4 with exact section permissions, a write-combining framebuffer window,
   guarded kernel/IST stacks, and a CR3/stack switch that abandons Limine's
   tables.
+- Phase 4 threads and context switching: a `PerCpu` record in `IA32_GS_BASE`,
+  `current_thread()`/`cpu_id()`, guarded thread stacks, a saved register
+  context, a reserved FPU/XSAVE area, an assembly `switch_to`, a new-thread
+  trampoline, per-switch `TSS.RSP0` updates, conditional `CR3` writes, one idle
+  thread per CPU, and a preemption-disable counter.
+- Phase 4 scheduler: preemptive three-class round-robin (realtime/normal/idle)
+  with time slices and aging, a four-level timer wheel for `sleep_until` and
+  `sleep_ms`, `yield_now`/`block`/`wake`/`spawn_kernel`, and a pure
+  `centaur-sched` policy crate with unit and property tests.
+- Phase 4 synchronization: ticket spin locks and sleeping `Mutex`, `Semaphore`,
+  `WaitQueue`, `Condvar`, `Once`, and `LazyLock`; a debug lockdep-lite checker
+  for order inversion, sleeping while holding a spin lock, and IRQ-unsafe use;
+  a loom model of the ticket protocol.
+- Phase 4 self-tests: 2000 cooperative yields with strict A/B alternation,
+  eight-thread fairness, 20-tick sleep accuracy, realtime preemption of a
+  spinning normal thread, and mutex/semaphore/condvar/once coverage. `qtest`
+  gains the thread markers and a lockdep inversion case (exit 43).
+- Phase 4 documentation: threads/context-switching, scheduler, and locking
+  chapters plus ADR-0010 scheduler policy.
 - Phase 3 heap: slab classes 16..2048 plus page-run large objects, a
   `GlobalAlloc` backend that grows on demand, debug poisoning/red zones/leak
   counters, host tests against a mock arena, and a 10 s qtest stress.

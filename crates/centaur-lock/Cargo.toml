@@ -5,5 +5,8 @@ edition.workspace = true
 license.workspace = true
 description = "Spin locks and interrupt-safe locks for CentaurOS"
 
+[dev-dependencies]
+loom = "0.7"
+
 [lints]
 workspace = true

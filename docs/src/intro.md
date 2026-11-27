@@ -12,8 +12,8 @@ The project is organised as a cargo workspace:
   trap frames, CPUID decoding), `centaur-font` (PSF parsing), `centaur-lock`
   (spin and IRQ locks), `centaur-log` (levels and record formatting),
   `centaur-mm` (addresses, frames, page tables, heap, VMAs), `centaur-rand`
-  (ChaCha20 CSPRNG), `centaur-term` (ANSI SGR), and `centaur-time` (monotonic
-  clock arithmetic).
+  (ChaCha20 CSPRNG), `centaur-sched` (priority policy and timer wheel),
+  `centaur-term` (ANSI SGR), and `centaur-time` (monotonic clock arithmetic).
 - `xtask/` — build, test, run, and symbolization tooling.
 
 This book documents the design decisions, architecture, and behaviour of the

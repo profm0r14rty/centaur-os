@@ -63,6 +63,20 @@ pub fn init() {
     }
 }
 
+/// Update the ring-0 stack pointer used by interrupts taken from ring 3.
+///
+/// The scheduler calls this on every context switch so `TSS.RSP0` always points
+/// at the top of the running thread's kernel stack.
+pub fn set_rsp0(stack_top: u64) {
+    // SAFETY: the TSS was installed by `init` and is only written from the
+    // scheduler with interrupts disabled. `set_rsp0` performs an unaligned
+    // write because the TSS is packed.
+    unsafe {
+        let tss = TSS.get().cast::<Tss>();
+        (*tss).set_rsp0(stack_top);
+    }
+}
+
 /// Load the GDT and reload every segment register.
 ///
 /// CS cannot be written directly, so the routine pushes the new selector and

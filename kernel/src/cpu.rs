@@ -171,6 +171,9 @@ pub const QTEST_RO_PAGE: u8 = 0x13;
 /// QEMU exit value after the stack-overflow test (exit code 41).
 #[cfg(feature = "qtest-stack-overflow")]
 pub const QTEST_STACK_OVERFLOW: u8 = 0x14;
+/// QEMU exit value after the lockdep inversion test (exit code 43).
+#[cfg(feature = "qtest-lockdep")]
+pub const QTEST_LOCKDEP: u8 = 0x15;
 
 /// Execute `CPUID` with the supplied leaf and subleaf.
 pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {

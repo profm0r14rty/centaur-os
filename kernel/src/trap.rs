@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use centaur_cpu::{page_fault_description, vector_name, TrapFrame};
 
-use crate::{apic, console, cpu, mm, serial, timer};
+use crate::{apic, console, cpu, mm, sched, serial, timer};
 
 /// Set while the self-test deliberately raises vector 0.
 static EXPECT_DIVIDE_ERROR: AtomicBool = AtomicBool::new(false);
@@ -77,7 +77,10 @@ pub extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         // Timer and APIC vectors are configured by `apic`/`timer`.
         0x40 => {
             timer::on_tick();
+            // EOI before a possible context switch: the next tick must not be
+            // blocked while another thread runs.
             apic::eoi();
+            sched::on_tick();
         }
         0xFE => {
             apic::handle_error();

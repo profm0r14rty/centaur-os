@@ -6,3 +6,6 @@
 - [CPU initialization and interrupts](./cpu.md)
 - [Time and timers](./time.md)
 - [Memory](./memory.md)
+- [Threads and context switching](./threads.md)
+- [Scheduler](./scheduler.md)
+- [Locking rules](./locking.md)

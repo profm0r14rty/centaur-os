@@ -12,9 +12,22 @@ Correctness and auditability come before cleverness or performance.
 
 ## Status
 
-Phase 3 (memory management). The kernel builds, boots under Limine on both UEFI
-and BIOS, brings up a multiplexed serial + framebuffer console, and now owns the
-machine's memory:
+Phase 4 (threads, scheduler, and synchronization). The kernel builds, boots
+under Limine on both UEFI and BIOS, owns the machine's memory, and now runs
+preemptive kernel threads:
+
+- a `PerCpu` record reached through `IA32_GS_BASE`, with `current_thread()` and
+  `cpu_id()` free of locks and an `IA32_KERNEL_GS_BASE` slot ready for `swapgs`;
+- kernel threads with guarded stacks, a saved `RSP`, an optional address space,
+  and a reserved FPU/XSAVE area;
+- an assembly `switch_to` that saves RBX/RBP/R12-R15, switches stacks, updates
+  `TSS.RSP0`, and writes `CR3` only when address spaces differ;
+- a preemptive three-class round-robin scheduler (realtime, normal, idle) with
+  time slices, aging, and a four-level timer wheel for `sleep_until`/`sleep_ms`;
+- ticket spin locks and sleeping `Mutex`, `Semaphore`, `WaitQueue`, `Condvar`,
+  `Once`, and `LazyLock` primitives, plus a debug lockdep-lite order checker.
+
+The Phase 3 memory work remains the foundation:
 
 - a bitmap physical frame allocator fed from Limine's memory map, with
   double-free detection, zero-on-alloc, and deferred bootloader reclamation;
@@ -29,17 +42,19 @@ machine's memory:
   `.ex_table` fixup so bad pointers return `EFAULT`.
 
 On top of the Phase 1/2 console, logging, locking, panic, CPU, interrupt, ACPI,
-timer, and RNG work, `qtest` now covers the normal boot, a deliberate panic, the
-double-fault gate, a write to a read-only page (`#PF` error 0x3), and a guarded
-kernel-stack overflow.
+timer, and RNG work, `qtest` covers normal boot (including 2000 cooperative
+yields, scheduler fairness, 20-tick sleep accuracy, realtime preemption, and the
+sleeping primitives), a deliberate panic, the double-fault gate, a write to a
+read-only page (`#PF` error 0x3), a guarded kernel-stack overflow, and a
+deliberate lock-order inversion under the lockdep build.
 
 ## Layout
 
 - `kernel/` — the Chiron kernel crate (`chiron`).
 - `crates/` — host-testable `no_std` crates: `centaur-abi`, `centaur-acpi`,
   `centaur-cpu`, `centaur-font`, `centaur-lock`, `centaur-log`, `centaur-mm`
-  (addresses, frames, page tables, heap, VMAs), `centaur-rand`, `centaur-term`,
-  and `centaur-time`.
+  (addresses, frames, page tables, heap, VMAs), `centaur-rand`, `centaur-sched`
+  (priority policy and timer wheel), `centaur-term`, and `centaur-time`.
 - `xtask/` — build, test, run, and symbolization tooling.
 - `targets/` — the custom `x86_64-centaur-kernel` target spec.
 - `docs/` — the mdBook and architecture decision records (ADRs).
@@ -51,10 +66,11 @@ xorriso, mtools, and Limine (default location `/usr/share/limine`, overridable
 with `LIMINE_DIR`).
 
 ```sh
-cargo xtask check   # fmt --check, clippy, host tests, kernel build
+cargo xtask check   # fmt --check, clippy, host + loom tests, kernel build
 cargo xtask iso     # build a hybrid BIOS+UEFI ISO
 cargo xtask run     # boot under QEMU (UEFI by default; --bios for legacy)
-cargo xtask qtest   # normal, panic, double-fault, ro-page, stack-overflow
+cargo xtask qtest   # normal, panic, double-fault, ro-page, stack-overflow, lockdep, cpu-max
+cargo xtask loom    # model-check the ticket-lock protocol
 cargo xtask symbolize 0xffffffff80003fcb  # resolve a panic address
 ```
 

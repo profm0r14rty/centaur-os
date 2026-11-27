@@ -29,13 +29,19 @@ mod fb;
 mod features;
 mod gdt;
 mod idt;
+#[cfg(feature = "lockdep")]
+mod lockdep;
 mod log;
 mod mm;
 mod mmio;
 mod panic;
+mod percpu;
+mod phase4;
 mod rand;
+mod sched;
 mod serial;
 mod sync;
+mod thread;
 mod time;
 mod timer;
 mod trap;
@@ -312,11 +318,20 @@ extern "C" fn kmain_after_switch() -> ! {
     if !mm::heap::self_test() {
         warn!(target: "heap", "heap smoke test failed");
     }
+
+    // Threads need the heap (names/boxes), guarded stacks, and the TSS. The
+    // scheduler installs the per-CPU record in IA32_GS_BASE and creates the
+    // idle thread; the running boot context becomes thread 0.
+    if !sched::init() {
+        panic!("scheduler initialisation failed");
+    }
+    crate::kprintln!("QTEST: scheduler ready threads={}", sched::thread_count());
     #[cfg(not(any(
         feature = "qtest-panic",
         feature = "qtest-double-fault",
         feature = "qtest-stack-overflow",
-        feature = "qtest-ro-page"
+        feature = "qtest-ro-page",
+        feature = "qtest-lockdep"
     )))]
     {
         if !mm::heap::stress_test(10_000) {
@@ -325,6 +340,22 @@ extern "C" fn kmain_after_switch() -> ! {
         if !user_memory_self_test() {
             warn!(target: "vm", "user memory self-test failed");
         }
+        if !phase4::run() {
+            warn!(target: "sched", "Phase 4 self-tests failed");
+        }
+    }
+
+    #[cfg(feature = "qtest-lockdep")]
+    {
+        crate::kprintln!("QTEST: lockdep probing");
+        if lockdep::self_test() {
+            crate::kprintln!("QTEST: lockdep inversion caught");
+            cpu::isa_debug_exit(cpu::QTEST_LOCKDEP);
+        } else {
+            crate::kprintln!("QTEST: lockdep inversion NOT caught");
+            cpu::isa_debug_exit(cpu::QTEST_PANIC);
+        }
+        cpu::halt_loop();
     }
 
     #[cfg(feature = "qtest-stack-overflow")]
@@ -359,7 +390,8 @@ extern "C" fn kmain_after_switch() -> ! {
         feature = "qtest-panic",
         feature = "qtest-double-fault",
         feature = "qtest-stack-overflow",
-        feature = "qtest-ro-page"
+        feature = "qtest-ro-page",
+        feature = "qtest-lockdep"
     )))]
     {
         // QTEST marker, then exit QEMU via isa-debug-exit with value 0x10,

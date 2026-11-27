@@ -116,9 +116,12 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("iso") => iso(&args[1..]),
         Some("run") => run_qemu(&args[1..]),
         Some("qtest") => qtest(&args[1..]),
+        Some("loom") => loom(),
         Some("symbolize") => symbolize(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|symbolize>");
+            eprintln!(
+                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|symbolize>"
+            );
             Err("unknown or missing subcommand".to_string())
         }
     }
@@ -179,7 +182,7 @@ fn test() -> Result<(), String> {
     cargo(&["test"])
 }
 
-/// `check` — formatting, clippy, host tests, and a kernel build.
+/// `check` — formatting, clippy, host tests, loom models, and a kernel build.
 fn check() -> Result<(), String> {
     step("fmt --check");
     cargo(&["fmt", "--all", "--", "--check"])?;
@@ -189,9 +192,26 @@ fn check() -> Result<(), String> {
     kernel("clippy", &["--", "-D", "warnings"], &[])?;
     step("test (host)");
     cargo(&["test"])?;
+    loom()?;
     step("build (kernel)");
     kernel("build", &[], &[])?;
     Ok(())
+}
+
+/// `loom` — model-check `centaur-lock`'s ticket protocol on the host.
+fn loom() -> Result<(), String> {
+    step("loom (centaur-lock)");
+    let status = Command::new("cargo")
+        .args(["test", "-p", "centaur-lock", "--lib", "loom_tests"])
+        .env("RUSTFLAGS", "--cfg loom")
+        .current_dir(root())
+        .status()
+        .map_err(|e| format!("failed to run loom tests: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("loom tests exited with status {status}"))
+    }
 }
 
 /// `iso [--features a,b]` — build the kernel and assemble a hybrid BIOS+UEFI ISO.
@@ -318,12 +338,13 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// `qtest [--case normal|panic|double-fault|ro-page|stack-overflow|all]` — boot
-/// headless and verify serial markers and the QEMU exit code.
+/// `qtest [--case normal|panic|double-fault|ro-page|stack-overflow|lockdep|all]`
+/// — boot headless and verify serial markers and the QEMU exit code.
 ///
 /// The default (`all`) runs the normal boot case (exit 33), panic (35),
-/// double-fault (37), read-only page (39), and stack-overflow (41), rebuilding
-/// the ISO with the corresponding kernel feature in between.
+/// double-fault (37), read-only page (39), stack-overflow (41), lockdep
+/// inversion (43), and the `-cpu max` rerun, rebuilding the ISO with the
+/// corresponding kernel feature in between.
 fn qtest(args: &[String]) -> Result<(), String> {
     let case = parse_case(args)?;
     match case.as_str() {
@@ -333,6 +354,7 @@ fn qtest(args: &[String]) -> Result<(), String> {
             double_fault_case()?;
             ro_page_case()?;
             stack_overflow_case()?;
+            lockdep_case()?;
             cpu_max_case()?;
         }
         "normal" => normal_case()?,
@@ -340,6 +362,7 @@ fn qtest(args: &[String]) -> Result<(), String> {
         "double-fault" => double_fault_case()?,
         "ro-page" => ro_page_case()?,
         "stack-overflow" => stack_overflow_case()?,
+        "lockdep" => lockdep_case()?,
         "cpu-max" => cpu_max_case()?,
         other => return Err(format!("unknown qtest case `{other}`")),
     }
@@ -369,6 +392,12 @@ fn normal_case() -> Result<(), String> {
             "QTEST: usercopy EFAULT",
             "QTEST: ticks ok",
             "QTEST: monotonic ok",
+            "QTEST: scheduler ready",
+            "QTEST: thread switch ok",
+            "QTEST: scheduler fairness ok",
+            "QTEST: sleep ok",
+            "QTEST: preempt ok",
+            "QTEST: sync ok",
             "QTEST: boot ok",
         ],
         33,
@@ -423,6 +452,16 @@ fn stack_overflow_case() -> Result<(), String> {
     )
 }
 
+/// The lockdep case: deliberately invert two lock classes and exit 43.
+fn lockdep_case() -> Result<(), String> {
+    run_qtest_case(
+        "lockdep",
+        &["qtest-lockdep"],
+        &["QTEST: lockdep probing", "QTEST: lockdep inversion caught"],
+        43,
+    )
+}
+
 /// The `-cpu max` case: exercises 1 GiB HHDM pages, x2APIC, SMEP, SMAP, and
 /// the real STAC/CLAC usercopy path.
 fn cpu_max_case() -> Result<(), String> {
@@ -449,7 +488,7 @@ fn parse_case(args: &[String]) -> Result<String, String> {
     while index < args.len() {
         if args[index] == "--case" {
             return args.get(index + 1).cloned().ok_or_else(|| {
-                "--case requires normal, panic, double-fault, ro-page, stack-overflow, or all"
+                "--case requires normal, panic, double-fault, ro-page, stack-overflow, lockdep, or all"
                     .to_string()
             });
         }

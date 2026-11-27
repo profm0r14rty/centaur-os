@@ -138,6 +138,11 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Acquire)
 }
 
+/// Configured periodic tick rate in hertz.
+pub fn tick_hz() -> u32 {
+    TICK_HZ.load(Ordering::Acquire)
+}
+
 /// Return nanoseconds since boot, monotonically.
 pub fn now_ns() -> u64 {
     if !READY.load(Ordering::Acquire) {
