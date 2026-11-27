@@ -3,6 +3,26 @@
 A from-scratch x86-64 operating system. The kernel is called **Chiron** and is
 written in Rust (`no_std`) with a little assembly, booted by Limine.
 
+## Screenshot
+
+```text
+centaur> centaurfetch
+      /\      CentaurOS 0.1.0 (Chiron) x86_64
+     /  \     uptime   0.8s
+    / /\ \    memory   148mb / 401mb
+   / /  \ \   cpu      x86_64
+  /_/    \_\  procs    6
+   CENTAUR    boot     2026-11-28 09:14:02
+
+centaur> ls | where size > 1kb | sort-by name
++----------+-------+-------+
+| name     | type  | size  |
++----------+-------+-------+
+| big.log  | file  | 2.0kb |
+| wide.dat | file  | 4.0kb |
++----------+-------+-------+
+```
+
 ## Vision
 
 CentaurOS is an exercise in building a complete, modern operating system from
@@ -12,9 +32,21 @@ Correctness and auditability come before cleverness or performance.
 
 ## Status
 
-Phase 4 (threads, scheduler, and synchronization). The kernel builds, boots
-under Limine on both UEFI and BIOS, owns the machine's memory, and now runs
-preemptive kernel threads:
+**v0.1.0 — Phase 9.** CentaurOS has a from-scratch userland: PID 1, a service
+manager with capability manifests and policy, a log service, an async runtime,
+a typed shell, and the core utilities. The kernel builds, boots under Limine on
+both UEFI and BIOS, owns the machine's memory, and runs preemptive threads:
+
+- user processes load from `/bin` over capability-relative files, receive
+  arguments and environment, and are policed by `/etc/policy.toml`;
+- `centaurlib` provides a size-class heap over `vmo_map` pages, files and
+  directories over caps, threads, a safe ring client, and a poll-based async
+  executor driven by the ring;
+- the shell passes typed values through pipelines, renders aligned ASCII
+  tables, and drives external utilities through structured output;
+- `centaurfetch`, `ed`, and the rest of the core utilities ship in the image.
+
+The Phase 4 foundation remains:
 
 - a `PerCpu` record reached through `IA32_GS_BASE`, with `current_thread()` and
   `cpu_id()` free of locks and an `IA32_KERNEL_GS_BASE` slot ready for `swapgs`;
@@ -55,6 +87,7 @@ deliberate lock-order inversion under the lockdep build.
   `centaur-cpu`, `centaur-font`, `centaur-lock`, `centaur-log`, `centaur-mm`
   (addresses, frames, page tables, heap, VMAs), `centaur-rand`, `centaur-sched`
   (priority policy and timer wheel), `centaur-term`, and `centaur-time`.
+- `userland/` — `centaurlib`, PID 1 (`init`), and the core utilities/shell.
 - `xtask/` — build, test, run, and symbolization tooling.
 - `targets/` — the custom `x86_64-centaur-kernel` target spec.
 - `docs/` — the mdBook and architecture decision records (ADRs).
@@ -69,10 +102,27 @@ with `LIMINE_DIR`).
 cargo xtask check   # fmt --check, clippy, host + loom tests, kernel build
 cargo xtask iso     # build a hybrid BIOS+UEFI ISO
 cargo xtask run     # boot under QEMU (UEFI by default; --bios for legacy)
-cargo xtask qtest   # normal, panic, double-fault, ro-page, stack-overflow, lockdep, cpu-max
+cargo xtask qtest   # every case, including shell, power-init, and the async demo
 cargo xtask loom    # model-check the ticket-lock protocol
 cargo xtask symbolize 0xffffffff80003fcb  # resolve a panic address
 ```
+
+## Roadmap
+
+- [x] Phase 0 — toolchain, boot, ISO, qtest
+- [x] Phase 1 — console, logging, panic diagnostics
+- [x] Phase 2 — CPU, interrupts, ACPI, timers, RNG
+- [x] Phase 3 — physical and virtual memory, user address spaces
+- [x] Phase 4 — threads, scheduler, synchronization
+- [x] Phase 5 — processes, capabilities, lifecycle
+- [x] Phase 6 — PCI, PS/2 input, virtio-blk, NVMe, RTC, power
+- [x] Phase 7 — capability-relative VFS, CentaurFS, snapshots
+- [x] Phase 8 — channels, signals, futexes, VMOs, async rings
+- [x] Phase 9 — **v0.1.0**: userland, async runtime, manifests/policy, shell,
+      core utilities, docs
+- [ ] Per-path capability objects and network capabilities
+- [ ] SMP scheduling and per-CPU run queues
+- [ ] A package manager and a self-hosted build
 
 ## License
 

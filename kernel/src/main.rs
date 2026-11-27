@@ -356,6 +356,10 @@ extern "C" fn kmain_after_switch() -> ! {
         panic!("scheduler initialisation failed");
     }
     crate::kprintln!("QTEST: scheduler ready threads={}", sched::thread_count());
+    #[allow(unused_mut, unused_assignments, unused_variables)]
+    let mut init_started = false;
+    #[allow(unused_mut, unused_assignments, unused_variables)]
+    let mut disk_root = false;
     #[cfg(not(any(
         feature = "qtest-panic",
         feature = "qtest-double-fault",
@@ -387,7 +391,6 @@ extern "C" fn kmain_after_switch() -> ! {
             .response()
             .map(|response| response.cmdline())
             .unwrap_or("");
-        let mut disk_root = false;
         if let Some(device_name) = cmdline_value(cmdline, "root") {
             match block::by_name(device_name) {
                 Some(device) => {
@@ -407,17 +410,9 @@ extern "C" fn kmain_after_switch() -> ! {
                     warn!(target: "cfs", "snapshot '{}' rollback failed", snapshot);
                 }
             }
-            if !fs::start_writeback() {
-                warn!(target: "cfs", "could not start the writeback thread");
-            }
-            if !spawn_init_from_root() {
-                warn!(target: "boot", "disk root has no usable /bin/init");
-            }
-        } else {
-            load_init();
         }
-        if !input::grant_to_init() {
-            warn!(target: "input", "could not grant the input capability to PID 1");
+        if !disk_root && !mount_initramfs() {
+            warn!(target: "boot", "could not mount the initramfs");
         }
         if !mm::heap::stress_test(10_000) {
             warn!(target: "heap", "heap stress test failed");
@@ -548,9 +543,37 @@ extern "C" fn kmain_after_switch() -> ! {
         feature = "qtest-lockdep"
     )))]
     {
+        // Kernel self-tests are finished; start userland now so its threads do
+        // not perturb the scheduler's strict alternation and fairness checks.
+        if disk_root && !fs::start_writeback() {
+            warn!(target: "cfs", "could not start the writeback thread");
+        }
+        // The kernel self-tests ran first so they cannot perturb userland
+        // scheduling; reserve PID 1 for init once their processes are gone.
+        info!(
+            target: "boot",
+            "starting userland with {} process(es) registered",
+            process::process_count()
+        );
+        if process::process_count() == 0 {
+            process::reset_next_pid();
+        }
+        init_started = spawn_init_from_root();
+        if !init_started {
+            warn!(target: "boot", "no usable /bin/init on the root filesystem");
+        }
+        if !input::grant_to_init() {
+            warn!(target: "input", "could not grant the input capability to PID 1");
+        }
         // QTEST marker, then exit QEMU via isa-debug-exit with value 0x10,
         // which QEMU turns into exit code (0x10 << 1) | 1 == 33. Without the
         // device attached this write is ignored and the kernel idles.
+        // Let userland finish its boot self-tests and shut down before the
+        // test harness exits QEMU. Without this the kernel's own exit races
+        // every async demo and service start.
+        if init_started {
+            wait_for_init_exit();
+        }
         if fs::cfs_mounted() && !fs::flush() {
             warn!(target: "cfs", "flush before exit failed");
         }
@@ -762,13 +785,29 @@ fn user_memory_self_test() -> bool {
     passed
 }
 
-/// Load PID 1 from the `initramfs.cpio` boot module.
+/// Wait until PID 1 exits (or a 120 s safety timeout elapses).
 ///
-/// The archive is parsed into a tmpfs, `/bin/init` is read from it, and the
-/// resulting process receives the filesystem root as its first capability
-/// (handle 0). The kernel never exposes a global root path: userspace opens
-/// everything relative to that capability.
-fn load_init() -> bool {
+/// The kernel no longer races userland to the debug-exit port: the boot
+/// self-tests, async demo, and service-manager work all happen inside PID 1.
+fn wait_for_init_exit() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static WAITED_MS: AtomicU64 = AtomicU64::new(0);
+    WAITED_MS.store(0, Ordering::Relaxed);
+    while !process::is_zombie(1) {
+        if WAITED_MS.fetch_add(1, Ordering::Relaxed) >= 120_000 {
+            warn!(target: "boot", "PID 1 did not exit within 120 s");
+            return;
+        }
+        sched::sleep_ns(1_000_000);
+    }
+}
+
+/// Mount the `initramfs.cpio` boot module as the tmpfs root.
+///
+/// This must run before bootloader-reclaimable memory is reused: the module
+/// bytes live there. The archive is parsed into a tmpfs, and PID 1 is spawned
+/// later from `/bin/init` through the same capability path a disk root uses.
+fn mount_initramfs() -> bool {
     let Some(response) = MODULES.response() else {
         warn!(target: "boot", "no boot modules; cannot load init");
         return false;
@@ -789,7 +828,7 @@ fn load_init() -> bool {
         warn!(target: "boot", "initramfs self-test failed");
         return false;
     }
-    spawn_init_from_root()
+    true
 }
 
 /// Spawn `/bin/init` from whichever filesystem is the current root.
@@ -806,6 +845,11 @@ fn spawn_init_from_root() -> bool {
                 return false;
             }
         };
+    info!(
+        target: "boot",
+        "reading /bin/init size={}",
+        init_file.node().stat().size
+    );
     let bytes = match fs::read_all(init_file.node()) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -817,7 +861,7 @@ fn spawn_init_from_root() -> bool {
         crate::kobject::KernelObject::File(alloc::sync::Arc::clone(&root_handle)),
         fs::root_rights(),
     )];
-    match process::spawn_from_elf_with_caps(&bytes, "init", &[], &caps) {
+    match process::spawn_from_elf_with_caps(&bytes, "init", &[], &[], &caps) {
         Some(pid) => {
             info!(
                 target: "boot",

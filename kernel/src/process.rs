@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use centaur_abi::{CapTransfer, Error};
+use centaur_abi::{CapTransfer, Error, SpawnInfo};
 use centaur_cap::{Handle, HandleTable, Rights};
 use centaur_elf::{Elf, Segment};
 use centaur_lock::IrqSpinLock;
@@ -60,6 +60,8 @@ pub enum ProcessState {
 pub struct Process {
     /// Stable identifier, unique for the lifetime of the kernel.
     pub pid: u64,
+    /// Human-readable program name (from the spawn request).
+    pub name: String,
     /// The process's user address space.
     pub address_space: AddressSpace,
     /// Ids of the process's threads.
@@ -116,12 +118,12 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 ///
 /// Does not register or spawn anything; it only parses, maps, and lays out the
 /// stack. Used by the self-test and by [`spawn_from_elf`].
-pub fn load(bytes: &[u8], args: &[&[u8]]) -> Option<LoadedImage> {
+pub fn load(bytes: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Option<LoadedImage> {
     let elf = Elf::parse(bytes).ok()?;
     let mut space = AddressSpace::new_user()?;
     map_segments(&mut space, bytes, &elf).ok()?;
     let stack_top = random_stack_top();
-    let user_rsp = build_user_stack(&mut space, stack_top, args, elf.entry())?;
+    let user_rsp = build_user_stack(&mut space, stack_top, args, env, elf.entry())?;
     Some(LoadedImage {
         space,
         entry: elf.entry(),
@@ -133,10 +135,10 @@ pub fn load(bytes: &[u8], args: &[&[u8]]) -> Option<LoadedImage> {
 /// when loading or spawning fails.
 #[allow(dead_code)] // the no-capability spawn path, kept for future exec/spawn callers
 pub fn spawn_from_elf(bytes: &[u8], name: &str, args: &[&[u8]]) -> Option<u64> {
-    spawn_from_elf_with_caps(bytes, name, args, &[])
+    spawn_from_elf_with_caps(bytes, name, args, &[], &[])
 }
 
-/// Load `bytes` and spawn it with an initial capability set.
+/// Load `bytes` and spawn it with an initial capability set and environment.
 ///
 /// The capabilities are inserted in order, so PID 1's first capability is its
 /// bootstrap root (handle index 0, generation 0) when the kernel supplies one.
@@ -144,9 +146,10 @@ pub fn spawn_from_elf_with_caps(
     bytes: &[u8],
     name: &str,
     args: &[&[u8]],
+    env: &[&[u8]],
     caps: &[(KernelObject, Rights)],
 ) -> Option<u64> {
-    let image = load(bytes, args)?;
+    let image = load(bytes, args, env)?;
 
     let mut handles = HandleTable::new();
     for (object, rights) in caps {
@@ -156,6 +159,7 @@ pub fn spawn_from_elf_with_caps(
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let process = Arc::new(Process {
         pid,
+        name: String::from(name),
         address_space: image.space,
         threads: Vec::new(),
         exit_status: None,
@@ -234,7 +238,44 @@ fn reparent_children(pid: u64) {
     }
 }
 
-/// The current thread's process, or null for a kernel thread.
+/// Whether `pid` exists and has become a zombie.
+pub fn is_zombie(pid: u64) -> bool {
+    let process = find_process(pid);
+    if process.is_null() {
+        return true;
+    }
+    // SAFETY: `find_process` returns a live registry entry.
+    unsafe { (*process).state == ProcessState::Zombie }
+}
+
+/// Reserve PID 1 for the init process.
+///
+/// The kernel self-tests run before userland starts and may allocate and reap
+/// their own process ids. Once they are finished and the registry is empty, the
+/// boot handoff resets the counter so PID 1 is genuinely init.
+pub fn reset_next_pid() {
+    NEXT_PID.store(1, Ordering::Relaxed);
+}
+
+/// Return the current number of registered processes.
+pub fn process_count() -> u64 {
+    PROCESSES.lock().len() as u64
+}
+
+/// Return `(pid, state, name)` for the process at `index`, or `None`.
+///
+/// The registry lock is released before the caller touches user memory.
+pub fn snapshot_entry(index: usize) -> Option<(u64, u32, String)> {
+    let registry = PROCESSES.lock();
+    let process = registry.get(index)?;
+    let state = match process.state {
+        ProcessState::Running => centaur_abi::PROCESS_STATE_RUNNING,
+        ProcessState::Zombie => centaur_abi::PROCESS_STATE_ZOMBIE,
+    };
+    Some((process.pid, state, process.name.clone()))
+}
+
+/// Return the current thread's process, or null for a kernel thread.
 pub fn current_process() -> *mut Process {
     let current = thread::current();
     if current.is_null() {
@@ -292,14 +333,29 @@ pub fn getpid() -> u64 {
 }
 
 /// `proc_spawn`: load a VMO as a child of `parent`, transferring only the listed
-/// capabilities (each attenuated). Returns the child pid.
+/// capabilities (each attenuated), with an argument and environment vector.
+/// Returns the child pid and, when requested, a process handle in the parent.
 pub fn proc_spawn(
     parent: *mut Process,
     vmo_handle: u64,
-    caps_ptr: u64,
-    caps_len: u64,
+    info_ptr: u64,
+    info_len: u64,
 ) -> Result<u64, Error> {
     let parent = non_null_process(parent)?;
+    if info_len != size_of::<SpawnInfo>() as u64 {
+        return Err(Error::Einval);
+    }
+    let mut info = SpawnInfo::default();
+    // SAFETY: `SpawnInfo` is `repr(C)` with no padding, so its byte view covers
+    // the whole initialised object.
+    let info_bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut info as *mut SpawnInfo).cast::<u8>(),
+            size_of::<SpawnInfo>(),
+        )
+    };
+    crate::mm::usercopy::copy_from_user(info_bytes, info_ptr).map_err(|_| Error::Efault)?;
+
     let object = resolve_handle(parent, vmo_handle, Rights::READ)?;
     let vmo = match &object {
         KernelObject::Vmo(vmo) => vmo,
@@ -307,7 +363,7 @@ pub fn proc_spawn(
     };
 
     // Copy the capability-transfer list from the parent's user memory.
-    let count = caps_len as usize;
+    let count = usize::try_from(info.caps_len).map_err(|_| Error::Einval)?;
     let mut caps = alloc::vec![CapTransfer::default(); count];
     if count > 0 {
         let byte_len = count
@@ -317,11 +373,51 @@ pub fn proc_spawn(
         // the byte slice covers the whole allocation.
         let bytes =
             unsafe { core::slice::from_raw_parts_mut(caps.as_mut_ptr() as *mut u8, byte_len) };
-        crate::mm::usercopy::copy_from_user(bytes, caps_ptr).map_err(|_| Error::Efault)?;
+        crate::mm::usercopy::copy_from_user(bytes, info.caps).map_err(|_| Error::Efault)?;
     }
 
+    let args_bytes = copy_string_vector(info.args, info.args_len)?;
+    let env_bytes = copy_string_vector(info.env, info.env_len)?;
+    let args = split_nul(&args_bytes);
+    let env = split_nul(&env_bytes);
+
+    let name = args
+        .first()
+        .and_then(|arg| core::str::from_utf8(arg).ok())
+        .unwrap_or("child");
     let bytes = vmo.read_all();
-    spawn_child(parent, &bytes, &caps)
+    let (pid, handle) = spawn_child(parent, &bytes, name, &caps, &args, &env)?;
+    if info.out_handle != 0 {
+        let raw = handle.to_raw().to_le_bytes();
+        crate::mm::usercopy::copy_to_user(info.out_handle, &raw).map_err(|_| Error::Efault)?;
+    }
+    Ok(pid)
+}
+
+/// Copy a NUL-separated user string vector of at most [`SPAWN_MAX_BYTES`].
+fn copy_string_vector(pointer: u64, length: u64) -> Result<Vec<u8>, Error> {
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    if length > centaur_abi::SPAWN_MAX_BYTES {
+        return Err(Error::Einval);
+    }
+    let mut bytes = alloc::vec![0u8; length as usize];
+    crate::mm::usercopy::copy_from_user(&mut bytes, pointer).map_err(|_| Error::Efault)?;
+    Ok(bytes)
+}
+
+/// Split a NUL-separated string vector into borrowed slices.
+///
+/// A trailing NUL is optional; empty entries are ignored.
+fn split_nul(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    for field in bytes.split(|byte| *byte == 0) {
+        if !field.is_empty() {
+            out.push(field);
+        }
+    }
+    out
 }
 
 /// Create and register a child process, transferring only `initial_caps`
@@ -330,9 +426,12 @@ pub fn proc_spawn(
 fn create_child(
     parent: *mut Process,
     bytes: &[u8],
+    name: &str,
     initial_caps: &[CapTransfer],
+    args: &[&[u8]],
+    env: &[&[u8]],
 ) -> Result<(Arc<Process>, u64, u64), Error> {
-    let image = load(bytes, &[]).ok_or(Error::Enoexec)?;
+    let image = load(bytes, args, env).ok_or(Error::Enoexec)?;
     let entry = image.entry;
     let user_rsp = image.user_rsp;
 
@@ -345,6 +444,7 @@ fn create_child(
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let child = Arc::new(Process {
         pid,
+        name: String::from(name),
         address_space: image.space,
         threads: Vec::new(),
         exit_status: None,
@@ -378,13 +478,28 @@ fn create_child(
 }
 
 /// Load `bytes` as a child of `parent`, transferring only `initial_caps`.
+///
+/// Returns the child pid and a process-capability handle in the parent's table
+/// so the parent can `wait`/`kill` it.
 fn spawn_child(
     parent: *mut Process,
     bytes: &[u8],
+    name: &str,
     initial_caps: &[CapTransfer],
-) -> Result<u64, Error> {
-    let (child, entry, user_rsp) = create_child(parent, bytes, initial_caps)?;
+    args: &[&[u8]],
+    env: &[&[u8]],
+) -> Result<(u64, Handle), Error> {
+    let (child, entry, user_rsp) = create_child(parent, bytes, name, initial_caps, args, env)?;
     let pid = child.pid;
+    // Give the parent a handle to its child. This is how init waits for and
+    // restarts services; the child does not inherit it.
+    // SAFETY: `parent` is live and its table is only mutated by this thread.
+    let handle = unsafe {
+        (*parent).handles.insert(
+            KernelObject::Process(Arc::clone(&child)),
+            Rights::WAIT | Rights::KILL,
+        )
+    };
     let child_ptr = Arc::as_ptr(&child).cast_mut();
     let kernel_stack = stack::alloc(sched::THREAD_STACK_SIZE).ok_or(Error::Enomem)?;
     let new_thread = Arc::new(thread::Thread::new_user(
@@ -401,7 +516,7 @@ fn spawn_child(
     // SAFETY: `child_ptr` is the registered child process.
     unsafe { (*child_ptr).threads.push(thread_id) };
     info!(target: "process", "spawned child process {pid}");
-    Ok(pid)
+    Ok((pid, handle))
 }
 
 /// `wait`: block until the process referenced by `proc_handle` exits, then reap
@@ -466,7 +581,7 @@ pub fn thread_create(parent: *mut Process, entry_rip: u64) -> Result<u64, Error>
     // SAFETY: `parent` is live and owns its address space; it is mutated only
     // from the current thread's syscall on a single CPU.
     let user_rsp =
-        unsafe { build_user_stack(&mut (*parent).address_space, stack_top, &[], entry_rip) }
+        unsafe { build_user_stack(&mut (*parent).address_space, stack_top, &[], &[], entry_rip) }
             .ok_or(Error::Enomem)?;
     let kernel_stack = stack::alloc(sched::THREAD_STACK_SIZE).ok_or(Error::Enomem)?;
     let new_thread = Arc::new(thread::Thread::new_user(
@@ -584,6 +699,7 @@ fn build_user_stack(
     space: &mut AddressSpace,
     stack_top: u64,
     args: &[&[u8]],
+    env: &[&[u8]],
     entry: u64,
 ) -> Option<u64> {
     let stack_base = stack_top.checked_sub(USER_STACK_SIZE)?;
@@ -609,21 +725,32 @@ fn build_user_stack(
 
     let auxv = [(AT_PAGESZ, PAGE_SIZE), (AT_ENTRY, entry), (AT_NULL, 0)];
     let argc = args.len();
-    let string_bytes: usize = args.iter().map(|arg| arg.len() + 1).sum();
-    let control_slots = 1 + argc + 1 + 1 + 2 * auxv.len();
+    let envc = env.len();
+    let string_bytes: usize = args.iter().chain(env.iter()).map(|arg| arg.len() + 1).sum();
+    let control_slots = 1 + argc + 1 + envc + 1 + 2 * auxv.len();
     let control_bytes = control_slots * 8;
-    let rsp = stack_top.checked_sub(control_bytes as u64)?;
+    // Standard layout: RSP points at the control block. Strings live *above*
+    // it, so the callee's downward-growing frame can never overwrite them.
+    let total_bytes = control_bytes.checked_add(string_bytes)?;
+    let rsp = stack_top.checked_sub(total_bytes as u64)?;
+    let string_base = rsp + control_bytes as u64;
 
-    let mut buffer = alloc::vec![0u8; string_bytes + control_bytes];
-    let mut string_cursor = 0usize;
+    let mut buffer = alloc::vec![0u8; total_bytes];
+    let mut string_cursor = control_bytes;
     let mut arg_ptrs = alloc::vec![0u64; argc];
+    let mut env_ptrs = alloc::vec![0u64; envc];
     for (index, arg) in args.iter().enumerate() {
-        arg_ptrs[index] = rsp - string_bytes as u64 + string_cursor as u64;
+        arg_ptrs[index] = string_base + (string_cursor - control_bytes) as u64;
         buffer[string_cursor..string_cursor + arg.len()].copy_from_slice(arg);
         string_cursor += arg.len() + 1; // + terminating NUL
     }
+    for (index, entry) in env.iter().enumerate() {
+        env_ptrs[index] = string_base + (string_cursor - control_bytes) as u64;
+        buffer[string_cursor..string_cursor + entry.len()].copy_from_slice(entry);
+        string_cursor += entry.len() + 1;
+    }
 
-    let control = &mut buffer[string_bytes..];
+    let control = &mut buffer[..control_bytes];
     let mut offset = 0usize;
     control[offset..offset + 8].copy_from_slice(&(argc as u64).to_le_bytes());
     offset += 8;
@@ -633,7 +760,11 @@ fn build_user_stack(
     }
     control[offset..offset + 8].copy_from_slice(&0u64.to_le_bytes()); // argv terminator
     offset += 8;
-    control[offset..offset + 8].copy_from_slice(&0u64.to_le_bytes()); // empty envp
+    for pointer in &env_ptrs {
+        control[offset..offset + 8].copy_from_slice(&pointer.to_le_bytes());
+        offset += 8;
+    }
+    control[offset..offset + 8].copy_from_slice(&0u64.to_le_bytes()); // envp terminator
     offset += 8;
     for (kind, value) in auxv {
         control[offset..offset + 8].copy_from_slice(&kind.to_le_bytes());
@@ -642,7 +773,7 @@ fn build_user_stack(
     }
     debug_assert_eq!(offset, control_bytes);
 
-    write_user_bytes(space, rsp - string_bytes as u64, &buffer)?;
+    write_user_bytes(space, rsp, &buffer)?;
     Some(rsp)
 }
 
@@ -724,12 +855,12 @@ pub fn self_test() -> bool {
     let mut passed = true;
 
     // A malformed image is rejected cleanly.
-    passed &= load(&[0u8; 64], &[]).is_none();
+    passed &= load(&[0u8; 64], &[], &[]).is_none();
 
     // A valid image loads: its segment is mapped, its stack is set up, and the
     // registry assigns a pid.
     let elf = minimal_test_elf();
-    let loaded = load(&elf, &[b"init", b"--test"]);
+    let loaded = load(&elf, &[b"init", b"--test"], &[b"MODE=test"]);
     match loaded {
         Some(image) => {
             passed &= image.entry < USER_SPACE_END;
@@ -768,6 +899,7 @@ pub fn lifecycle_self_test() -> bool {
     };
     let mut parent = Process {
         pid: 0,
+        name: String::from("self-test"),
         address_space: parent_space,
         threads: Vec::new(),
         exit_status: None,
@@ -795,10 +927,11 @@ pub fn lifecycle_self_test() -> bool {
         handle: vmo_handle.to_raw(),
         rights: Rights::READ.bits() as u64,
     };
-    let (child, _entry, _user_rsp) = match create_child(parent_ptr, &elf, &[transfer]) {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
+    let (child, _entry, _user_rsp) =
+        match create_child(parent_ptr, &elf, "child", &[transfer], &[], &[]) {
+            Ok(child) => child,
+            Err(_) => return false,
+        };
     let child_pid = child.pid;
     // The child holds exactly the transferred capability, attenuated to READ.
     passed &= child.handles.len() == 1;

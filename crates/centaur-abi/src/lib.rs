@@ -16,7 +16,10 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 8;
+pub const ABI_VERSION: u32 = 9;
+
+/// Human-readable kernel and ABI version returned by [`INFO_VERSION`].
+pub const VERSION_STRING: &str = "CentaurOS 0.1.0 (Chiron) x86_64";
 
 /// System-call numbers.
 ///
@@ -110,6 +113,20 @@ pub enum Syscall {
     Nop = 40,
     /// Wait until one of several objects is ready.
     WaitMany = 41,
+    /// Flush dirty filesystem state to stable storage.
+    Sync = 42,
+    /// Power the machine off (PID 1 only).
+    Shutdown = 43,
+    /// Reset the machine (PID 1 only).
+    Reboot = 44,
+    /// Query kernel information (time, memory, processes, version).
+    Info = 45,
+    /// Create a directory relative to a directory capability.
+    Mkdir = 46,
+    /// Remove a file or empty directory relative to a directory capability.
+    Unlink = 47,
+    /// Terminate only the calling thread.
+    ThreadExit = 48,
 }
 
 impl Syscall {
@@ -158,6 +175,13 @@ impl Syscall {
             39 => Some(Self::RingRegister),
             40 => Some(Self::Nop),
             41 => Some(Self::WaitMany),
+            42 => Some(Self::Sync),
+            43 => Some(Self::Shutdown),
+            44 => Some(Self::Reboot),
+            45 => Some(Self::Info),
+            46 => Some(Self::Mkdir),
+            47 => Some(Self::Unlink),
+            48 => Some(Self::ThreadExit),
             _ => None,
         }
     }
@@ -349,6 +373,23 @@ pub struct CapTransfer {
     pub rights: u64,
 }
 
+/// Object kind reported by [`Syscall::CapInfo`]: a process.
+pub const KIND_PROCESS: u32 = 0;
+/// Object kind: a thread.
+pub const KIND_THREAD: u32 = 1;
+/// Object kind: a virtual memory object.
+pub const KIND_VMO: u32 = 2;
+/// Object kind: an input device.
+pub const KIND_INPUT: u32 = 3;
+/// Object kind: a file or directory.
+pub const KIND_FILE: u32 = 4;
+/// Object kind: a channel endpoint.
+pub const KIND_CHANNEL: u32 = 5;
+/// Object kind: a signal.
+pub const KIND_SIGNAL: u32 = 6;
+/// Object kind: an asynchronous ring.
+pub const KIND_RING: u32 = 7;
+
 /// The raw handle that PID 1 receives as its bootstrap root directory.
 ///
 /// A fresh process has an empty handle table, so the kernel inserts the init
@@ -370,10 +411,18 @@ pub const OPEN_DIRECTORY: u32 = 1 << 3;
 pub const RIGHT_READ: u64 = 1 << 0;
 /// Capability right: write (`centaur_cap::Rights::WRITE`).
 pub const RIGHT_WRITE: u64 = 1 << 1;
+/// Capability right: map (`centaur_cap::Rights::MAP`).
+pub const RIGHT_MAP: u64 = 1 << 2;
 /// Capability right: duplicate (`centaur_cap::Rights::DUP`).
 pub const RIGHT_DUP: u64 = 1 << 3;
 /// Capability right: transfer to a child (`centaur_cap::Rights::TRANSFER`).
 pub const RIGHT_TRANSFER: u64 = 1 << 4;
+/// Capability right: wait on the object (`centaur_cap::Rights::WAIT`).
+pub const RIGHT_WAIT: u64 = 1 << 5;
+/// Capability right: signal the object (`centaur_cap::Rights::SIGNAL`).
+pub const RIGHT_SIGNAL: u64 = 1 << 6;
+/// Capability right: kill the object (`centaur_cap::Rights::KILL`).
+pub const RIGHT_KILL: u64 = 1 << 7;
 
 /// Channel message flag: return `EAGAIN` instead of blocking.
 pub const CHANNEL_NONBLOCK: u32 = 1;
@@ -504,6 +553,97 @@ pub struct ChannelHandle {
     pub rights: u64,
 }
 
+/// The spawn record consumed by [`Syscall::ProcSpawn`].
+///
+/// `args` and `env` point at `len` bytes each of NUL-separated strings. The
+/// kernel copies everything, splits the strings, and lays out `argv`/`envp` on
+/// the child's initial stack. When `out_handle` is non-zero the kernel writes a
+/// process-capability handle (with `WAIT|KILL` rights) for the child there.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpawnInfo {
+    /// Address of a `[CapTransfer]` array.
+    pub caps: u64,
+    /// Number of capability transfers.
+    pub caps_len: u64,
+    /// Address of the NUL-separated argument bytes.
+    pub args: u64,
+    /// Number of argument bytes.
+    pub args_len: u64,
+    /// Address of the NUL-separated environment bytes.
+    pub env: u64,
+    /// Number of environment bytes.
+    pub env_len: u64,
+    /// Address where the kernel writes the child process handle, or zero.
+    pub out_handle: u64,
+}
+
+/// Largest argument or environment byte string accepted by `ProcSpawn`.
+pub const SPAWN_MAX_BYTES: u64 = 64 * 1024;
+
+/// `Info` query: nanoseconds since boot, written as one little-endian `u64`.
+pub const INFO_UPTIME_NS: u64 = 0;
+/// `Info` query: CMOS wall clock, written as one [`WallClock`].
+pub const INFO_WALLCLOCK: u64 = 1;
+/// `Info` query: physical memory summary, written as one [`MemoryInfo`].
+pub const INFO_MEMORY: u64 = 2;
+/// `Info` query: one process by index, written as [`ProcessInfo`] + name bytes.
+pub const INFO_PROCESS: u64 = 3;
+/// `Info` query: kernel version string.
+pub const INFO_VERSION: u64 = 4;
+/// `Info` query: number of live processes, returned as the syscall result.
+pub const INFO_PROCESS_COUNT: u64 = 5;
+
+/// Process state reported by [`INFO_PROCESS`].
+pub const PROCESS_STATE_RUNNING: u32 = 0;
+/// Process state reported by [`INFO_PROCESS`].
+pub const PROCESS_STATE_ZOMBIE: u32 = 1;
+
+/// A wall-clock time read from the CMOS RTC.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WallClock {
+    /// Full year.
+    pub year: u16,
+    /// Month (`1..=12`).
+    pub month: u8,
+    /// Day of month (`1..=31`).
+    pub day: u8,
+    /// Hour (`0..=23`).
+    pub hour: u8,
+    /// Minute (`0..=59`).
+    pub minute: u8,
+    /// Second (`0..=59`).
+    pub second: u8,
+    /// Reserved; zero.
+    pub _reserved: u8,
+}
+
+/// Physical memory summary returned by [`INFO_MEMORY`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryInfo {
+    /// Total usable physical bytes.
+    pub total_bytes: u64,
+    /// Bytes currently free.
+    pub free_bytes: u64,
+}
+
+/// One process row returned by [`INFO_PROCESS`].
+///
+/// The kernel writes this header followed by `name_len` bytes of name, and
+/// returns the total bytes written.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessInfo {
+    /// Process identifier.
+    pub pid: u64,
+    /// [`PROCESS_STATE_RUNNING`] or [`PROCESS_STATE_ZOMBIE`].
+    pub state: u32,
+    /// Number of name bytes that follow this header.
+    pub name_len: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{decode_ret, Error, Syscall, ABI_VERSION};
@@ -515,11 +655,13 @@ mod tests {
 
     #[test]
     fn syscall_numbers_round_trip() {
-        for number in 0..=41u64 {
+        for number in 0..=48u64 {
             let syscall = Syscall::from_u64(number).expect("known syscall");
             assert_eq!(syscall.number(), number);
         }
-        assert_eq!(Syscall::from_u64(42), None);
+        assert_eq!(Syscall::from_u64(42), Some(Syscall::Sync));
+        assert_eq!(Syscall::from_u64(45), Some(Syscall::Info));
+        assert_eq!(Syscall::from_u64(49), None);
         assert_eq!(Syscall::from_u64(u64::MAX), None);
     }
 
@@ -547,6 +689,10 @@ mod tests {
         assert_eq!(core::mem::size_of::<super::ChannelHandle>(), 16);
         assert_eq!(core::mem::size_of::<super::RingSetup>(), 40);
         assert_eq!(core::mem::size_of::<super::RingBuffer>(), 16);
+        assert_eq!(core::mem::size_of::<super::SpawnInfo>(), 56);
+        assert_eq!(core::mem::size_of::<super::WallClock>(), 8);
+        assert_eq!(core::mem::size_of::<super::MemoryInfo>(), 16);
+        assert_eq!(core::mem::size_of::<super::ProcessInfo>(), 16);
         assert_eq!(super::BOOTSTRAP_ROOT_HANDLE, 0);
     }
 

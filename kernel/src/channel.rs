@@ -423,6 +423,7 @@ pub fn self_test() -> bool {
     };
     let mut alice = Process {
         pid: 0,
+        name: alloc::string::String::from("test"),
         address_space: space_a,
         threads: Vec::new(),
         exit_status: None,
@@ -433,6 +434,7 @@ pub fn self_test() -> bool {
     };
     let mut bob = Process {
         pid: 0,
+        name: alloc::string::String::from("test"),
         address_space: space_b,
         threads: Vec::new(),
         exit_status: None,

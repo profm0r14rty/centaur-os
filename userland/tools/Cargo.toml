@@ -1,0 +1,92 @@
+[package]
+name = "centaur-utils"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CentaurOS core utilities, shell, log service, and fetch"
+
+[lib]
+name = "centaur_utils"
+path = "src/lib.rs"
+
+[dependencies]
+centaur-abi = { path = "../../crates/centaur-abi" }
+centaur-input = { path = "../../crates/centaur-input" }
+centaur-shell-core = { path = "../../crates/centaur-shell-core" }
+centaurlib = { path = "../centaurlib" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ls"
+path = "src/bin/ls.rs"
+[[bin]]
+name = "cat"
+path = "src/bin/cat.rs"
+[[bin]]
+name = "echo"
+path = "src/bin/echo.rs"
+[[bin]]
+name = "mkdir"
+path = "src/bin/mkdir.rs"
+[[bin]]
+name = "rm"
+path = "src/bin/rm.rs"
+[[bin]]
+name = "cp"
+path = "src/bin/cp.rs"
+[[bin]]
+name = "mv"
+path = "src/bin/mv.rs"
+[[bin]]
+name = "stat"
+path = "src/bin/stat.rs"
+[[bin]]
+name = "ps"
+path = "src/bin/ps.rs"
+[[bin]]
+name = "free"
+path = "src/bin/free.rs"
+[[bin]]
+name = "uptime"
+path = "src/bin/uptime.rs"
+[[bin]]
+name = "uname"
+path = "src/bin/uname.rs"
+[[bin]]
+name = "date"
+path = "src/bin/date.rs"
+[[bin]]
+name = "clear"
+path = "src/bin/clear.rs"
+[[bin]]
+name = "hexdump"
+path = "src/bin/hexdump.rs"
+[[bin]]
+name = "snapshot"
+path = "src/bin/snapshot.rs"
+[[bin]]
+name = "shutdown"
+path = "src/bin/shutdown.rs"
+[[bin]]
+name = "reboot"
+path = "src/bin/reboot.rs"
+[[bin]]
+name = "ed"
+path = "src/bin/ed.rs"
+[[bin]]
+name = "centaurfetch"
+path = "src/bin/centaurfetch.rs"
+[[bin]]
+name = "logd"
+path = "src/bin/logd.rs"
+[[bin]]
+name = "captest"
+path = "src/bin/captest.rs"
+[[bin]]
+name = "crasher"
+path = "src/bin/crasher.rs"
+[[bin]]
+name = "shell"
+path = "src/bin/shell.rs"

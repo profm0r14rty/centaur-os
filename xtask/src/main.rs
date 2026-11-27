@@ -11,6 +11,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Name of the custom target JSON, relative to the workspace root.
@@ -29,6 +30,38 @@ const ISO_OUTPUT: &str = "centaur.iso";
 const KERNEL_BIN: &str = "chiron";
 /// Name of the userland `init` binary.
 const INIT_BIN: &str = "init";
+/// Every core utility built from `userland/tools`.
+const USER_BINS: &[&str] = &[
+    "ls",
+    "cat",
+    "echo",
+    "mkdir",
+    "rm",
+    "cp",
+    "mv",
+    "stat",
+    "ps",
+    "free",
+    "uptime",
+    "uname",
+    "date",
+    "clear",
+    "hexdump",
+    "snapshot",
+    "shutdown",
+    "reboot",
+    "ed",
+    "centaurfetch",
+    "logd",
+    "captest",
+    "crasher",
+    "shell",
+];
+
+/// Include `/etc/interactive`, so init starts the shell service.
+static INTERACTIVE_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/poweroff`, so init powers the machine off after the tests.
+static POWEROFF_ISO: AtomicBool = AtomicBool::new(false);
 
 /// QEMU configuration shared by `run` and `qtest`.
 struct RunConfig {
@@ -101,10 +134,15 @@ fn kernel(subcommand: &str, extra: &[&str], features: &[&str]) -> Result<(), Str
 
 /// Run a cargo subcommand against the `init` userland binary.
 fn userland(subcommand: &str, extra: &[&str]) -> Result<(), String> {
+    userland_package("centaur-init", subcommand, extra)
+}
+
+/// Run a cargo subcommand against one userland package.
+fn userland_package(package: &str, subcommand: &str, extra: &[&str]) -> Result<(), String> {
     let mut args = vec![
         subcommand.to_string(),
         "-p".to_string(),
-        "centaur-init".to_string(),
+        package.to_string(),
         "-Zjson-target-spec".to_string(),
         "--target".to_string(),
         USER_TARGET.to_string(),
@@ -257,7 +295,8 @@ fn iso(args: &[String]) -> Result<(), String> {
     kernel("build", &["--release"], &features)?;
 
     step("build userland (release)");
-    userland("build", &["--release"])?;
+    userland_package("centaur-init", "build", &["--release"])?;
+    userland_package("centaur-utils", "build", &["--release"])?;
 
     step("assemble ISO");
     let root = root();
@@ -284,31 +323,128 @@ fn iso(args: &[String]) -> Result<(), String> {
 
     step("build initramfs");
     let hello = b"hello from userland\n";
-    let archive = centaur_vfs::cpio::encode(&[
-        centaur_vfs::cpio::Entry {
-            name: "bin",
-            mode: 0o040755,
-            data: &[],
-        },
-        centaur_vfs::cpio::Entry {
-            name: "bin/init",
-            mode: 0o100755,
-            data: &init_bytes,
-        },
-        centaur_vfs::cpio::Entry {
-            name: "etc",
-            mode: 0o040755,
-            data: &[],
-        },
-        centaur_vfs::cpio::Entry {
-            name: "etc/hello.txt",
-            mode: 0o100644,
-            data: hello,
-        },
-    ]);
+    let services = b"# CentaurOS services\n\
+# A crashing service exercises restart with backoff.\n\
+crasher /bin/crasher\n\
+# Started only when /etc/interactive is present.\n\
+shell /bin/shell\n";
+    let policy = b"# Maximum capabilities a role may hold.\n\
+default_read = []\n\
+default_write = []\n\
+default_net = false\n\
+default_spawn = false\n\
+default_trace = false\n\
+\n\
+[role.user]\n\
+read = [\"/etc\", \"/bin\"]\n\
+write = []\n\
+net = false\n\
+spawn = false\n\
+trace = false\n";
+    let denied = b"name = \"denied\"\n\
+version = \"1.0.0\"\n\
+role = \"user\"\n\
+optional = false\n\
+fs_read = [\"/secret\"]\n\
+fs_write = []\n\
+net = true\n\
+spawn = true\n\
+trace = false\n";
+    let optional = b"name = \"optional\"\n\
+version = \"1.0.0\"\n\
+role = \"user\"\n\
+optional = true\n\
+fs_read = [\"/secret\", \"/etc\"]\n\
+fs_write = []\n\
+net = false\n\
+spawn = false\n\
+trace = true\n";
+    let allowed = b"name = \"hello\"\n\
+version = \"1.0.0\"\n\
+role = \"user\"\n\
+optional = false\n\
+fs_read = [\"/etc\"]\n\
+fs_write = []\n\
+net = false\n\
+spawn = false\n\
+trace = false\n";
+    let script = b"# Utility regression script. `expect` compares captured output.\n\
+uname\n\
+expect CentaurOS\n\
+echo hello\n\
+expect hello\n\
+/bin/ls / | where size > 1kb\n\
+expect big.log\n\
+expect wide.dat\n\
+stat etc/hello.txt\n\
+expect size\n\
+cat etc/hello.txt\n\
+expect hello from userland\n\
+hexdump etc/hello.txt\n\
+expect 00000000\n\
+ps\n\
+expect init\n\
+free\n\
+expect total\n\
+uptime\n\
+expect up\n\
+date\n\
+expect 20\n";
+    let big_log = vec![b'X'; 2048];
+    let wide = vec![b'W'; 4096];
+    let small = b"small file\n\n";
+
+    let mut files: Vec<(String, u32, Vec<u8>)> = Vec::new();
+    let dir = |name: &str| (String::from(name), 0o040755, Vec::new());
+    let file = |name: &str, data: &[u8], executable: bool| {
+        (
+            String::from(name),
+            0o100000 | if executable { 0o755 } else { 0o644 },
+            data.to_vec(),
+        )
+    };
+    files.push(dir("bin"));
+    files.push(file("bin/init", &init_bytes, true));
+    for binary in USER_BINS {
+        let path = root.join("target/x86_64-centaur-user/release").join(binary);
+        let data = fs::read(&path).map_err(|e| format!("read {binary}: {e}"))?;
+        files.push(file(&format!("bin/{binary}"), &data, true));
+    }
+    files.push(dir("etc"));
+    files.push(dir("etc/manifests"));
+    files.push(file("etc/hello.txt", hello, false));
+    files.push(file("etc/services", services, false));
+    files.push(file("etc/policy.toml", policy, false));
+    files.push(file("etc/manifests/denied.toml", denied, false));
+    files.push(file("etc/manifests/optional.toml", optional, false));
+    files.push(file("etc/manifests/hello.toml", allowed, false));
+    files.push(file("etc/utiltest.script", script, false));
+    files.push(file("big.log", &big_log, false));
+    files.push(file("wide.dat", &wide, false));
+    files.push(file("small.txt", small, false));
+    if INTERACTIVE_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/interactive", b"1\n", false));
+    }
+    if POWEROFF_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/poweroff", b"1\n", false));
+    }
+
+    let entries: Vec<centaur_vfs::cpio::Entry<'_>> = files
+        .iter()
+        .map(|(name, mode, data)| centaur_vfs::cpio::Entry {
+            name: name.as_str(),
+            mode: *mode,
+            data,
+        })
+        .collect();
+    let archive = centaur_vfs::cpio::encode(&entries);
     fs::write(iso_root.join("boot").join("initramfs.cpio"), &archive)
         .map_err(|e| format!("write initramfs: {e}"))?;
-    println!("initramfs: {} bytes, {} entries", archive.len(), 4);
+    println!(
+        "initramfs: {} bytes, {} entries",
+        archive.len(),
+        entries.len()
+    );
 
     fs::copy(
         root.join("boot/limine.conf"),
@@ -432,6 +568,8 @@ fn qtest(args: &[String]) -> Result<(), String> {
             nvme_case()?;
             shutdown_case()?;
             cfs_case()?;
+            shell_case()?;
+            power_init_case()?;
         }
         "normal" => normal_case()?,
         "panic" => panic_case()?,
@@ -445,6 +583,8 @@ fn qtest(args: &[String]) -> Result<(), String> {
         "nvme" => nvme_case()?,
         "shutdown" => shutdown_case()?,
         "cfs" => cfs_case()?,
+        "shell" => shell_case()?,
+        "power-init" => power_init_case()?,
         other => return Err(format!("unknown qtest case `{other}`")),
     }
     Ok(())
@@ -452,6 +592,8 @@ fn qtest(args: &[String]) -> Result<(), String> {
 
 /// The normal boot case: the Phase 2-5 markers, the PCI table, and exit 33.
 fn normal_case() -> Result<(), String> {
+    INTERACTIVE_ISO.store(false, Ordering::Relaxed);
+    POWEROFF_ISO.store(false, Ordering::Relaxed);
     run_qtest_case(
         "normal",
         &[],
@@ -497,6 +639,18 @@ fn normal_case() -> Result<(), String> {
             "QTEST: ring register ok",
             "QTEST: wait_many ok",
             "QTEST: bench sync=",
+            "QTEST: heap ok bytes=",
+            "QTEST: async ok timers=3",
+            "QTEST: policy refused app=denied",
+            "QTEST: captest running name=hello",
+            "QTEST: policy allowed app=hello",
+            "QTEST: captest running name=optional",
+            "QTEST: policy allowed app=optional",
+            "QTEST: log service pid=",
+            "QTEST: service crasher attempt=3",
+            "QTEST: service crasher gave up after 3 attempts",
+            "QTEST: utilities ok checks=",
+            "QTEST: init exit",
             "QTEST: initramfs ok",
             "QTEST: vfs ok",
             "hello from userland",
@@ -702,6 +856,67 @@ fn cfs_case() -> Result<(), String> {
         180,
     )?;
     Ok(())
+}
+
+/// Drive the interactive shell with injected keys.
+fn shell_case() -> Result<(), String> {
+    INTERACTIVE_ISO.store(true, Ordering::Relaxed);
+    POWEROFF_ISO.store(false, Ordering::Relaxed);
+    let commands = sendkeys("ls | where size > 1kb | sort-by name\n");
+    run_qtest_full(
+        "shell",
+        &[],
+        &[
+            "QTEST: shell ready",
+            "QTEST: shell pipeline ok rows=2",
+            "big.log",
+            "wide.dat",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        Some(("QTEST: shell ready", commands.as_slice())),
+        300,
+    )
+}
+
+/// Let init perform the orderly shutdown path and power off.
+fn power_init_case() -> Result<(), String> {
+    INTERACTIVE_ISO.store(false, Ordering::Relaxed);
+    POWEROFF_ISO.store(true, Ordering::Relaxed);
+    run_qtest_full(
+        "power-init",
+        &[],
+        &["QTEST: init shutdown ok"],
+        0,
+        None,
+        &[],
+        true,
+        None,
+        300,
+    )
+}
+
+/// Translate text into QEMU monitor `sendkey` commands.
+fn sendkeys(text: &str) -> Vec<u8> {
+    let mut commands = Vec::new();
+    for character in text.chars() {
+        let name = match character {
+            ' ' => "spc".to_string(),
+            '|' => "shift-backslash".to_string(),
+            '>' => "shift-dot".to_string(),
+            '<' => "shift-comma".to_string(),
+            '-' => "minus".to_string(),
+            '/' => "slash".to_string(),
+            '.' => "dot".to_string(),
+            '\n' => "ret".to_string(),
+            other => other.to_string(),
+        };
+        commands.extend_from_slice(format!("sendkey {name}\n").as_bytes());
+    }
+    commands
 }
 
 /// Power off through ACPI and expect QEMU to exit with status 0.

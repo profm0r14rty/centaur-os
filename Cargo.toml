@@ -4,6 +4,10 @@ members = [
     "kernel",
     "tools",
     "crates/centaur-abi",
+    "crates/centaur-async",
+    "crates/centaur-alloc",
+    "crates/centaur-manifest",
+    "crates/centaur-shell-core",
     "crates/centaur-acpi",
     "crates/centaur-block",
     "crates/centaur-cap",
@@ -26,12 +30,17 @@ members = [
     "crates/centaur-vfs",
     "crates/centaur-virtio",
     "userland/centaurlib",
+    "userland/tools",
     "userland/init",
     "xtask",
 ]
 default-members = [
     "tools",
     "crates/centaur-abi",
+    "crates/centaur-async",
+    "crates/centaur-alloc",
+    "crates/centaur-manifest",
+    "crates/centaur-shell-core",
     "crates/centaur-acpi",
     "crates/centaur-block",
     "crates/centaur-cap",
@@ -72,3 +81,19 @@ undocumented_unsafe_blocks = "deny"
 # panic backtraces to file:line without affecting generated code.
 [profile.release]
 debug = "line-tables-only"
+
+# Userland binaries are loaded from disk by the kernel. Debug line tables make
+# each utility multi-megabyte, which turns a CentaurFS boot read into hundreds
+# of page-cache misses. Keep them small; kernel symbolization is unaffected.
+[profile.release.package.centaur-init]
+debug = false
+strip = true
+opt-level = "z"
+[profile.release.package.centaur-utils]
+debug = false
+strip = true
+opt-level = "z"
+[profile.release.package.centaurlib]
+debug = false
+strip = true
+opt-level = "z"

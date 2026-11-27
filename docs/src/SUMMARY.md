@@ -14,5 +14,8 @@
 - [IPC and shared memory](./ipc.md)
 - [Filesystems](./filesystems.md)
 - [CentaurFS](./centaurfs.md)
+- [Userland and the shell](./userland.md)
+- [Manifest and policy reference](./manifests.md)
+- [Tutorial: your first CentaurOS app](./app-tutorial.md)
 - [Driver model](./drivers.md)
 - [Tutorial: your first driver](./driver-tutorial.md)

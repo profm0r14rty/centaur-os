@@ -300,6 +300,35 @@ impl FileHandle {
         Ok(FileHandle::new(node, self.rights & requested))
     }
 
+    /// Create the final component of `path` as `kind`.
+    ///
+    /// Requires `WRITE` on this directory. Intermediate components must exist.
+    pub fn create_at(
+        &self,
+        path: &str,
+        kind: FileType,
+        mode: u32,
+        mounts: &MountTable,
+    ) -> Result<(), FsError> {
+        if !self.rights.contains(Rights::WRITE) {
+            return Err(FsError::Permission);
+        }
+        let (parent, name) = resolve_parent(&self.node, path, mounts)?;
+        parent.create(&name, kind, mode)?;
+        Ok(())
+    }
+
+    /// Remove the final component of `path`.
+    ///
+    /// Requires `WRITE` on this directory.
+    pub fn unlink_at(&self, path: &str, mounts: &MountTable) -> Result<(), FsError> {
+        if !self.rights.contains(Rights::WRITE) {
+            return Err(FsError::Permission);
+        }
+        let (parent, name) = resolve_parent(&self.node, path, mounts)?;
+        parent.unlink(&name)
+    }
+
     /// Create `name` in this directory (requires `WRITE` on a directory).
     pub fn create(&self, name: &str, kind: FileType, mode: u32) -> Result<Arc<dyn Node>, FsError> {
         if !self.rights.contains(Rights::WRITE) {

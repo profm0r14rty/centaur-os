@@ -1,0 +1,14 @@
+[package]
+name = "centaur-manifest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CentaurOS application manifests and capability policy (TOML subset)"
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

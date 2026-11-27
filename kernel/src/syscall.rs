@@ -10,6 +10,7 @@
 //! `MG 5.2`, so [`Syscall::GetPid`] returns a placeholder and [`Syscall::Exit`]
 //! terminates the calling thread.
 
+use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use centaur_abi::{
@@ -221,6 +222,31 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             frame.rdx,
             frame.r10,
         ),
+        Some(Syscall::Sync) => {
+            if fs::flush() {
+                Ok(0)
+            } else {
+                Err(Error::Eio)
+            }
+        }
+        Some(Syscall::Shutdown) => {
+            if process::getpid() != 1 {
+                Err(Error::Eperm)
+            } else {
+                crate::power::shutdown()
+            }
+        }
+        Some(Syscall::Reboot) => {
+            if process::getpid() != 1 {
+                Err(Error::Eperm)
+            } else {
+                crate::power::reboot()
+            }
+        }
+        Some(Syscall::Info) => info(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        Some(Syscall::Mkdir) => mkdir(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
+        Some(Syscall::Unlink) => unlink(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
+        Some(Syscall::ThreadExit) => sched::exit_current(),
         None => Err(Error::Enosys),
     };
     frame.rax = encode(result);
@@ -232,6 +258,69 @@ fn encode(result: Result<u64, Error>) -> u64 {
         Ok(value) => value,
         Err(error) => error.to_ret() as u64,
     }
+}
+
+/// `info`: copy one kernel information record into a user buffer.
+fn info(kind: u64, argument: u64, buffer: u64, length: u64) -> Result<u64, Error> {
+    use centaur_abi::{
+        MemoryInfo, ProcessInfo, WallClock, INFO_MEMORY, INFO_PROCESS, INFO_PROCESS_COUNT,
+        INFO_UPTIME_NS, INFO_VERSION, INFO_WALLCLOCK,
+    };
+    match kind {
+        INFO_UPTIME_NS => write_value(buffer, length, &crate::time::now_ns().to_le_bytes()),
+        INFO_WALLCLOCK => {
+            let clock = crate::time::wall_clock().ok_or(Error::Eio)?;
+            let value = WallClock {
+                year: clock.year,
+                month: clock.month,
+                day: clock.day,
+                hour: clock.hour,
+                minute: clock.minute,
+                second: clock.second,
+                _reserved: 0,
+            };
+            write_value(buffer, length, as_bytes(&value))
+        }
+        INFO_MEMORY => {
+            let stats = mm::frame::stats();
+            let value = MemoryInfo {
+                total_bytes: stats.usable_frames * PAGE_SIZE,
+                free_bytes: stats.free_frames * PAGE_SIZE,
+            };
+            write_value(buffer, length, as_bytes(&value))
+        }
+        INFO_PROCESS => {
+            let index = usize::try_from(argument).map_err(|_| Error::Einval)?;
+            let (pid, state, name) = process::snapshot_entry(index).ok_or(Error::Enoent)?;
+            let value = ProcessInfo {
+                pid,
+                state,
+                name_len: name.len() as u32,
+            };
+            let mut bytes = as_bytes(&value).to_vec();
+            bytes.extend_from_slice(name.as_bytes());
+            write_value(buffer, length, &bytes)
+        }
+        INFO_VERSION => write_value(buffer, length, centaur_abi::VERSION_STRING.as_bytes()),
+        INFO_PROCESS_COUNT => Ok(process::process_count()),
+        _ => Err(Error::Einval),
+    }
+}
+
+/// Copy `bytes` into a user buffer of `length` bytes, requiring an exact fit.
+fn write_value(buffer: u64, length: u64, bytes: &[u8]) -> Result<u64, Error> {
+    if length < bytes.len() as u64 {
+        return Err(Error::Erange);
+    }
+    mm::usercopy::copy_to_user(buffer, bytes).map_err(|_| Error::Efault)?;
+    Ok(bytes.len() as u64)
+}
+
+/// View a `repr(C)` value as bytes.
+fn as_bytes<T>(value: &T) -> &[u8] {
+    // SAFETY: every caller passes a plain `repr(C)` value; reading its object
+    // representation as bytes is always valid for `u8`.
+    unsafe { core::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
 }
 
 /// Write `length` bytes from a user buffer to the debug console.
@@ -384,6 +473,56 @@ fn open_at(
         }
     };
     Ok(handle.to_raw())
+}
+
+/// `mkdir(dir, path, len)`: create a directory relative to a directory handle.
+fn mkdir(
+    process: *mut process::Process,
+    dir_raw: u64,
+    path_pointer: u64,
+    path_len: u64,
+) -> Result<u64, Error> {
+    let (dir, rights) = resolve_file(process, dir_raw)?;
+    if !rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    let path = copy_path(path_pointer, path_len)?;
+    dir.create_at(&path, centaur_vfs::FileType::Directory, 0o755, fs::mounts())
+        .map_err(fs::map_error)?;
+    Ok(0)
+}
+
+/// `unlink(dir, path, len)`: remove a file or empty directory.
+fn unlink(
+    process: *mut process::Process,
+    dir_raw: u64,
+    path_pointer: u64,
+    path_len: u64,
+) -> Result<u64, Error> {
+    let (dir, rights) = resolve_file(process, dir_raw)?;
+    if !rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    let path = copy_path(path_pointer, path_len)?;
+    dir.unlink_at(&path, fs::mounts()).map_err(fs::map_error)?;
+    Ok(0)
+}
+
+/// Copy a UTF-8 path from user memory.
+fn copy_path(pointer: u64, length: u64) -> Result<alloc::string::String, Error> {
+    let length = usize::try_from(length).map_err(|_| Error::Enametoolong)?;
+    if length > PATH_MAX {
+        return Err(Error::Enametoolong);
+    }
+    let mut bytes = alloc::vec![0u8; length];
+    if length > 0 {
+        mm::usercopy::copy_from_user(&mut bytes, pointer).map_err(|_| Error::Efault)?;
+    }
+    let path = core::str::from_utf8(&bytes).map_err(|_| Error::Einval)?;
+    if path.as_bytes().contains(&0) {
+        return Err(Error::Einval);
+    }
+    Ok(alloc::string::String::from(path))
 }
 
 /// `read(handle, buffer, len)`: copy file bytes to user memory.

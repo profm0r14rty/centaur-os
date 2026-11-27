@@ -84,8 +84,26 @@ privilege-escalation bug.
 | 39 | `ring_register` | Register pinned buffers with a ring |
 | 40 | `nop` | No-op syscall used by the benchmark baseline |
 | 41 | `wait_many` | Wait for one of several objects |
+| 42 | `sync` | Flush dirty filesystem state |
+| 43 | `shutdown` | Power off (PID 1 only) |
+| 44 | `reboot` | Reset the machine (PID 1 only) |
+| 45 | `info` | Query time, memory, processes, or the version |
+| 46 | `mkdir` | Create a directory relative to a directory capability |
+| 47 | `unlink` | Remove a file or empty directory |
 
 Unknown numbers return `-ENOSYS`.
+
+`proc_spawn(vmo, spawn_info, len)` takes an ABI `SpawnInfo` record with pointers
+to a capability-transfer array, NUL-separated arguments, NUL-separated
+environment entries, and an optional output process handle. The kernel copies
+every buffer before use. ABI v9 changed this call from the v8
+`(vmo, caps_ptr, caps_len)` form.
+
+`info(kind, argument, buffer, len)` writes one record: `INFO_UPTIME_NS` (u64),
+`INFO_WALLCLOCK` (`WallClock`), `INFO_MEMORY` (`MemoryInfo`), `INFO_PROCESS`
+(`ProcessInfo` + name), `INFO_VERSION` (text), or `INFO_PROCESS_COUNT` (the
+return value). `mkdir` and `unlink` resolve the final component relative to the
+directory handle and require `WRITE`.
 
 ### Filesystem calls
 

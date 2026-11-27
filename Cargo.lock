@@ -91,6 +91,17 @@ name = "centaur-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-alloc"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
+name = "centaur-async"
+version = "0.1.0"
+
+[[package]]
 name = "centaur-block"
 version = "0.1.0"
 
@@ -131,6 +142,7 @@ name = "centaur-init"
 version = "0.1.0"
 dependencies = [
  "centaur-abi",
+ "centaur-manifest",
  "centaurlib",
 ]
 
@@ -155,6 +167,13 @@ dependencies = [
 [[package]]
 name = "centaur-log"
 version = "0.1.0"
+
+[[package]]
+name = "centaur-manifest"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "centaur-mm"
@@ -191,6 +210,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "centaur-shell-core"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "centaur-term"
 version = "0.1.0"
 
@@ -203,6 +229,16 @@ name = "centaur-tools"
 version = "0.1.0"
 dependencies = [
  "centaur-fs",
+]
+
+[[package]]
+name = "centaur-utils"
+version = "0.1.0"
+dependencies = [
+ "centaur-abi",
+ "centaur-input",
+ "centaur-shell-core",
+ "centaurlib",
 ]
 
 [[package]]
@@ -223,6 +259,9 @@ name = "centaurlib"
 version = "0.1.0"
 dependencies = [
  "centaur-abi",
+ "centaur-alloc",
+ "centaur-async",
+ "centaur-ring",
 ]
 
 [[package]]

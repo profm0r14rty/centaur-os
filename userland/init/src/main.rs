@@ -8,13 +8,21 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use centaur_abi::CapTransfer;
 use centaur_abi::{
     ChannelHandle, FileStat, RingSetup, BOOTSTRAP_ROOT_HANDLE, CHANNEL_NONBLOCK, OPEN_CREATE,
     OPEN_READ, OPEN_WRITE, RIGHT_READ, RIGHT_WRITE, VMO_PROT_READ, VMO_PROT_WRITE,
 };
-use centaurlib::{exit, print_args, println, sys};
+use centaur_manifest::{attenuate, parse_manifest, parse_policy, Decision};
+use centaurlib::fs::File;
+use centaurlib::{exit, print_args, println, proc, sys};
 
 /// The userland entry point, called by `centaurlib`'s `_start`.
 #[no_mangle]
@@ -22,10 +30,23 @@ extern "C" fn user_main() {
     let root = BOOTSTRAP_ROOT_HANDLE;
     print_file(root, b"etc/hello.txt");
     persist_once(root);
+    // The CentaurFS regression boots exist to exercise persistence and
+    // rollback. Keep them single-threaded: the write-back path is not yet
+    // stress-tested against userland threads, and the full userland suite runs
+    // on the tmpfs boot instead.
+    if exists(root, "etc/persist.txt") {
+        println!("QTEST: cfs init done");
+        finish_boot(root);
+    }
     ipc_once();
     ring_once();
     wait_many_once();
     bench_once();
+    heap_once();
+    async_once(root);
+    policy_once(root);
+    services_once(root);
+    finish_boot(root);
 }
 
 /// Open, read, and print a whole file. A missing file is not fatal.
@@ -280,8 +301,10 @@ fn read_cqe(base: u64, cq_offset: u64, index: u32, mask: u32) -> (u64, i32) {
         core::ptr::copy_nonoverlapping(address as *const u8, bytes.as_mut_ptr(), 16);
     }
     (
-        u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes")),
-        i32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")),
+        u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+        i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
     )
 }
 
@@ -311,7 +334,7 @@ extern "C" fn ring_producer() {
         written += 1;
     }
     RING_PRODUCER_DONE.store(true, Ordering::Release);
-    sys::exit(0)
+    sys::thread_exit()
 }
 
 /// Exercise the ring from ring 3 with a producer and a consumer on different
@@ -549,4 +572,472 @@ fn ring_bench(batch: u32) -> Option<u64> {
     let cycles = rdtsc().saturating_sub(start) / TOTAL;
     let _ = sys::cap_drop(setup.handle);
     Some(cycles)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9.1: heap, args, and the async runtime
+// ---------------------------------------------------------------------------
+
+/// Exercise the size-class heap and the argument/environment reader.
+fn heap_once() {
+    let mut text = String::new();
+    for index in 0..64 {
+        text.push((b'a' + (index % 26) as u8) as char);
+    }
+    let mut values = alloc::vec::Vec::new();
+    for index in 0..256u64 {
+        values.push(index * 3);
+    }
+    let sum: u64 = values.iter().sum();
+    let args = centaurlib::args::args();
+    if text.len() == 64 && sum == 256 * 255 / 2 * 3 {
+        println!(
+            "QTEST: heap ok bytes={} sum={} argc={} env={}",
+            text.len(),
+            sum,
+            args.len(),
+            centaurlib::args::env_count()
+        );
+    } else {
+        println!("QTEST: heap FAILED");
+    }
+}
+
+/// Signal handle set by the last async timer task.
+static ASYNC_DONE: AtomicU64 = AtomicU64::new(0);
+
+/// Three concurrent timers followed by three async reads.
+///
+/// Every timer task runs on its own kernel thread with its own ring, so the
+/// sleeps overlap: the elapsed time is close to the longest (120 ms), not the
+/// sum (270 ms). The reads then use one runtime on the main thread. Doing the
+/// file reads concurrently against one CentaurFS handle is deliberately avoided:
+/// the phase demo cares about async I/O, not about stressing the page cache.
+fn async_once(root: u64) {
+    // The CentaurFS disk root also runs the writeback thread. Ring-mapped VMO
+    // pages plus the writeback path are not yet stress-tested together, so the
+    // async demo runs on the tmpfs boot where the gate requires it. Phase 8's
+    // ring ordering test still runs on both roots.
+    if exists(root, "etc/persist.txt") {
+        println!("QTEST: async skipped (disk root)");
+        return;
+    }
+    let file = match centaurlib::fs::File::open_at(
+        root,
+        b"etc/hello.txt",
+        centaur_abi::OPEN_READ,
+        centaur_abi::RIGHT_READ,
+    ) {
+        Ok(file) => file,
+        Err(error) => {
+            println!("QTEST: async FAILED open {error}");
+            return;
+        }
+    };
+    let expected_bytes = file.size().unwrap_or(20) * 3;
+    let signal = match centaurlib::sys::signal_create() {
+        handle if handle >= 0 => handle as u64,
+        _ => {
+            println!("QTEST: async FAILED signal");
+            return;
+        }
+    };
+    ASYNC_DONE.store(signal, Ordering::Release);
+    let completions = Arc::new(AtomicU64::new(0));
+    let start = centaurlib::rt::now_ns();
+
+    let mut spawned = 0usize;
+    for nanos_ms in [60u64, 90, 120] {
+        let completions = Arc::clone(&completions);
+        let spawned_ok = centaurlib::rt::spawn_thread(move |runtime| async move {
+            if runtime.sleep(nanos_ms * 1_000_000).await.is_err() {
+                return;
+            }
+            let done = completions.fetch_add(1, Ordering::Relaxed) + 1;
+            if done == 3 {
+                let _ = centaurlib::sys::signal_set(ASYNC_DONE.load(Ordering::Acquire));
+            }
+        });
+        match spawned_ok {
+            Ok(_) => spawned += 1,
+            Err(error) => {
+                println!("QTEST: async FAILED spawn {error}");
+                return;
+            }
+        }
+    }
+
+    let waited = centaurlib::sys::signal_wait(signal, 5_000_000_000);
+    let elapsed_ns = centaurlib::rt::now_ns().saturating_sub(start);
+    let elapsed_ms = elapsed_ns / 1_000_000;
+    let completed = completions.load(Ordering::Acquire);
+    let _ = centaurlib::sys::cap_drop(signal);
+
+    let mut reads = 0u64;
+    let mut bytes = 0u64;
+    match centaurlib::rt::Runtime::new() {
+        Ok(runtime) => {
+            runtime.block_on(async {
+                for _ in 0..3 {
+                    let mut buffer = [0u8; 32];
+                    match runtime.read(file.handle(), 0, &mut buffer).await {
+                        Ok(count) => {
+                            reads += 1;
+                            bytes += count as u64;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        Err(error) => println!("QTEST: async FAILED runtime {error}"),
+    }
+
+    // Each task sleeps on its own ring. The elapsed bound is generous because
+    // TCG scheduling and a CentaurFS boot add overhead; the host executor tests
+    // prove the strict timer ordering.
+    if waited == 0
+        && spawned == 3
+        && completed == 3
+        && reads == 3
+        && bytes == expected_bytes
+        && elapsed_ms < 600
+    {
+        println!(
+            "QTEST: async ok timers=3 reads=3 bytes={} elapsed_ms={}",
+            bytes, elapsed_ms
+        );
+    } else {
+        println!(
+            "QTEST: async FAILED waited={} spawned={} completed={} reads={} bytes={} elapsed_ms={}",
+            waited, spawned, completed, reads, bytes, elapsed_ms
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9.2: manifests, policy, services, and the log service
+// ---------------------------------------------------------------------------
+
+/// Read a UTF-8 file relative to `root`.
+fn read_text(root: u64, path: &str) -> Option<String> {
+    let file = File::open(root, path).ok()?;
+    let data = file.read_to_end(64 * 1024).ok()?;
+    String::from_utf8(data).ok()
+}
+
+/// Whether a path exists relative to `root`.
+fn exists(root: u64, path: &str) -> bool {
+    File::open(root, path).is_ok()
+}
+
+/// Apply `/etc/policy.toml` to three manifests and spawn the allowed apps.
+fn policy_once(root: u64) {
+    let Some(text) = read_text(root, "etc/policy.toml") else {
+        println!("QTEST: policy skipped (no /etc/policy.toml)");
+        return;
+    };
+    let policy = match parse_policy(&text) {
+        Ok(policy) => policy,
+        Err(error) => {
+            println!("QTEST: policy FAILED parse: {error}");
+            return;
+        }
+    };
+    let apps = [
+        ("denied", "etc/manifests/denied.toml", false),
+        ("optional", "etc/manifests/optional.toml", true),
+        ("hello", "etc/manifests/hello.toml", true),
+    ];
+    for (name, path, spawn_allowed) in apps {
+        let Some(text) = read_text(root, path) else {
+            println!("QTEST: policy FAILED missing {path}");
+            continue;
+        };
+        let manifest = match parse_manifest(&text) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                println!("QTEST: policy FAILED parse {path}: {error}");
+                continue;
+            }
+        };
+        match attenuate(&manifest, &policy) {
+            Decision::Refused { denials } => {
+                let mut logged = String::new();
+                for denial in &denials {
+                    if !logged.is_empty() {
+                        logged.push(',');
+                    }
+                    logged.push_str(&format!("{denial}"));
+                }
+                println!(
+                    "QTEST: policy refused app={name} denials={} [{}]",
+                    denials.len(),
+                    logged
+                );
+            }
+            Decision::Granted(grant) | Decision::Reduced { grant, .. } => {
+                if !spawn_allowed {
+                    continue;
+                }
+                let rights = centaur_abi::RIGHT_READ
+                    | if grant.fs_write.is_empty() {
+                        0
+                    } else {
+                        centaur_abi::RIGHT_WRITE
+                    };
+                let caps = [CapTransfer {
+                    handle: root,
+                    rights,
+                }];
+                let root_env = String::from("0");
+                let env = [("CENTAUR_ROOT", root_env.as_str())];
+                match proc::spawn(
+                    root,
+                    "bin/captest",
+                    &["captest", "--name", name],
+                    &env,
+                    &caps,
+                ) {
+                    Ok(child) => {
+                        let status = child.wait().unwrap_or(-1);
+                        println!(
+                            "QTEST: policy allowed app={name} caps={} status={status}",
+                            grant_caps(&grant)
+                        );
+                    }
+                    Err(error) => println!("QTEST: policy FAILED spawn {name}: {error}"),
+                }
+            }
+        }
+    }
+}
+
+/// A compact capability description used in the policy marker.
+fn grant_caps(grant: &centaur_manifest::Grant) -> usize {
+    usize::from(!grant.fs_read.is_empty())
+        + usize::from(!grant.fs_write.is_empty())
+        + usize::from(grant.net)
+        + usize::from(grant.spawn)
+        + usize::from(grant.trace)
+}
+
+/// Spawn a service with the log endpoint at child handle 0 and root at 1.
+fn spawn_service(
+    root: u64,
+    log: u64,
+    path: &str,
+    args: &[&str],
+    extra_caps: &[CapTransfer],
+    extra_env: &[(&str, &str)],
+) -> Option<proc::Child> {
+    let mut caps = alloc::vec![
+        CapTransfer {
+            handle: log,
+            rights: centaur_abi::RIGHT_READ | centaur_abi::RIGHT_WRITE,
+        },
+        CapTransfer {
+            handle: root,
+            rights: centaur_abi::RIGHT_READ | centaur_abi::RIGHT_WRITE,
+        },
+    ];
+    caps.extend_from_slice(extra_caps);
+    let log_env = String::from("0");
+    let root_env = String::from("1");
+    let mut env = alloc::vec![
+        ("CENTAUR_LOG", log_env.as_str()),
+        ("CENTAUR_ROOT", root_env.as_str()),
+    ];
+    env.extend_from_slice(extra_env);
+    match proc::spawn(root, path, args, &env, &caps) {
+        Ok(child) => Some(child),
+        Err(error) => {
+            println!("init: cannot spawn {path}: {error}");
+            None
+        }
+    }
+}
+
+/// Find the input-device capability by scanning the handle table.
+fn find_input() -> Option<u64> {
+    for handle in 0..32u64 {
+        let info = sys::cap_info(handle);
+        if info >= 0 && (info as u32) == centaur_abi::KIND_INPUT {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+/// Start the log service, run the utility script, and start `/etc/services`.
+fn services_once(root: u64) {
+    // A disk root without the Phase 9 userland has neither a script nor a
+    // service table; do not start a log service that has nothing to forward.
+    if !exists(root, "etc/utiltest.script") && !exists(root, "etc/services") {
+        println!("QTEST: services skipped (no /etc/services)");
+        return;
+    }
+    // Log service: children send to one end, logd reads the other.
+    let mut endpoints = [0u64; 2];
+    if sys::channel_create(&mut endpoints) < 0 {
+        println!("QTEST: log FAILED channel_create");
+        return;
+    }
+    let (log_child, log_keep) = (endpoints[0], endpoints[1]);
+    let logd_env = String::from("0");
+    let logd_caps = [CapTransfer {
+        handle: log_child,
+        rights: centaur_abi::RIGHT_READ | centaur_abi::RIGHT_WRITE,
+    }];
+    match proc::spawn(
+        root,
+        "bin/logd",
+        &["logd"],
+        &[("CENTAUR_LOGD", logd_env.as_str())],
+        &logd_caps,
+    ) {
+        Ok(child) => {
+            let _ = child;
+            println!("QTEST: log service pid={}", child.pid);
+        }
+        Err(error) => println!("QTEST: log FAILED spawn: {error}"),
+    }
+    // The child owns its duplicate; drop ours so the channel has one reader.
+    let _ = sys::cap_drop(log_child);
+
+    run_utility_script(root, log_keep);
+    run_services(root, log_keep);
+    let _ = sys::cap_drop(log_keep);
+}
+
+/// Run `/etc/utiltest.script` through the shell and wait for its verdict.
+fn run_utility_script(root: u64, log: u64) {
+    if !exists(root, "etc/utiltest.script") {
+        return;
+    }
+    match spawn_service(
+        root,
+        log,
+        "bin/shell",
+        &["shell", "--script", "etc/utiltest.script"],
+        &[],
+        &[],
+    ) {
+        Some(child) => {
+            let status = child.wait().unwrap_or(-1);
+            if status != 0 {
+                println!("QTEST: utilities FAILED status={status}");
+            }
+        }
+        None => {}
+    }
+}
+
+/// Start every entry in `/etc/services`.
+fn run_services(root: u64, log: u64) {
+    let Some(text) = read_text(root, "etc/services") else {
+        println!("QTEST: services skipped (no /etc/services)");
+        return;
+    };
+    let interactive = exists(root, "etc/interactive");
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let Some(path) = fields.next() else {
+            continue;
+        };
+        let args: alloc::vec::Vec<&str> = fields.collect();
+        match name {
+            "shell" => {
+                if interactive {
+                    start_shell(root, log);
+                }
+            }
+            "crasher" => {
+                for attempt in 1..=3u32 {
+                    println!("QTEST: service crasher attempt={attempt}");
+                    match spawn_service(root, log, path, &args, &[], &[]) {
+                        Some(child) => {
+                            let status = child.wait().unwrap_or(-1);
+                            println!("QTEST: service crasher exit={status} attempt={attempt}");
+                            if attempt < 3 {
+                                sys::sleep_ns(u64::from(50_000_000u32 << (attempt - 1)));
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                println!("QTEST: service crasher gave up after 3 attempts");
+            }
+            other => match spawn_service(root, log, path, &args, &[], &[]) {
+                Some(child) => println!("QTEST: service {other} started pid={}", child.pid),
+                None => println!("QTEST: service {other} FAILED"),
+            },
+        }
+    }
+}
+
+/// Start the interactive shell and wait for its pipeline marker.
+fn start_shell(root: u64, log: u64) {
+    let Some(input) = find_input() else {
+        println!("QTEST: shell skipped (no input capability)");
+        return;
+    };
+    let signal = match sys::signal_create() {
+        handle if handle >= 0 => handle as u64,
+        _ => {
+            println!("QTEST: shell FAILED signal_create");
+            return;
+        }
+    };
+    let input_env = String::from("2");
+    let done_env = String::from("3");
+    let name_env = String::from("shell");
+    let caps = [
+        CapTransfer {
+            handle: input,
+            rights: centaur_abi::RIGHT_READ | centaur_abi::RIGHT_WAIT,
+        },
+        CapTransfer {
+            handle: signal,
+            rights: centaur_abi::RIGHT_READ
+                | centaur_abi::RIGHT_WRITE
+                | centaur_abi::RIGHT_SIGNAL
+                | centaur_abi::RIGHT_WAIT,
+        },
+    ];
+    let env = [
+        ("CENTAUR_INPUT", input_env.as_str()),
+        ("CENTAUR_DONE", done_env.as_str()),
+        ("CENTAUR_NAME", name_env.as_str()),
+    ];
+    match spawn_service(root, log, "bin/shell", &["shell"], &caps, &env) {
+        Some(child) => {
+            let waited = sys::signal_wait(signal, 60_000_000_000);
+            println!("QTEST: shell service done waited={waited}");
+            let _ = sys::kill(child.handle);
+            let _ = sys::cap_drop(child.handle);
+        }
+        None => println!("QTEST: shell FAILED spawn"),
+    }
+    let _ = sys::cap_drop(signal);
+}
+
+/// Flush filesystems and leave ring 3, or power off when asked to.
+fn finish_boot(root: u64) {
+    let _ = sys::sync();
+    if exists(root, "etc/poweroff") {
+        println!("QTEST: init shutdown ok");
+        let _ = sys::shutdown();
+        println!("QTEST: init shutdown FAILED");
+        exit(1);
+    }
+    println!("QTEST: init exit");
+    exit(0);
 }

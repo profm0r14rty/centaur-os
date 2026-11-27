@@ -116,6 +116,7 @@ pub fn self_test() -> bool {
     };
     let mut process = Process {
         pid: 0,
+        name: alloc::string::String::from("test"),
         address_space: space,
         threads: Vec::new(),
         exit_status: None,

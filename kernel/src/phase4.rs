@@ -116,10 +116,20 @@ fn threads_test() -> bool {
     let (Some(a), Some(b)) = (a, b) else {
         return false;
     };
+    // The workers mask interrupts to keep timer preemption out of the explicit
+    // A/B sequence. The observer must do the same *before* arming them:
+    // otherwise a tick in the window between the store and the mask can rotate
+    // the run queue and make the same worker observable twice in a row.
+    cpu::disable_interrupts();
     YIELD_ARMED.store(true, Ordering::Release);
     while THREAD_DONE.load(Ordering::Acquire) < 2 {
+        // The observer is runnable between the two workers' yields. Clearing
+        // the marker means an A-observer-A sequence is not mistaken for the
+        // scheduler running A twice in a row; a real double pick still is.
+        LAST_RUNNER.store(0, Ordering::Release);
         sched::yield_now();
     }
+    cpu::enable_interrupts();
     let a_count = A_COUNT.load(Ordering::Acquire);
     let b_count = B_COUNT.load(Ordering::Acquire);
     let alternation = ALTERNATION_ERRORS.load(Ordering::Acquire);

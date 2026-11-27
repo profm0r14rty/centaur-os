@@ -5,6 +5,50 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0] - 2026-11-28
+
+The first userland release: Phase 9.
+
+### Added
+
+- `centaur-alloc`: a size-class heap over page-backed slabs with a `PageSource`
+  boundary, large-allocation runs, host unit tests, and a payload-integrity
+  proptest. Userland backs it with `vmo_create` + `vmo_map`.
+- `centaur-async`: a poll-based executor (`block_on`, `spawn`) with waker
+  scheduling, `sleep`, async read/write, channel send/receive, and a mock-ring
+  test suite proving concurrent timer ordering and wakeup accounting.
+- `centaurlib` v1: `_start` with argv/envp, a global heap, `Error`/`Result`,
+  `File`/`Dir` over capabilities, a thread API, a safe ring client, output
+  routing through a log channel, and the ring-backed runtime.
+- `centaur-manifest`: a `forbid(unsafe_code)` TOML-subset parser for
+  application manifests and `/etc/policy.toml`, with component-aware path
+  attenuation, refusal/reduction decisions, unit/property tests, and a
+  libFuzzer target.
+- PID 1 is a service manager: it applies policy to manifests, starts the log
+  service, runs a self-checking utility script, restarts crashing services with
+  exponential backoff, and performs an orderly `sync` + power-off.
+- `centaur-shell-core`: lexer, parser, typed evaluator, builtins, table
+  rendering, and a pure line editor with history, kill ring, and completion.
+- The `shell` binary: capability-backed host, external-program capture through
+  private log channels, structured-output parsing, and injected-key support.
+- Core utilities: `ls`, `cat`, `echo`, `mkdir`, `rm`, `cp`, `mv`, `stat`, `ps`,
+  `free`, `uptime`, `uname`, `date`, `clear`, `hexdump`, `snapshot`,
+  `shutdown`, `reboot`, `ed`, `centaurfetch`, plus `logd`, `captest`, and
+  `crasher`.
+- ABI v9: `sync`, `shutdown`, `reboot`, `info`, `mkdir`, `unlink`, record-based
+  `proc_spawn` with argv/envp and an output process handle, and object-kind
+  constants.
+- User guide, application tutorial, manifest reference, five ADRs, and new
+  `qtest` cases for the shell and orderly shutdown.
+
+### Fixed
+
+- The initial user stack now places argument and environment strings above the
+  control block. The previous layout let the callee's downward-growing frame
+  overwrite them, which made spawned programs see empty argv/envp.
+- Main `-` and `/` PS/2 set-2 scancodes were mapped to keypad keys; they now
+  produce `Minus` and `Slash`.
+
 ## [Unreleased]
 
 ### Added

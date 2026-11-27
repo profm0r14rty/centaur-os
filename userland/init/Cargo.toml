@@ -10,8 +10,9 @@ name = "init"
 path = "src/main.rs"
 
 [dependencies]
-centaur-abi = { path = "../../crates/centaur-abi" }
 centaurlib = { path = "../centaurlib" }
+centaur-manifest = { path = "../../crates/centaur-manifest" }
+centaur-abi = { path = "../../crates/centaur-abi" }
 
 [lints]
 workspace = true
