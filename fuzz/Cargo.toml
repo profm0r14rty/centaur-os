@@ -19,6 +19,8 @@ centaur-elf = { path = "../crates/centaur-elf" }
 centaur-fs = { path = "../crates/centaur-fs" }
 centaur-manifest = { path = "../crates/centaur-manifest" }
 centaur-net = { path = "../crates/centaur-net" }
+centaur-ring = { path = "../crates/centaur-ring" }
+centaur-shell-core = { path = "../crates/centaur-shell-core" }
 
 [[bin]]
 name = "elf_parse"
@@ -51,6 +53,20 @@ bench = false
 [[bin]]
 name = "tcp_segment"
 path = "fuzz_targets/tcp_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shell_parse"
+path = "fuzz_targets/shell_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ring_sqe"
+path = "fuzz_targets/ring_sqe.rs"
 test = false
 doc = false
 bench = false

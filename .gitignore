@@ -2,7 +2,6 @@
 /target/
 /fuzz/target/
 /fuzz/artifacts/
-/fuzz/corpus/
 /fuzz/Cargo.lock
 
 # ISO images and the staging tree used to build them
@@ -16,3 +15,6 @@
 /docs/book/
 
 # OVMF variable-store copies (QEMU mutates these at runtime; kept under iso_root/)
+
+# mdBook occasionally emits chapter output next to an included source
+/docs/security/*.html

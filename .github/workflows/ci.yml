@@ -42,3 +42,61 @@ jobs:
 
       - name: Boot, trap, timer, RNG, memory, page-table, heap, user-copy, panic, and stack tests (TCG, no KVM)
         run: cargo xtask qtest
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly with Miri
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-26
+          components: miri, rust-src
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # `centaur-lock` is the only host-tested crate that executes inline
+      # assembly (the IRQ-safe lock wrappers), which Miri does not model. The
+      # unsafe code in it is covered by the loom models instead.
+      - name: Miri over every host-testable crate
+        env:
+          # Strict provenance is intentionally off: the async test reactor uses
+          # a mock integer address, which strict-provenance Miri rejects. All
+          # pointer-producing code in production crates uses real references.
+          MIRIFLAGS: -Zmiri-disable-isolation
+          PROPTEST_CASES: 32
+        run: |
+          for crate in \
+            centaur-abi centaur-acpi centaur-alloc centaur-async centaur-block \
+            centaur-cap centaur-cpu centaur-elf centaur-font centaur-fs \
+            centaur-input centaur-ipc centaur-log centaur-manifest centaur-mm \
+            centaur-net centaur-nvme centaur-pci centaur-rand centaur-ring \
+            centaur-sched centaur-sec centaur-shell-core centaur-term \
+            centaur-time centaur-vfs centaur-virtio
+          do
+            echo "=== miri: $crate ==="
+            cargo miri test -p "$crate"
+          done
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-26
+
+      - name: Install cargo-deny and cargo-audit
+        run: |
+          cargo install cargo-deny --locked
+          cargo install cargo-audit --locked
+
+      - name: cargo deny
+        run: cargo deny check
+
+      - name: cargo audit
+        run: cargo audit

@@ -386,6 +386,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri is too slow for the full cascading wheel walk")]
     fn wheel_cascades_across_every_level() {
         let mut wheel = TimerWheel::new(0);
         let deadlines = [63u64, 64, 65, 4095, 4096, 4097, 262_143, 262_144];

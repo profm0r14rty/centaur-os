@@ -1541,6 +1541,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri: multi-megabyte image")]
     fn sparse_write_zero_fills() {
         let mut fs = new_fs(512);
         let file = fs
@@ -1555,6 +1556,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri: multi-megabyte image")]
     fn snapshots_rollback_and_delete_reclaim() {
         let mut fs = new_fs(1024);
         let file = fs.create(ROOT_INO, "f", FileType::File).expect("create");
@@ -1601,6 +1603,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri: multi-megabyte image")]
     fn crash_injection_reaches_old_or_new_state() {
         let mut fs = new_fs(256);
         let file = fs.create(ROOT_INO, "f", FileType::File).expect("create");
@@ -1630,6 +1633,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri: multi-megabyte image")]
     fn enospc_leaves_the_previous_file_intact() {
         let mut fs = new_fs(40);
         let file = fs.create(ROOT_INO, "ok", FileType::File).expect("create");
@@ -1658,6 +1662,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri: multi-megabyte image")]
     fn snapshots_survive_remount_and_delete_reclaims() {
         let mut fs = new_fs(512);
         let file = fs.create(ROOT_INO, "f", FileType::File).expect("create");
@@ -1791,6 +1796,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(miri))]
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
 

@@ -1,0 +1,12 @@
+default_read = []
+default_write = []
+default_net = false
+default_spawn = false
+default_trace = false
+
+[role.user]
+read = ["/etc"]
+write = []
+net = false
+spawn = false
+trace = false

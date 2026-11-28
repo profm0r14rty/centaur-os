@@ -3,6 +3,11 @@
  * The kernel is a higher-half x86-64 ELF linked at the base of the topmost
  * 2 GiB of the address space. Program headers are split by permission so no
  * segment is both writable and executable (no RWX).
+ *
+ * The image is a position-independent executable (ET_DYN) so Limine can apply
+ * a KASLR slide. `.dynamic`, `.rela.dyn`, and the symbol/string tables are kept
+ * so the bootloader can fix up the absolute pointers the compiler leaves in
+ * read-only data (vtables, jump tables) before the image runs.
  */
 OUTPUT_FORMAT(elf64-x86-64)
 OUTPUT_ARCH(i386:x86-64)
@@ -16,6 +21,7 @@ PHDRS
     text    PT_LOAD FLAGS((1 << 0) | (1 << 2)); /* R-X */
     rodata  PT_LOAD FLAGS((1 << 2));            /* R-- */
     data    PT_LOAD FLAGS((1 << 1) | (1 << 2)); /* RW- */
+    dynamic PT_DYNAMIC FLAGS((1 << 2));         /* relocation metadata */
 }
 
 SECTIONS
@@ -39,6 +45,17 @@ SECTIONS
         __rodata_end = .;
     } :rodata
 
+    /* Position-independent relocation metadata. These sections have distinct
+     * types in the ELF spec, so they cannot be folded into .rodata. Limine
+     * reads them while its own mapping is still writable, before the kernel
+     * executes. */
+    .dynsym : ALIGN(8) { *(.dynsym) } :rodata
+    .dynstr : ALIGN(8) { *(.dynstr) } :rodata
+    .hash : ALIGN(8) { *(.hash) } :rodata
+    .gnu.hash : ALIGN(8) { *(.gnu.hash) } :rodata
+    .rela.dyn : ALIGN(8) { *(.rela.dyn) } :rodata
+    .rela.plt : ALIGN(8) { *(.rela.plt) } :rodata
+
     .data : ALIGN(4096) {
         __data_start = .;
         /* Bootloader requests. KEEP so --gc-sections never drops them, and
@@ -47,8 +64,13 @@ SECTIONS
         KEEP(*(.requests))
         KEEP(*(.requests_end))
         *(.data .data.*)
+        *(.got .got.*)
         __data_end = .;
     } :data
+
+    .dynamic : ALIGN(8) {
+        *(.dynamic)
+    } :data :dynamic
 
     .bss : ALIGN(4096) {
         __bss_start = .;

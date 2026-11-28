@@ -598,7 +598,14 @@ fn allowed(requested: &str, allowed: &[String]) -> bool {
 }
 
 /// Component-aware prefix test: `/etc` allows `/etc` and `/etc/x`, not `/etcx`.
+///
+/// `..` components are rejected outright. Before this check, a manifest could
+/// request `/etc/../secret` and satisfy a prefix test for `/etc`; if the VFS
+/// then resolved `..`, the policy would be bypassed.
 fn path_prefix(prefix: &str, path: &str) -> bool {
+    if path.split('/').any(|component| component == "..") {
+        return false;
+    }
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
         return path.starts_with('/');
@@ -783,6 +790,56 @@ trace = false
                 assert_eq!(denials.len(), 2);
             }
             other => panic!("expected a reduced grant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn manifest_cannot_escalate_through_path_traversal_or_extra_rights() {
+        let policy = Policy {
+            default: Rule {
+                read: vec![String::from("/etc")],
+                write: Vec::new(),
+                net: false,
+                spawn: false,
+                trace: false,
+            },
+            roles: BTreeMap::new(),
+        };
+        let manifest = Manifest {
+            name: String::from("escalate"),
+            version: String::from("1.0.0"),
+            role: String::from("user"),
+            optional: false,
+            fs_read: vec![
+                String::from("/etc/../secret"),
+                String::from("/etcx"),
+                String::from("/etc/passwd"),
+            ],
+            fs_write: vec![String::from("/etc/shadow")],
+            net: true,
+            spawn: true,
+            trace: true,
+            args: Vec::new(),
+        };
+        match attenuate(&manifest, &policy) {
+            Decision::Refused { denials } => {
+                // Traversal, the sibling-prefix path, and every extra right
+                // are denied; only /etc/passwd is granted.
+                assert_eq!(
+                    denials
+                        .iter()
+                        .filter(|denial| denial.capability == "read")
+                        .count(),
+                    2
+                );
+                assert!(denials
+                    .iter()
+                    .any(|denial| denial.requested == "/etc/../secret"));
+                assert!(denials.iter().any(|denial| denial.capability == "net"));
+                assert!(denials.iter().any(|denial| denial.capability == "spawn"));
+                assert!(denials.iter().any(|denial| denial.capability == "write"));
+            }
+            other => panic!("escalating manifest was accepted: {other:?}"),
         }
     }
 

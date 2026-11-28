@@ -223,6 +223,19 @@ pub fn exit_current(status: i32) -> ! {
     sched::exit_current()
 }
 
+/// Signal number reported when a user process hits an unrecoverable fault.
+pub const SIGSEGV: i32 = 11;
+
+/// Return the exit status of a zombie process without reaping it.
+#[allow(dead_code)] // called by the qtest-negative kernel build
+pub fn exit_status_of(pid: u64) -> Option<i32> {
+    let registry = PROCESSES.lock();
+    registry
+        .iter()
+        .find(|process| process.pid == pid && process.state == ProcessState::Zombie)
+        .and_then(|process| process.exit_status)
+}
+
 /// Reparent every child of `pid` to init (pid 1).
 fn reparent_children(pid: u64) {
     let registry = PROCESSES.lock();

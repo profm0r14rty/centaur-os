@@ -21,3 +21,7 @@
 - [Tutorial: your first CentaurOS app](./app-tutorial.md)
 - [Driver model](./drivers.md)
 - [Tutorial: your first driver](./driver-tutorial.md)
+- [Kernel hardening](./security/hardening.md)
+- [Threat model](./security/threat-model.md)
+- [Fuzzing and dynamic testing](./security/fuzzing.md)
+- [Unsafe-code inventory](./security/unsafe-inventory.md)

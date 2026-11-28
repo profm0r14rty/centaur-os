@@ -47,6 +47,8 @@ mod mm;
 mod mmio;
 // The receive path is exercised by the MG 11.2 service thread and the
 // `qtest-net-*` builds; the default boot only calls `net::init`.
+#[cfg(feature = "qtest-negative")]
+mod negative;
 #[allow(dead_code)]
 mod net;
 mod nvme;
@@ -64,6 +66,7 @@ mod serial;
 mod signal;
 mod smp;
 mod socket;
+mod stackprot;
 #[cfg(any(feature = "qtest-stress", feature = "qtest-soak"))]
 mod stress;
 mod sync;
@@ -158,6 +161,9 @@ static REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
 /// set up; there is no C runtime, so we cannot unwind or return.
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    // Install a canary before the first protected frame is created. The CSPRNG
+    // does not exist yet; `init_early` uses the TSC and is reseeded later.
+    stackprot::init_early();
     cpu::init_stack_bounds();
     kmain();
 }
@@ -181,6 +187,19 @@ fn kmain() -> ! {
     info!(target: "boot", "CentaurOS / Chiron kernel booting");
     if !BASE_REVISION.is_supported() {
         warn!(target: "boot", "unsupported Limine base revision");
+    }
+
+    // Test-only: Limine has already applied the KASLR slide, so the executable
+    // virtual base is the randomized kernel base. Exit immediately so `xtask`
+    // can boot the same image twice and compare.
+    #[cfg(feature = "qtest-kaslr")]
+    {
+        let base = EXECUTABLE_ADDRESS
+            .response()
+            .map_or(0, |response| response.virtual_base);
+        crate::kprintln!("QTEST: kaslr base={:#x}", base);
+        cpu::isa_debug_exit(cpu::QTEST_KASLR);
+        cpu::halt_loop();
     }
 
     if let Some((width, height, cols, rows)) = console::with(|c| c.fb_geometry()).flatten() {
@@ -307,6 +326,12 @@ extern "C" fn kmain_after_switch() -> ! {
 
     let cpu_features = features::features();
     rand::init(&cpu_features);
+    stackprot::reseed();
+    if stackprot::self_test() {
+        crate::kprintln!("QTEST: stack canary ok");
+    } else {
+        warn!(target: "stackprot", "stack canary was not seeded");
+    }
     if rand::self_test() {
         crate::kprintln!("QTEST: rng ok");
     } else {
@@ -414,7 +439,8 @@ extern "C" fn kmain_after_switch() -> ! {
         feature = "qtest-lockdep",
         feature = "qtest-net-arp",
         feature = "qtest-net-stack",
-        feature = "qtest-net-tcp"
+        feature = "qtest-net-tcp",
+        feature = "qtest-negative"
     )))]
     {
         let fadt = acpi.as_ref().and_then(|acpi| acpi.fadt.as_ref());
@@ -621,6 +647,17 @@ extern "C" fn kmain_after_switch() -> ! {
         power::shutdown();
     }
 
+    #[cfg(feature = "qtest-negative")]
+    {
+        if negative::run() {
+            cpu::isa_debug_exit(cpu::QTEST_NEGATIVE);
+        } else {
+            crate::kprintln!("QTEST: negative tests did not all fault");
+            cpu::isa_debug_exit(cpu::QTEST_PANIC);
+        }
+        cpu::halt_loop();
+    }
+
     #[cfg(feature = "qtest-stack-overflow")]
     {
         crate::mm::stack::trigger_overflow();
@@ -657,7 +694,8 @@ extern "C" fn kmain_after_switch() -> ! {
         feature = "qtest-lockdep",
         feature = "qtest-net-arp",
         feature = "qtest-net-stack",
-        feature = "qtest-net-tcp"
+        feature = "qtest-net-tcp",
+        feature = "qtest-negative"
     )))]
     {
         // Kernel self-tests are finished; start userland now so its threads do
@@ -902,7 +940,7 @@ fn user_memory_self_test() -> bool {
     passed
 }
 
-/// Wait until PID 1 exits (or a 120 s safety timeout elapses).
+/// Wait until PID 1 exits (or a 600 s safety timeout elapses).
 ///
 /// The kernel no longer races userland to the debug-exit port: the boot
 /// self-tests, async demo, and service-manager work all happen inside PID 1.
@@ -911,8 +949,8 @@ fn wait_for_init_exit() {
     static WAITED_MS: AtomicU64 = AtomicU64::new(0);
     WAITED_MS.store(0, Ordering::Relaxed);
     while !process::is_zombie(1) {
-        if WAITED_MS.fetch_add(1, Ordering::Relaxed) >= 120_000 {
-            warn!(target: "boot", "PID 1 did not exit within 120 s");
+        if WAITED_MS.fetch_add(1, Ordering::Relaxed) >= 600_000 {
+            warn!(target: "boot", "PID 1 did not exit within 600 s");
             return;
         }
         sched::sleep_ns(1_000_000);

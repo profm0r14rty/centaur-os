@@ -916,6 +916,7 @@ fn services_once(root: u64) {
     run_utility_script(root, log_keep);
     run_services(root, log_keep);
     run_nettest(root, log_keep);
+    run_sysfuzz(root, log_keep);
     let _ = sys::cap_drop(log_keep);
 }
 
@@ -1105,6 +1106,32 @@ fn net_spawn_caps(wants_net: bool) -> alloc::vec::Vec<CapTransfer> {
             | centaur_abi::RIGHT_SEND
             | centaur_abi::RIGHT_RECV,
     }]
+}
+
+/// Run `bin/sysfuzz` for the duration written in `/etc/sysfuzz`.
+fn run_sysfuzz(root: u64, log: u64) {
+    let Some(text) = read_text(root, "etc/sysfuzz") else {
+        return;
+    };
+    let mut fields = text.split_whitespace();
+    let seconds = fields.next().unwrap_or("300");
+    let seed = fields.next().unwrap_or("0x5EED123456789ABC");
+    let trace = fields.next();
+    let mut args = alloc::vec!["sysfuzz", "--seconds", seconds, "--seed", seed];
+    if trace == Some("trace") {
+        args.push("--trace");
+    }
+    match spawn_service(root, log, "bin/sysfuzz", &args, &[], &[]) {
+        Some(child) => {
+            let status = child.wait().unwrap_or(-1);
+            if status == 0 {
+                println!("QTEST: sysfuzz process exit ok");
+            } else {
+                println!("QTEST: sysfuzz process FAILED status={status}");
+            }
+        }
+        None => println!("QTEST: sysfuzz FAILED spawn"),
+    }
 }
 
 /// Run the network tools once when `/etc/nettest` is present.

@@ -154,6 +154,9 @@ pub enum Syscall {
 }
 
 impl Syscall {
+    /// Total number of syscalls in this ABI revision (numbers 0..COUNT-1).
+    pub const COUNT: u64 = 61;
+
     /// Decode a raw syscall number, or `None` when it is not a known syscall.
     pub const fn from_u64(number: u64) -> Option<Self> {
         match number {

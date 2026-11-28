@@ -37,6 +37,18 @@ unsafe fn syscall(number: u64, args: [u64; 6]) -> u64 {
     result
 }
 
+/// Issue an arbitrary system call with six raw argument words.
+///
+/// This is the escape hatch used by `sysfuzz`. It is safe to call from
+/// userland: the kernel validates every pointer, handle, and length, and a bad
+/// argument returns an errno instead of faulting the caller.
+pub fn raw(number: u64, args: [u64; 6]) -> i64 {
+    // SAFETY: `syscall` is the architecturally defined system-call instruction;
+    // it cannot fault for a well-formed number and arguments, and the kernel
+    // validates any pointers it receives.
+    unsafe { syscall(number, args) as i64 }
+}
+
 /// Write `bytes` to the kernel debug console.
 pub fn debug_write(bytes: &[u8]) -> i64 {
     // SAFETY: the kernel validates `bytes`.

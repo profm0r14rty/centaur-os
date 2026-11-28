@@ -140,9 +140,20 @@ pub fn alloc_contiguous(count: usize, align: u64, below_4g: bool) -> Option<Phys
     Some(base)
 }
 
-/// Return a frame to the allocator.
+/// Return a frame to the allocator after zeroing it.
+///
+/// Zero-on-free complements zero-on-alloc: a frame never contains data from a
+/// previous owner once it is free, so an allocator bug that hands out an
+/// unzeroed frame cannot leak kernel or user contents. The scrub runs while the
+/// allocator lock is held (`free_with`), which prevents a concurrent allocation
+/// from observing the frame mid-erase.
 pub fn free_frame(frame: PhysAddr) -> Result<(), FreeError> {
-    FRAMES.lock().free(frame)
+    let Some(hhdm) = hhdm() else {
+        return FRAMES.lock().free(frame);
+    };
+    FRAMES
+        .lock()
+        .free_with(frame, |frame| zero_frame(hhdm, frame))
 }
 
 /// Zero a physical frame through the direct map.

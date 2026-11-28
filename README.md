@@ -32,11 +32,19 @@ Correctness and auditability come before cleverness or performance.
 
 ## Status
 
-**Phase 11.** CentaurOS now has a network stack: a virtio-net driver, Ethernet,
-ARP, IPv4, ICMP, UDP, DHCP, DNS, and an RFC 9293 TCP implementation with
-NewReno and a deterministic fault-injection simulator. Sockets are
-capabilities created from a manifest-granted `Net` capability. The userland
-adds `ifconfig`, `ping`, `fetch`, `ncat`, and `chttpd`.
+**Phase 12.** CentaurOS is now hardened and continuously verified. The kernel
+is a KASLR-relocated static PIE with stack canaries, SMEP/SMAP/NX/WP, zero-on-
+free frames, bounded usercopy, and a negative test suite that proves each
+protection faults. Seven cargo-fuzz targets, Miri over every host-testable
+crate, `cargo deny`/`cargo audit`, and a five-minute in-guest syscall fuzzer
+run in CI. The threat model, unsafe inventory, and speculative-execution ADR
+are in `docs/security/`.
+
+The Phase 11 network stack remains: a virtio-net driver, Ethernet, ARP, IPv4,
+ICMP, UDP, DHCP, DNS, and an RFC 9293 TCP implementation with NewReno and a
+deterministic fault-injection simulator. Sockets are capabilities created
+from a manifest-granted `Net` capability. The userland adds `ifconfig`,
+`ping`, `fetch`, `ncat`, and `chttpd`.
 
 The Phase 9/10 userland foundation remains: PID 1, a service manager with
 capability manifests and policy, a log service, an async runtime, a typed
@@ -132,6 +140,7 @@ cargo xtask symbolize 0xffffffff80003fcb  # resolve a panic address
       core utilities, docs
 - [x] Phase 10 — SMP bring-up, per-CPU run queues, IPIs, TLB shootdown, soak
 - [x] Phase 11 — networking, TCP, socket capabilities, network tools
+- [x] Phase 12 — KASLR, stack canaries, negative tests, fuzzing, Miri, threat model
 - [ ] Per-path capability objects
 - [ ] A package manager and a self-hosted build
 

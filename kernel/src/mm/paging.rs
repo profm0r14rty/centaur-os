@@ -504,16 +504,44 @@ fn map_kernel(
             &__kernel_end as *const u8 as u64,
         )
     };
-    if text_start != executable_virtual || text_start != KERNEL_BASE {
+    if text_start != executable_virtual {
         warn!(
             target: "paging",
-            "kernel text {:#x} != executable base {:#x} (expected {:#x})",
+            "kernel text {:#x} != executable base {:#x}",
             text_start,
             executable_virtual,
-            KERNEL_BASE
         );
     }
-    info!(target: "paging", "exec phys {:#x} virt {:#x}; text {:#x}-{:#x} rodata {:#x} data {:#x} end {:#x}", executable_physical, executable_virtual, text_start, rodata_start, rodata_start, data_start, kernel_end);
+    if text_start < KERNEL_BASE {
+        warn!(
+            target: "kaslr",
+            "kernel base {:#x} is below the higher-half window",
+            text_start
+        );
+    }
+    // Printing the kernel base in a production build would undo part of what
+    // KASLR is for. Debug builds (and the dedicated qtest build) are the only
+    // ones that disclose it.
+    #[cfg(debug_assertions)]
+    info!(
+        target: "kaslr",
+        "kernel base {:#x} (slide {:#x} from {:#x})",
+        text_start,
+        text_start.wrapping_sub(KERNEL_BASE),
+        KERNEL_BASE,
+    );
+    #[cfg(debug_assertions)]
+    info!(
+        target: "paging",
+        "exec phys {:#x} virt {:#x}; text {:#x}-{:#x} rodata {:#x} data {:#x} end {:#x}",
+        executable_physical,
+        executable_virtual,
+        text_start,
+        rodata_start,
+        rodata_start,
+        data_start,
+        kernel_end
+    );
     if map_section(
         table,
         executable_physical,
@@ -554,6 +582,7 @@ fn map_kernel(
         warn!(target: "paging", "data map failed");
         return None;
     }
+    #[cfg(debug_assertions)]
     info!(
         target: "paging",
         "kernel sections: text {:#x}-{:#x} RX, rodata {:#x}-{:#x} R+NX, data/bss {:#x}-{:#x} RW+NX",
@@ -563,6 +592,14 @@ fn map_kernel(
         data_start,
         data_start,
         end,
+    );
+    #[cfg(not(debug_assertions))]
+    info!(
+        target: "paging",
+        "kernel image: {} KiB text, {} KiB rodata, {} KiB data/bss",
+        (rodata_start - text_start) / 1024,
+        (data_start - rodata_start) / 1024,
+        (end - data_start) / 1024,
     );
     let _ = bss_start;
     Some(())

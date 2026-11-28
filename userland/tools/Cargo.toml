@@ -111,3 +111,7 @@ path = "src/bin/ncat.rs"
 [[bin]]
 name = "chttpd"
 path = "src/bin/chttpd.rs"
+
+[[bin]]
+name = "sysfuzz"
+path = "src/bin/sysfuzz.rs"

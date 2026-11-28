@@ -21,6 +21,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use bitflags::bitflags;
+use centaur_sec::ct_eq_u32;
 
 bitflags! {
     /// Rights granted by a capability handle.
@@ -158,7 +159,7 @@ impl<T: Clone> HandleTable<T> {
     /// Resolve a handle to a shared reference, or `None` when it is stale.
     pub fn get(&self, handle: Handle) -> Option<&T> {
         let slot = self.slots.get(handle.index() as usize)?;
-        if slot.generation != handle.generation() {
+        if !ct_eq_u32(slot.generation, handle.generation()) {
             return None;
         }
         slot.object.as_ref()
@@ -167,7 +168,7 @@ impl<T: Clone> HandleTable<T> {
     /// Resolve a handle to a mutable reference, or `None` when it is stale.
     pub fn get_mut(&mut self, handle: Handle) -> Option<&mut T> {
         let slot = self.slots.get_mut(handle.index() as usize)?;
-        if slot.generation != handle.generation() {
+        if !ct_eq_u32(slot.generation, handle.generation()) {
             return None;
         }
         slot.object.as_mut()
@@ -176,7 +177,7 @@ impl<T: Clone> HandleTable<T> {
     /// Return the rights of a handle, or `None` when it is stale.
     pub fn rights(&self, handle: Handle) -> Option<Rights> {
         let slot = self.slots.get(handle.index() as usize)?;
-        if slot.generation != handle.generation() {
+        if !ct_eq_u32(slot.generation, handle.generation()) {
             return None;
         }
         Some(slot.rights)
@@ -192,7 +193,7 @@ impl<T: Clone> HandleTable<T> {
                 .slots
                 .get(handle.index() as usize)
                 .ok_or(CapError::BadHandle)?;
-            if slot.generation != handle.generation() {
+            if !ct_eq_u32(slot.generation, handle.generation()) {
                 return Err(CapError::BadHandle);
             }
             if !slot.rights.contains(Rights::DUP) {
@@ -209,7 +210,7 @@ impl<T: Clone> HandleTable<T> {
             .slots
             .get_mut(handle.index() as usize)
             .ok_or(CapError::BadHandle)?;
-        if slot.generation != handle.generation() {
+        if !ct_eq_u32(slot.generation, handle.generation()) {
             return Err(CapError::BadHandle);
         }
         slot.rights &= rights_mask;
@@ -223,7 +224,7 @@ impl<T: Clone> HandleTable<T> {
         let Some(slot) = self.slots.get_mut(handle.index() as usize) else {
             return false;
         };
-        if slot.generation != handle.generation() {
+        if !ct_eq_u32(slot.generation, handle.generation()) {
             return false;
         }
         slot.object = None;
@@ -332,6 +333,53 @@ mod tests {
             Err(CapError::BadHandle)
         );
         assert!(!table.drop(handle));
+    }
+
+    #[test]
+    fn forged_generations_are_rejected() {
+        let mut table = HandleTable::new();
+        let handle = table.insert(Mock(7), Rights::READ | Rights::DUP);
+        // An attacker who can guess the index still cannot guess the
+        // generation; bumping it must not resolve.
+        let forged = Handle::new(handle.index(), handle.generation().wrapping_add(1));
+        assert_eq!(table.get(forged), None);
+        assert_eq!(table.rights(forged), None);
+        assert_eq!(table.dup(forged, Rights::READ), Err(CapError::BadHandle));
+        assert!(!table.drop(forged));
+    }
+
+    #[test]
+    fn slot_reuse_does_not_alias_a_stale_handle() {
+        let mut table = HandleTable::new();
+        let old = table.insert(Mock(1), Rights::all());
+        assert!(table.drop(old));
+        // The next insert reuses the slot with a new generation.
+        let new = table.insert(Mock(2), Rights::READ);
+        assert_eq!(old.index(), new.index());
+        assert_ne!(old.generation(), new.generation());
+        assert_eq!(table.get(old), None);
+        assert_eq!(table.get(new).map(|mock| mock.0), Some(2));
+    }
+
+    #[test]
+    fn confused_deputy_cannot_exceed_transferred_rights() {
+        // The parent holds READ|WRITE. Transferring to a child with only READ
+        // (as proc_spawn does) must not leave WRITE reachable through the
+        // child's table.
+        let mut parent = HandleTable::new();
+        let parent_handle = parent.insert(Mock(1), Rights::READ | Rights::WRITE);
+        let parent_rights = parent.rights(parent_handle).expect("parent rights");
+
+        let mut child = HandleTable::new();
+        let child_handle = child.insert(Mock(1), parent_rights & Rights::READ);
+        let child_rights = child.rights(child_handle).expect("child rights");
+        assert!(child_rights.contains(Rights::READ));
+        assert!(!child_rights.contains(Rights::WRITE));
+        // No duplicate/transfer right either, so the child cannot amplify it.
+        assert_eq!(
+            child.dup(child_handle, Rights::all()),
+            Err(CapError::MissingRight)
+        );
     }
 
     proptest::proptest! {

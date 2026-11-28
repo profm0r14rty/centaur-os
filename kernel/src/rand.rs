@@ -46,6 +46,13 @@ pub fn fill_bytes(out: &mut [u8]) -> bool {
     }
 }
 
+/// Return one random 64-bit word, or zero before seeding.
+pub fn next_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    fill_bytes(&mut bytes);
+    u64::from_le_bytes(bytes)
+}
+
 /// Generate two buffers and check that the generator advances.
 pub fn self_test() -> bool {
     let mut first = [0u8; 32];

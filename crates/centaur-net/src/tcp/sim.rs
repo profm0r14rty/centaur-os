@@ -433,7 +433,7 @@ pub fn run(
     Driver::new(seed, config, link, total, iss).run()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
 

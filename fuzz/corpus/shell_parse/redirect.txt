@@ -1,0 +1,1 @@
+cat etc/hello.txt > /tmp/x; echo done

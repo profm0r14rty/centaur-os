@@ -336,6 +336,19 @@ impl<const WORDS: usize> BitmapAllocator<WORDS> {
     /// The classification distinguishes an unaligned address, an address
     /// outside the map, a reserved frame, and a genuine double free.
     pub fn free(&mut self, frame: PhysAddr) -> Result<(), FreeError> {
+        self.free_with(frame, |_| {})
+    }
+
+    /// Return one frame after running `scrub` while the allocator still owns it.
+    ///
+    /// The kernel uses this to zero a frame before it becomes allocatable
+    /// again. Running the callback under the allocator lock is what makes the
+    /// operation race-free: a concurrent allocation cannot observe the frame
+    /// between the ownership check and the scrub.
+    pub fn free_with<F>(&mut self, frame: PhysAddr, scrub: F) -> Result<(), FreeError>
+    where
+        F: FnOnce(PhysAddr),
+    {
         if !frame.is_aligned_to(PAGE_SIZE) {
             return Err(FreeError::Unaligned);
         }
@@ -349,6 +362,7 @@ impl<const WORDS: usize> BitmapAllocator<WORDS> {
         if !self.is_used(index) {
             return Err(FreeError::DoubleFree);
         }
+        scrub(frame);
         self.set_free(index);
         self.allocated_frames -= 1;
         Ok(())
@@ -562,6 +576,27 @@ mod tests {
             allocator.free(PhysAddr::new(64 * PAGE_SIZE)),
             Err(FreeError::NotUsable)
         );
+    }
+
+    #[test]
+    fn scrub_runs_only_for_an_owned_frame() {
+        let mut allocator = allocator();
+        let frame = allocator.alloc_frame().unwrap();
+        let mut scrubbed = None;
+        assert_eq!(
+            allocator.free_with(frame, |freed| scrubbed = Some(freed)),
+            Ok(())
+        );
+        assert_eq!(scrubbed, Some(frame));
+
+        // A second free must not run the callback again: zeroing a frame that
+        // another allocation may own would be a use-after-free write.
+        let mut second = None;
+        assert_eq!(
+            allocator.free_with(frame, |freed| second = Some(freed)),
+            Err(FreeError::DoubleFree)
+        );
+        assert_eq!(second, None);
     }
 
     #[test]

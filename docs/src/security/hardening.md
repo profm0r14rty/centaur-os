@@ -1,0 +1,1 @@
+{{#include ../../security/hardening.md}}

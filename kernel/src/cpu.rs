@@ -199,6 +199,14 @@ pub const QTEST_NET_STACK: u8 = 0x1A;
 #[cfg(feature = "qtest-net-tcp")]
 pub const QTEST_NET_TCP: u8 = 0x1B;
 
+/// Exit code: the KASLR address-report gate passed.
+#[cfg(feature = "qtest-kaslr")]
+pub const QTEST_KASLR: u8 = 0x1C;
+
+/// Exit code: the kernel-hardening negative gate passed.
+#[cfg(feature = "qtest-negative")]
+pub const QTEST_NEGATIVE: u8 = 0x1D;
+
 /// Execute `CPUID` with the supplied leaf and subleaf.
 pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
     let eax: u32;

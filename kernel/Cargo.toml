@@ -68,6 +68,11 @@ qtest-net-arp = []
 qtest-net-stack = []
 # Run the 10 MiB in-kernel TCP loopback with checksums (exit 55).
 qtest-net-tcp = []
+# Report the Limine KASLR base and exit immediately (exit 57). The base is
+# only printed by debug builds and by this explicit test build.
+qtest-kaslr = []
+# Run the MG 12.1 SMEP/SMAP/NX/RO/user-fault negative tests (exit 59).
+qtest-negative = []
 
 [lints]
 workspace = true

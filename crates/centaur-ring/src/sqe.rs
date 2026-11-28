@@ -141,6 +141,21 @@ mod tests {
     }
 
     #[test]
+    fn decoded_entry_is_detached_from_the_source() {
+        // This is the ring's TOCTOU property: the kernel copies the 64 bytes
+        // once and decodes that private array. Mutating the original bytes
+        // afterwards cannot change the validated handle, address, or length.
+        let mut bytes = sample().encode();
+        let decoded = Sqe::decode(&bytes);
+        let original = decoded;
+        bytes[16..24].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFFu64.to_le_bytes());
+        bytes[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        bytes[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decoded, original);
+        assert_ne!(Sqe::decode(&bytes), original);
+    }
+
+    #[test]
     fn reserved_bits_are_rejected() {
         let mut sqe = sample();
         sqe.reserved = 1;

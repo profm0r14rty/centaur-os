@@ -5,6 +5,48 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-28
+
+Phase 12: security hardening and verification.
+
+### Added
+
+- KASLR: the kernel is a static PIE (`ET_DYN` with `PT_DYNAMIC`); Limine
+  applies a random 4 KiB-aligned slide and relocates the image. The base is
+  printed only by debug/test builds, and `xtask qtest --case kaslr` proves it
+  changes across boots.
+- Stack protection: `-Z stack-protector=strong`, a per-boot `__stack_chk_guard`
+  seeded from the TSC and reseeded from the CSPRNG, and a `__stack_chk_fail`
+  panic.
+- Zero-on-free frames under the allocator lock, `MAX_USER_COPY` and range
+  validation in usercopy, tail clearing on a partial `copy_from_user`, and a
+  constant-time comparison crate (`centaur-sec`) used for handle generations.
+- `qtest-negative` (SMEP, SMAP, read-only data, heap NX, ring-3 kernel access,
+  ring-3 stack guard) and a page-fault path that kills a faulting user process
+  with SIGSEGV instead of panicking.
+- `cargo xtask audit-unsafe`, which writes `docs/security/unsafe-inventory.md`
+  and fails the gate when an `unsafe` block or impl lacks a `SAFETY` comment.
+- cargo-fuzz targets for the ELF loader, manifest parser, CentaurFS mount,
+  network parsers, TCP segment parser, shell parser, and ring SQE validator,
+  with committed seed corpora and a weekly five-minute workflow.
+- Miri over every host-testable crate in CI (except `centaur-lock`, whose IRQ
+  wrappers use inline assembly and are covered by loom).
+- `sysfuzz`: a ring-3 tool that issues random syscalls with hostile arguments
+  for five minutes and prints a reproducible seed; `qtest --case sysfuzz`.
+- `docs/security/threat-model.md`, `docs/security/hardening.md`,
+  `docs/security/fuzzing.md`, and ADR-0027 on speculative execution.
+- `cargo deny` and `cargo audit` CI jobs, a `deny.toml`, and a real disclosure
+  process in `SECURITY.md`.
+
+### Fixed
+
+- Manifest path prefixes now reject `..` components, so `/etc/../secret`
+  cannot satisfy an `/etc` grant.
+- The negative-test user-fault path no longer reaps a process from an
+  arbitrary context (which could deadlock); it reads the zombie status and
+  leaves reaping to the parent.
+- `xtask` reads qtest logs lossily so fuzzed debug output cannot hide markers.
+
 ## [0.2.0] - 2026-11-28
 
 Phase 11: networking.

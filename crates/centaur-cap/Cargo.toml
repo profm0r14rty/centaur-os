@@ -7,6 +7,7 @@ description = "Capability handles, rights, and a handle table for CentaurOS"
 
 [dependencies]
 bitflags = "2"
+centaur-sec = { path = "../centaur-sec" }
 
 [dev-dependencies]
 proptest = "1"

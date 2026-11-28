@@ -24,6 +24,15 @@ use crate::features;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserFault;
 
+/// Largest single usercopy accepted.
+///
+/// Kernel syscall handlers are the only callers and their object sizes are
+/// capped well below this (64 KiB channels, 1 MiB ring registrations). The
+/// limit is defence in depth against a caller that forwards an unchecked
+/// user-supplied length: the byte loop cannot run unbounded or wrap the range
+/// arithmetic.
+pub const MAX_USER_COPY: usize = 64 * 1024 * 1024;
+
 // Register/stack contract:
 //   RDI = kernel destination, RSI = user source, RDX = length, RCX = SMAP flag.
 // Returns RAX = number of bytes not copied. Only caller-saved registers are
@@ -149,6 +158,11 @@ pub fn copy_from_user(destination: &mut [u8], source: u64) -> Result<(), UserFau
     if remaining == 0 {
         Ok(())
     } else {
+        // The destination may hold a partial copy of attacker-controlled data.
+        // Clear the tail so a caller that ignores the error cannot consume
+        // stale or partially-initialised bytes.
+        let copied = length.saturating_sub(remaining);
+        destination[copied..].fill(0);
         Err(UserFault)
     }
 }
@@ -177,6 +191,9 @@ pub fn copy_to_user(destination: u64, source: &[u8]) -> Result<(), UserFault> {
 }
 
 fn validate(address: u64, length: usize) -> Option<u64> {
+    if length > MAX_USER_COPY {
+        return None;
+    }
     let address = VirtAddr::try_new(address)?;
     if !address.is_user() {
         return None;
@@ -203,5 +220,14 @@ mod tests {
         assert_eq!(validate(USER_SPACE_END, 0), None);
         assert_eq!(validate(0xFFFF_8000_0000_0000, 8), None);
         assert_eq!(validate(0xFFFF_FFFF_FFFF_FFF8, 16), None);
+    }
+
+    #[test]
+    fn validation_caps_the_copy_length() {
+        assert_eq!(validate(0x1000, MAX_USER_COPY), Some(0x1000));
+        assert_eq!(validate(0x1000, MAX_USER_COPY + 1), None);
+        assert_eq!(validate(0x1000, usize::MAX), None);
+        // The range end is checked with checked arithmetic, not wrapping.
+        assert_eq!(validate(USER_SPACE_END - 1, 2), None);
     }
 }

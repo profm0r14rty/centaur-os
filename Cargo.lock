@@ -110,6 +110,7 @@ name = "centaur-cap"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "centaur-sec",
  "proptest",
 ]
 
@@ -214,6 +215,13 @@ name = "centaur-sched"
 version = "0.1.0"
 dependencies = [
  "loom",
+ "proptest",
+]
+
+[[package]]
+name = "centaur-sec"
+version = "0.1.0"
+dependencies = [
  "proptest",
 ]
 

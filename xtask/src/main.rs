@@ -5,6 +5,7 @@
 //! custom target, `-Zbuild-std`, and a bespoke ISO layout) can be built and
 //! exercised with a single, well-known set of commands.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -15,7 +16,6 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-
 /// Name of the custom target JSON, relative to the workspace root.
 const KERNEL_TARGET: &str = "targets/x86_64-centaur-kernel.json";
 /// Name of the userland target JSON, relative to the workspace root.
@@ -63,6 +63,7 @@ const USER_BINS: &[&str] = &[
     "fetch",
     "ncat",
     "chttpd",
+    "sysfuzz",
 ];
 
 /// Include `/etc/interactive`, so init starts the shell service.
@@ -71,6 +72,8 @@ static INTERACTIVE_ISO: AtomicBool = AtomicBool::new(false);
 static POWEROFF_ISO: AtomicBool = AtomicBool::new(false);
 /// Include `/etc/nettest`, so init exercises ping/fetch/ifconfig and chttpd.
 static NETTEST_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/sysfuzz`, so init runs the five-minute syscall fuzzer.
+static SYSFUZZ_ISO: AtomicBool = AtomicBool::new(false);
 /// CPU count for the next `qtest` case (`qtest --smp N`).
 static QTEST_SMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 /// Whether `--smp` was supplied explicitly (so a case default cannot override it).
@@ -142,7 +145,26 @@ fn kernel(subcommand: &str, extra: &[&str], features: &[&str]) -> Result<(), Str
         args.push(features.join(","));
     }
     args.extend(extra.iter().map(|s| s.to_string()));
-    run_owned("cargo", &args)
+    // Stack-smashing protection is a codegen flag, so it has to reach rustc
+    // through RUSTFLAGS. `strong` instruments every function with a local array
+    // or an address-taken local, which covers the kernel's variable-length and
+    // parser buffers without paying for a canary in every leaf function.
+    let mut rustflags = env::var("RUSTFLAGS").unwrap_or_default();
+    if !rustflags.is_empty() {
+        rustflags.push(' ');
+    }
+    rustflags.push_str("-Zstack-protector=strong");
+    let status = Command::new("cargo")
+        .args(&args)
+        .env("RUSTFLAGS", rustflags)
+        .current_dir(root())
+        .status()
+        .map_err(|e| format!("failed to run cargo: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("cargo exited with status {status}"))
+    }
 }
 
 /// Run a cargo subcommand against the `init` userland binary.
@@ -191,6 +213,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("qtest") => qtest(&args[1..]),
         Some("soak") => soak(&args[1..]),
         Some("loom") => loom(),
+        Some("audit-unsafe") => audit_unsafe(),
         Some("disk") => disk(&args[1..]),
         Some("mkdisk") => mkdisk(&args[1..]),
         Some("symbolize") => symbolize(&args[1..]),
@@ -271,9 +294,224 @@ fn check() -> Result<(), String> {
     step("test (host)");
     cargo(&["test"])?;
     loom()?;
+    audit_unsafe()?;
     step("build (kernel)");
     kernel("build", &[], &[])?;
     Ok(())
+}
+
+/// `audit-unsafe` — inventory `unsafe` in every Rust source tree.
+///
+/// Every `unsafe { ... }` block and `unsafe impl` must have a `SAFETY:` comment
+/// in the immediately preceding lines. Unused `unsafe fn` items and naked
+/// attributes are counted separately; their contracts are documented in the
+/// generated inventory.
+fn audit_unsafe() -> Result<(), String> {
+    step("audit unsafe");
+    let root = root();
+    let mut files = Vec::new();
+    for directory in ["kernel/src", "crates", "userland", "fuzz/fuzz_targets"] {
+        collect_rust_files(&root.join(directory), &mut files)?;
+    }
+    files.sort();
+
+    let mut modules: BTreeMap<String, UnsafeCounts> = BTreeMap::new();
+    let mut problems: Vec<String> = Vec::new();
+    for file in &files {
+        let text = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+        let lines: Vec<&str> = text.lines().collect();
+        let module = module_name(&root, file);
+        let counts = modules.entry(module.clone()).or_default();
+        for (index, line) in lines.iter().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+                continue;
+            }
+            let (category, token) = if line.contains("unsafe impl") {
+                (Category::Impl, "unsafe impl")
+            } else if line.contains("unsafe {") {
+                (Category::Block, "unsafe {")
+            } else if line.contains("#[unsafe(") {
+                (Category::Item, "#[unsafe(")
+            } else if line.contains("unsafe fn") || line.contains("unsafe extern \"C\" fn") {
+                (Category::Item, "unsafe fn")
+            } else {
+                continue;
+            };
+            let context = lines[index.saturating_sub(12)..index].join("\n");
+            let documented = context.contains("SAFETY:")
+                || context.contains("# Safety")
+                || (category == Category::Item
+                    && (context.contains("Register/stack contract")
+                        || context.contains("// Contract")));
+            match category {
+                Category::Block => counts.blocks += 1,
+                Category::Impl => counts.impls += 1,
+                Category::Item => counts.items += 1,
+            }
+            if documented {
+                match category {
+                    Category::Block => counts.blocks_documented += 1,
+                    Category::Impl => counts.impls_documented += 1,
+                    Category::Item => counts.items_documented += 1,
+                }
+            } else if category != Category::Item {
+                problems.push(format!(
+                    "{}:{}: `{token}` has no SAFETY comment",
+                    file.strip_prefix(&root).unwrap_or(file).display(),
+                    index + 1
+                ));
+            }
+        }
+    }
+
+    let mut total = UnsafeCounts::default();
+    for counts in modules.values() {
+        total.blocks += counts.blocks;
+        total.blocks_documented += counts.blocks_documented;
+        total.impls += counts.impls;
+        total.impls_documented += counts.impls_documented;
+        total.items += counts.items;
+        total.items_documented += counts.items_documented;
+    }
+
+    let mut inventory = String::new();
+    inventory.push_str(
+        "# Unsafe-code inventory\n\n\
+         Generated by `cargo xtask audit-unsafe`. Do not edit by hand.\n\n\
+         Every `unsafe { ... }` block and `unsafe impl` must be preceded by a\n\
+         `// SAFETY:` comment stating the invariant that makes it sound. The\n\
+         audit fails the gate when one is missing. Unsafe functions and\n\
+         `#[unsafe(...)]` attributes carry register/stack or caller contracts;\n\
+         they are listed separately and included in the total.\n\n",
+    );
+    inventory.push_str("| Module | Blocks | Documented | Impls | Documented | Items | Total |\n");
+    inventory.push_str("|---|---:|---:|---:|---:|---:|---:|\n");
+    for (module, counts) in &modules {
+        inventory.push_str(&format!(
+            "| `{module}` | {} | {} | {} | {} | {} | {} |\n",
+            counts.blocks,
+            counts.blocks_documented,
+            counts.impls,
+            counts.impls_documented,
+            counts.items,
+            counts.total()
+        ));
+    }
+    inventory.push_str(&format!(
+        "| **total** | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** |\n",
+        total.blocks,
+        total.blocks_documented,
+        total.impls,
+        total.impls_documented,
+        total.items,
+        total.total()
+    ));
+
+    let directory = root.join("docs/security");
+    fs::create_dir_all(&directory).map_err(|e| format!("create docs/security: {e}"))?;
+    fs::write(directory.join("unsafe-inventory.md"), &inventory)
+        .map_err(|e| format!("write unsafe inventory: {e}"))?;
+
+    println!(
+        "unsafe: {} blocks ({} documented), {} impls ({} documented), {} items; {} module(s)",
+        total.blocks,
+        total.blocks_documented,
+        total.impls,
+        total.impls_documented,
+        total.items,
+        modules.len()
+    );
+    if problems.is_empty() {
+        println!("audit-unsafe: every unsafe block/impl has a SAFETY comment");
+        Ok(())
+    } else {
+        for problem in &problems {
+            eprintln!("audit-unsafe: {problem}");
+        }
+        Err(format!(
+            "{} unsafe block(s)/impl(s) lack a SAFETY comment",
+            problems.len()
+        ))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Category {
+    Block,
+    Impl,
+    Item,
+}
+
+#[derive(Default)]
+struct UnsafeCounts {
+    blocks: usize,
+    blocks_documented: usize,
+    impls: usize,
+    impls_documented: usize,
+    items: usize,
+    items_documented: usize,
+}
+
+impl UnsafeCounts {
+    fn total(&self) -> usize {
+        self.blocks + self.impls + self.items
+    }
+}
+
+/// Recursively collect `.rs` files below `directory`.
+fn collect_rust_files(directory: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("read {}: {error}", directory.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read {}: {e}", directory.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust_files(&path, output)?;
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            output.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Turn a source path into a stable module label.
+fn module_name(root: &Path, file: &Path) -> String {
+    let relative = file.strip_prefix(root).unwrap_or(file);
+    let parts: Vec<String> = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let (crate_name, rest) = match parts.as_slice() {
+        [first, name, ..] if first == "crates" || first == "userland" => {
+            (name.clone(), parts[2..].to_vec())
+        }
+        [first, ..] if first == "kernel" || first == "xtask" => {
+            (first.clone(), parts[1..].to_vec())
+        }
+        [first, ..] if first == "fuzz" => (String::from("fuzz"), parts[1..].to_vec()),
+        _ => (String::from("workspace"), parts.clone()),
+    };
+    let mut rest = rest;
+    if rest
+        .first()
+        .is_some_and(|part| part == "src" || part == "fuzz_targets")
+    {
+        rest.remove(0);
+    }
+    let last = rest.pop().unwrap_or_default();
+    let stem = last.strip_suffix(".rs").unwrap_or(&last).to_string();
+    if stem != "lib" && stem != "main" {
+        rest.push(stem);
+    }
+    if rest.is_empty() {
+        crate_name
+    } else {
+        format!("{crate_name}::{}", rest.join("::"))
+    }
 }
 
 /// `loom` — model-check `centaur-lock`'s ticket protocol and `centaur-ring`'s
@@ -480,6 +718,9 @@ expect 20\n";
     if NETTEST_ISO.load(Ordering::Relaxed) {
         files.push(file("etc/nettest", b"10.0.2.2:8090\n", false));
     }
+    if SYSFUZZ_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/sysfuzz", b"300 0x5EED123456789ABC\n", false));
+    }
 
     let entries: Vec<centaur_vfs::cpio::Entry<'_>> = files
         .iter()
@@ -636,6 +877,9 @@ fn qtest(args: &[String]) -> Result<(), String> {
             net_stack_case()?;
             net_tcp_case()?;
             net_http_case()?;
+            kaslr_case()?;
+            negative_case()?;
+            sysfuzz_case()?;
             shutdown_case()?;
             cfs_case()?;
             shell_case()?;
@@ -656,6 +900,9 @@ fn qtest(args: &[String]) -> Result<(), String> {
         "net-stack" => net_stack_case()?,
         "net-tcp" => net_tcp_case()?,
         "net-http" => net_http_case()?,
+        "kaslr" => kaslr_case()?,
+        "negative" => negative_case()?,
+        "sysfuzz" => sysfuzz_case()?,
         "shutdown" => shutdown_case()?,
         "cfs" => cfs_case()?,
         "shell" => shell_case()?,
@@ -943,7 +1190,7 @@ fn shell_case() -> Result<(), String> {
     INTERACTIVE_ISO.store(true, Ordering::Relaxed);
     POWEROFF_ISO.store(false, Ordering::Relaxed);
     let commands = sendkeys("ls | where size > 1kb | sort-by name\n");
-    run_qtest_full(
+    let result = run_qtest_full(
         "shell",
         &[],
         &[
@@ -959,7 +1206,9 @@ fn shell_case() -> Result<(), String> {
         true,
         Some(("QTEST: shell ready", commands.as_slice())),
         300,
-    )
+    );
+    INTERACTIVE_ISO.store(false, Ordering::Relaxed);
+    result
 }
 
 /// Boot with the requested CPU count and require every CPU to report online.
@@ -1067,7 +1316,7 @@ fn soak(args: &[String]) -> Result<(), String> {
 fn power_init_case() -> Result<(), String> {
     INTERACTIVE_ISO.store(false, Ordering::Relaxed);
     POWEROFF_ISO.store(true, Ordering::Relaxed);
-    run_qtest_full(
+    let result = run_qtest_full(
         "power-init",
         &[],
         &["QTEST: init shutdown ok"],
@@ -1077,7 +1326,9 @@ fn power_init_case() -> Result<(), String> {
         true,
         None,
         300,
-    )
+    );
+    POWEROFF_ISO.store(false, Ordering::Relaxed);
+    result
 }
 
 /// Translate text into QEMU monitor `sendkey` commands.
@@ -1278,6 +1529,92 @@ fn net_http_case_inner() -> Result<(), String> {
     Ok(())
 }
 
+/// Boot the same KASLR-report ISO twice and require different kernel bases.
+fn kaslr_case() -> Result<(), String> {
+    let mut bases = Vec::new();
+    for attempt in 1..=2 {
+        let name = format!("kaslr-{attempt}");
+        run_qtest_full(
+            &name,
+            &["qtest-kaslr"],
+            &["QTEST: kaslr base="],
+            57,
+            None,
+            &[],
+            true,
+            None,
+            90,
+        )?;
+        let log = fs::read_to_string(root().join(format!("target/qtest-{name}.log")))
+            .map_err(|e| format!("read kaslr log: {e}"))?;
+        let base = log
+            .split("QTEST: kaslr base=")
+            .nth(1)
+            .and_then(|rest| rest.split(['\r', '\n', ' ', '\u{1b}']).next())
+            .filter(|value| value.starts_with("0x"))
+            .ok_or_else(|| format!("kaslr log {name} has no base"))?
+            .to_string();
+        bases.push(base);
+    }
+    if bases[0] == bases[1] {
+        return Err(format!(
+            "KASLR did not vary the kernel base across boots: {}",
+            bases[0]
+        ));
+    }
+    println!(
+        "qtest case 'kaslr' passed: kernel base differed ({} vs {})",
+        bases[0], bases[1]
+    );
+    Ok(())
+}
+
+/// The kernel-hardening negative gate. Every probe must fault; run it on
+/// `-cpu max` so SMEP and SMAP exist.
+fn negative_case() -> Result<(), String> {
+    run_qtest_full(
+        "negative",
+        &["qtest-negative"],
+        &[
+            "QTEST: negative rodata write fault",
+            "QTEST: negative smap read fault",
+            "QTEST: negative smep execute fault",
+            "QTEST: negative heap execute fault",
+            "QTEST: negative user kernel access fault",
+            "QTEST: negative user stack guard fault",
+            "QTEST: negative ok",
+        ],
+        59,
+        Some("max"),
+        &[],
+        true,
+        None,
+        180,
+    )
+}
+
+/// Run the userland syscall fuzzer for five minutes.
+fn sysfuzz_case() -> Result<(), String> {
+    SYSFUZZ_ISO.store(true, Ordering::Relaxed);
+    let result = run_qtest_full(
+        "sysfuzz",
+        &[],
+        &[
+            "QTEST: sysfuzz seed=",
+            "QTEST: sysfuzz ok",
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        650,
+    );
+    SYSFUZZ_ISO.store(false, Ordering::Relaxed);
+    result
+}
+
 fn shutdown_case() -> Result<(), String> {
     run_qtest_full(
         "shutdown",
@@ -1445,7 +1782,12 @@ fn run_qtest_full(
         let _ = fs::remove_file(socket);
     }
 
-    let output = fs::read_to_string(&log).map_err(|e| format!("read qtest log: {e}"))?;
+    // Fuzzed debug output may contain non-UTF-8 bytes (a random syscall can
+    // legitimately print a buffer); markers are ASCII, so a lossy decode is
+    // the right comparison here.
+    let output =
+        String::from_utf8_lossy(&fs::read(&log).map_err(|e| format!("read qtest log: {e}"))?)
+            .into_owned();
     for marker in markers {
         if !output.contains(*marker) {
             return Err(format!(

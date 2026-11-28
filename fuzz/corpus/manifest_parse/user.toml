@@ -1,0 +1,9 @@
+name = "hello"
+version = "1.0.0"
+role = "user"
+optional = false
+fs_read = ["/etc"]
+fs_write = []
+net = false
+spawn = false
+trace = false

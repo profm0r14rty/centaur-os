@@ -15,6 +15,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use centaur_cpu::{page_fault_description, vector_name, TrapFrame};
+use centaur_log::warn;
 
 use crate::{apic, console, cpu, input, mm, pci, percpu, sched, serial, smp, timer};
 
@@ -158,6 +159,13 @@ fn page_fault(frame: &mut TrapFrame) {
         frame.rip = handler;
         return;
     }
+    #[cfg(feature = "qtest-negative")]
+    if crate::negative::handle_page_fault(frame) {
+        return;
+    }
+    if frame.cs & 3 == 3 {
+        user_fault(frame, cr2);
+    }
     if mm::stack::is_guard(cr2) {
         stack_overflow(frame, cr2);
     }
@@ -192,6 +200,31 @@ fn general_protection(frame: &mut TrapFrame) {
         return;
     }
     fatal(frame, "general protection");
+}
+
+/// A page fault raised while CPL 3 was running.
+///
+/// User faults are not kernel panics: the process is killed with `SIGSEGV` and
+/// the scheduler runs something else. This is both correct isolation behaviour
+/// and what the MG 12.1 SMEP/user-access negative tests assert.
+fn user_fault(frame: &TrapFrame, cr2: u64) -> ! {
+    #[cfg(feature = "qtest-negative")]
+    crate::kprintln!(
+        "QTEST: user page fault pid={} cr2={:#x} rip={:#x} error={:#x}",
+        crate::process::getpid(),
+        cr2,
+        frame.rip,
+        frame.error,
+    );
+    warn!(
+        target: "fault",
+        "user pid {} fault at {:#x} (rip {:#x}, error {:#x}); killing with SIGSEGV",
+        crate::process::getpid(),
+        cr2,
+        frame.rip,
+        frame.error,
+    );
+    crate::process::exit_current(-crate::process::SIGSEGV)
 }
 
 /// Report an overflow onto an unmapped kernel-stack guard page.
