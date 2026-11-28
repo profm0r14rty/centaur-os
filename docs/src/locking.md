@@ -78,22 +78,41 @@ Lockdep assigns a numeric class and requires increasing order. The documented
 order is:
 
 ```text
-10  SCHED        run queue, per-CPU scheduling state
+10  RQ           one per-CPU run queue (never two at once)
+12  REGISTRY     thread registry; spawn and diagnostics only
 20  THREAD       thread lifecycle / join bookkeeping
-30  TIMER        timer-wheel and sleep bookkeeping
+30  TIMER        timer-wheel and sleep bookkeeping (BSP only)
 40  MUTEX        sleeping mutex state
 45  SEMAPHORE    semaphore count and wait queue
 50  CONDVAR      condition-variable wait queue
 55  WAITQUEUE    generic wait queue
 60  ONCE         one-shot initialisation state
+65  HEAP         global slab backing store (leaf)
+68  FRAMES       physical frame allocator (leaf)
 70  PAGING       page tables and address spaces
+75  TLB          cross-CPU shootdown; the only lock held across an IPI wait
 80  CONSOLE      console and logging
 ```
 
 The exact numbers matter less than the rule: acquire lower numbers first. The
-scheduler lock is the outermost scheduling lock; page-table and console locks
+run-queue locks are the outermost scheduling locks; page-table and console locks
 may be taken while sleeping primitives are not held. Never take a lower-numbered
 lock while holding a higher-numbered one.
+
+Additional SMP rules:
+
+* two run-queue locks are never held together (work stealing is pull-only and
+  uses `try_lock` on exactly one victim);
+* the timer wheel is advanced only by the BSP, and wakeups are performed after
+  the wheel lock is released;
+* TLB shootdown takes no lock: it uses a monotonic epoch and NMI
+  acknowledgements, so a target can answer even with interrupts disabled. The
+  handler never takes `PAGING`;
+* IPI and NMI handlers take no global lock, do not log, and do not allocate.
+  The panic path writes raw serial instead of taking the console lock. The NMI
+  handler performs the TLB flush and the panic-stop check without locks;
+* the thread state handshake (`state` plus `wake_pending`) needs no lock, so a
+  foreign CPU can wake a thread without holding its run queue.
 
 ## Lockdep-lite
 
@@ -106,10 +125,15 @@ It tracks the innermost held class and reports:
 - **IRQ-unsafe use**: taking a lock that is not marked IRQ-safe from interrupt
   context.
 
-The checker is intentionally single-CPU and O(1). The `qtest-lockdep` case
-deliberately acquires `SCHED`, then `MUTEX`, then a lower class and verifies that
-the inversion is caught. A lockdep build is a debugging tool, not a production
-configuration.
+The tracker is per-CPU and O(1). The `qtest-lockdep` case deliberately
+acquires `SCHED`, then `MUTEX`, then a lower class and verifies that the
+inversion is caught. `cargo xtask check` compiles a `--features lockdep` kernel
+in addition to the normal build, so the audit table cannot rot silently.
+
+The checker is **not** wired into `IrqSpinLock` in Phase 10: the lock types live
+in the host-testable `centaur-lock` crate and have no kernel hook. Enforcement is
+a later improvement; the table here is the authoritative manual audit, and every
+new lock must be added to it before use.
 
 ## Rules
 
@@ -120,7 +144,10 @@ configuration.
    class inside one.
 4. Sleeping primitives may only be used from thread context, never from an
    interrupt handler.
-5. Disable interrupts across "register waiter, then block" pairs; otherwise a
-   wakeup can be lost on the same CPU.
+5. Every blocking transition publishes `Thread::state = Blocked`, checks
+   `wake_pending`, and only then switches. A waker either changes `Blocked` to
+   `Runnable` and queues the thread, or records `wake_pending` if the blocker is
+   still running. This replaces the old same-CPU `cli` trick and is what makes a
+   cross-CPU wake safe.
 6. Follow the global class order. If a new lock is needed, add it to the table
    and document it before using it.

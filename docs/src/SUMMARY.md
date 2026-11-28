@@ -8,6 +8,7 @@
 - [Memory](./memory.md)
 - [Threads and context switching](./threads.md)
 - [Scheduler](./scheduler.md)
+- [Symmetric multiprocessing](./smp.md)
 - [Locking rules](./locking.md)
 - [System calls and ABI](./syscalls.md)
 - [Capabilities](./capabilities.md)

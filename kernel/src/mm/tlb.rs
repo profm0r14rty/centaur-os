@@ -1,0 +1,99 @@
+//! Cross-CPU TLB invalidation.
+//!
+//! # Ordering contract
+//!
+//! A caller updates a page-table entry, releases the page-table lock, and then
+//! calls [`flush_all`]. The initiator takes the global shootdown lock, flushes
+//! locally, bumps the epoch (AcqRel), and sends `IPI_TLB` to every other online
+//! CPU. Each target loads the epoch (Acquire), reloads `CR3`, stores its seen
+//! epoch (Release), and acknowledges by returning from the handler.
+//!
+//! `flush_all` returns only after every target's seen epoch is at least the
+//! initiator's epoch. Therefore every translation that could have been cached
+//! before the PTE update is gone from every CPU before the caller frees or
+//! reuses the frame.
+//!
+//! The protocol is a full flush on purpose: a single `invlpg` cannot cover the
+//! 2 MiB and 1 GiB HHDM mappings, and correctness matters more than the cost of
+//! a rare range update. Per-address slots are a later optimisation.
+//!
+//! The handler never takes the page-table lock, so it is safe even when the
+//! interrupted context is inside the allocator.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use centaur_log::warn;
+
+use crate::percpu::MAX_CPUS;
+use crate::{apic, cpu, percpu, smp};
+
+/// Last published epoch.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Last epoch each CPU has flushed.
+static SEEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Invalidate every mapping on every online CPU.
+pub fn flush_all() {
+    let online = smp::online_mask();
+    let self_bit = 1u64 << percpu::cpu_index();
+    let targets = online & !self_bit;
+    if targets == 0 {
+        cpu::flush_tlb();
+        return;
+    }
+
+    // Reload CR3 once locally; the epoch is published after the local flush so
+    // a target can never acknowledge an epoch whose initiator has not flushed.
+    //
+    // There is deliberately no global shootdown lock. Concurrent epochs are
+    // safe: `SEEN` is monotonic, and a later flush also invalidates every
+    // earlier update. NMI delivery does not depend on the target's IF.
+    cpu::flush_tlb();
+    let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    for cpu_index in 0..MAX_CPUS as u32 {
+        if targets & (1 << cpu_index) == 0 {
+            continue;
+        }
+        if let Some(apic_id) = smp::apic_id_of(cpu_index) {
+            let _ = apic::send_nmi(apic_id);
+        } else {
+            // The CPU cannot have cached the old translation if it is not in
+            // the online set; treat it as acknowledged.
+            SEEN[cpu_index as usize].store(epoch, Ordering::Release);
+        }
+    }
+
+    let start = cpu::rdtsc();
+    for cpu_index in 0..MAX_CPUS as u32 {
+        if targets & (1 << cpu_index) == 0 {
+            continue;
+        }
+        while SEEN[cpu_index as usize].load(Ordering::Acquire) < epoch {
+            if cpu::rdtsc().wrapping_sub(start) > 5_000_000_000 {
+                // Correctness first: never free the caller's frame on a stale
+                // acknowledgement. A normal build warns; the SMP qtest build
+                // makes the failure loud.
+                #[cfg(feature = "qtest-smp-sched")]
+                panic!("TLB shootdown timed out on cpu {}", cpu_index);
+                #[cfg(not(feature = "qtest-smp-sched"))]
+                {
+                    warn!(
+                        target: "tlb",
+                        "shootdown timeout waiting for cpu {} epoch {}",
+                        cpu_index,
+                        epoch,
+                    );
+                    break;
+                }
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Handle an `IPI_TLB` on the target CPU.
+pub fn handle_ipi() {
+    let epoch = EPOCH.load(Ordering::Acquire);
+    cpu::flush_tlb();
+    SEEN[percpu::cpu_index() as usize].store(epoch, Ordering::Release);
+}

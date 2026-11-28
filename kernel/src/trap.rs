@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use centaur_cpu::{page_fault_description, vector_name, TrapFrame};
 
-use crate::{apic, console, cpu, input, mm, pci, sched, serial, timer};
+use crate::{apic, console, cpu, input, mm, pci, percpu, sched, serial, smp, timer};
 
 /// Set while the self-test deliberately raises vector 0.
 static EXPECT_DIVIDE_ERROR: AtomicBool = AtomicBool::new(false);
@@ -69,19 +69,43 @@ pub extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         3 => {
             BREAKPOINTS.fetch_add(1, Ordering::Release);
         }
-        2 => fatal(frame, "NMI"),
+        2 => {
+            if smp::panic_stop_requested() {
+                smp::stop_self();
+            }
+            // The only other NMI source is the TLB shootdown: it must work
+            // even when the target is inside an allocator critical section
+            // with interrupts disabled, so it is delivered as an NMI.
+            mm::tlb::handle_ipi();
+        }
         8 => double_fault(frame),
         13 => general_protection(frame),
         14 => page_fault(frame),
         18 => machine_check(frame),
         // Timer and APIC vectors are configured by `apic`/`timer`.
         0x40 => {
-            timer::on_tick();
             // EOI before a possible context switch: the next tick must not be
             // blocked while another thread runs.
             apic::eoi();
-            input::on_tick();
+            // Only the BSP owns the global clock and the PS/2 controller.
+            if percpu::cpu_index() == percpu::BOOT_CPU {
+                timer::on_tick();
+                input::on_tick();
+            }
             sched::on_tick();
+        }
+        smp::IPI_RESCHEDULE => {
+            apic::eoi();
+            smp::resched_ipi();
+            sched::preempt_now();
+        }
+        smp::IPI_TLB => {
+            mm::tlb::handle_ipi();
+            apic::eoi();
+        }
+        smp::IPI_CALL => {
+            apic::eoi();
+            smp::handle_call_ipi();
         }
         0x21 => {
             // IRQ1 from the 8042 keyboard controller.
@@ -124,6 +148,11 @@ fn page_fault(frame: &mut TrapFrame) {
     // an anonymous VMA is also a faulting instruction inside `copy_to_user`.
     if mm::address_space::handle_page_fault(cr2, frame.error & 2 != 0) {
         return;
+    }
+    #[cfg(feature = "qtest-stress")]
+    if crate::stress::tlb_probe_fault(cr2) {
+        crate::stress::tlb_probe_handled();
+        crate::thread::exit_current();
     }
     if let Some(handler) = crate::extable::lookup(frame.rip) {
         frame.rip = handler;

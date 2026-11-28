@@ -111,3 +111,44 @@ its class beats `Idle`.
 - Priority is fixed at spawn time; there is no nice/renice interface.
 - Slices are in timer ticks, not virtual runtime, so fairness is approximate
   rather than proportional.
+
+## SMP scheduling
+
+Every CPU owns a fixed-capacity FIFO run queue behind its own `IrqSpinLock`.
+Selection still applies the class/aging policy to that queue only, so a CPU
+never scans another CPU's runnable set.
+
+* **Affinity.** `Thread::affinity` is a CPU bit mask. `spawn` pins kernel
+  threads to the spawning CPU (deterministic self-tests); `spawn_on` pins to an
+  explicit CPU; `spawn_unbound` allows migration. User threads are pinned to
+  one CPU until address-space activation is per-CPU.
+* **Work stealing.** An idle CPU reads the per-CPU load counters and
+  `try_lock`s exactly one victim queue (pull-only). It moves up to half of that
+  queue, filtering by each thread's affinity. Two run-queue locks are never
+  held at once.
+* **Periodic balancing.** Every 16 ticks the BSP compares loads and sends a
+  reschedule IPI to idle CPUs when another CPU is overloaded; those CPUs then
+  steal. The balancer never moves a thread itself, which avoids a window where
+  a thread is in neither a queue nor running.
+* **Wakeups.** `Thread::state` is atomic. A waker either changes `Blocked` to
+  `Runnable` and queues the thread, or records `wake_pending` when the blocker
+  is still running. A scheduler pass only re-queues the outgoing thread when it
+  is still runnable, and `on_queue` prevents a second link.
+* **Timer.** Each CPU runs a periodic LAPIC timer, but only the BSP advances
+  the global tick counter and the timer wheel. AP ticks charge the running
+  thread's slice.
+* **Idle.** `sti; hlt` (or `monitor`/`mwait` when CPUID and
+  `IA32_MISC_ENABLE` allow it) until the queue or `need_resched` is non-empty.
+
+### IPIs
+
+| Vector | Purpose |
+| ---: | --- |
+| `0xF0` | reschedule the target |
+| NMI | TLB shootdown epoch (works with IF=0) |
+| `0xF2` | run a function on the target (test/diagnostic only) |
+| NMI | panic-stop-all (same vector; panic flag wins first) |
+
+The TLB protocol is documented in `locking.md`: the initiator updates the PTE,
+releases the page-table lock, bumps the epoch, flushes locally, IPIs every other
+online CPU, and waits for their acknowledgements before freeing the frame.

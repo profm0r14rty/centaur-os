@@ -37,7 +37,10 @@ mod gdt;
 mod idt;
 mod input;
 mod kobject;
+// The checker's entry points are used by different feature combinations
+// (`lockdep` alone builds the table; `qtest-lockdep` exercises it).
 #[cfg(feature = "lockdep")]
+#[allow(dead_code)]
 mod lockdep;
 mod log;
 mod mm;
@@ -55,6 +58,9 @@ mod rtc;
 mod sched;
 mod serial;
 mod signal;
+mod smp;
+#[cfg(any(feature = "qtest-stress", feature = "qtest-soak"))]
+mod stress;
 mod sync;
 mod syscall;
 mod thread;
@@ -69,10 +75,11 @@ mod wait_many;
 use core::fmt::Write;
 
 use centaur_log::{info, warn};
+use limine::mp::MP_FLAG_X2APIC;
 use limine::request::MemmapResponse;
 use limine::request::{
     ExecutableAddressRequest, ExecutableCmdlineRequest, FramebufferRequest, HhdmRequest,
-    MemmapRequest, ModulesRequest, RsdpRequest,
+    MemmapRequest, ModulesRequest, MpRequest, RsdpRequest,
 };
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
@@ -125,6 +132,12 @@ static MODULES: ModulesRequest = ModulesRequest::new();
 #[used]
 #[link_section = ".requests"]
 static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
+
+/// Request the firmware CPU list and ask Limine to enable x2APIC when the CPU
+/// supports it. The APs stay parked until [`smp::init`] releases them.
+#[used]
+#[link_section = ".requests"]
+static SMP: MpRequest = MpRequest::new(MP_FLAG_X2APIC);
 
 /// Limine requests end marker; the bootloader ignores requests after it.
 #[used]
@@ -251,8 +264,8 @@ extern "C" fn kmain_after_switch() -> ! {
     }
 
     // The GDT/TSS need the guarded stacks allocated by the page-table builder.
-    gdt::init();
-    idt::init();
+    gdt::init(percpu::BOOT_CPU, crate::mm::stack::boot_top());
+    idt::init(percpu::BOOT_CPU);
     info!(
         target: "cpu",
         "GDT, TSS, and IDT loaded with guarded IST stacks ({} fixup entries)",
@@ -324,22 +337,6 @@ extern "C" fn kmain_after_switch() -> ! {
         warn!(target: "stack", "guarded stack self-test failed");
     }
 
-    // Everything Limine provided has now been consumed: the memory map is in the
-    // frame allocator, the framebuffer is on our window, the RSDP/ACPI data has
-    // been copied, and the kernel runs on its own stack and tables. The old
-    // bootloader stack and page tables are unreachable, so release their
-    // reclaimable regions.
-    let released = mm::frame::reclaim_bootloader();
-    let stats = mm::frame::stats();
-    info!(
-        target: "mm",
-        "post-reclaim: usable {} MiB free {} MiB allocated {} MiB ({} frames released)",
-        mm::frame::frames_to_mib(stats.usable_frames),
-        mm::frame::frames_to_mib(stats.free_frames),
-        mm::frame::frames_to_mib(stats.allocated_frames),
-        released,
-    );
-
     // The heap needs the frame allocator and the live page tables, and it must
     // exist before any `alloc` type (including the VMA tree) is constructed.
     if !mm::heap::init() {
@@ -356,6 +353,47 @@ extern "C" fn kmain_after_switch() -> ! {
         panic!("scheduler initialisation failed");
     }
     crate::kprintln!("QTEST: scheduler ready threads={}", sched::thread_count());
+
+    // Release the application processors now that the heap, scheduler, and
+    // per-CPU infrastructure exist. APs run from the bootloader stack until
+    // they switch to their idle stack, so the bootloader's memory must stay
+    // reserved until every CPU is online.
+    let topology = match SMP.response() {
+        Some(response) => smp::init(response),
+        None => {
+            warn!(target: "smp", "bootloader did not provide an MP response");
+            smp::Topology {
+                present: 1,
+                online: 1,
+            }
+        }
+    };
+    if topology.online < topology.present {
+        warn!(
+            target: "smp",
+            "continuing with {} of {} CPUs",
+            topology.online,
+            topology.present
+        );
+    }
+
+    // Every CPU now uses the kernel's page tables and its own stack, so the
+    // abandoned Limine root and the reclaimable bootloader regions are dead.
+    // Everything Limine provided has been consumed: the memory map is in the
+    // frame allocator, the framebuffer is on our window, the RSDP/ACPI data has
+    // been copied.
+    let _ = mm::paging::release_boot_tables();
+    let released = mm::frame::reclaim_bootloader();
+    let stats = mm::frame::stats();
+    info!(
+        target: "mm",
+        "post-reclaim: usable {} MiB free {} MiB allocated {} MiB ({} frames released)",
+        mm::frame::frames_to_mib(stats.usable_frames),
+        mm::frame::frames_to_mib(stats.free_frames),
+        mm::frame::frames_to_mib(stats.allocated_frames),
+        released,
+    );
+
     #[allow(unused_mut, unused_assignments, unused_variables)]
     let mut init_started = false;
     #[allow(unused_mut, unused_assignments, unused_variables)]
@@ -449,6 +487,43 @@ extern "C" fn kmain_after_switch() -> ! {
         }
         if !wait_many::self_test() {
             warn!(target: "wait", "wait_many self-test failed");
+        }
+        #[cfg(feature = "qtest-soak")]
+        {
+            if stress::soak(300) {
+                crate::kprintln!("QTEST: boot ok");
+                cpu::isa_debug_exit(cpu::QTEST_BOOT_OK);
+            }
+            crate::kprintln!("QTEST: soak FAILED");
+            cpu::halt_loop();
+        }
+        #[cfg(all(feature = "qtest-stress", not(feature = "qtest-soak")))]
+        {
+            let passed = stress::run();
+            if passed {
+                crate::kprintln!("QTEST: boot ok");
+                cpu::isa_debug_exit(cpu::QTEST_BOOT_OK);
+            }
+            cpu::halt_loop();
+        }
+        #[cfg(feature = "qtest-smp-sched")]
+        {
+            let online = smp::online_count() as u32;
+            match smp::sched_self_test() {
+                Some(result)
+                    if result.workers == online
+                        && result.shared == u64::from(online) * 512
+                        && result.calls >= 2 =>
+                {
+                    crate::kprintln!(
+                        "QTEST: smp sched ok workers={} shared={} calls={}",
+                        result.workers,
+                        result.shared,
+                        result.calls,
+                    );
+                }
+                other => warn!(target: "sched", "SMP scheduler self-test failed: {:?}", other),
+            }
         }
     }
 

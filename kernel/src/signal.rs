@@ -72,7 +72,18 @@ impl Signal {
                 cpu::write_flags(flags);
                 return Err(Error::Etimeout);
             }
-            self.waiters.lock().push(id);
+            {
+                let mut queue = self.waiters.lock();
+                queue.push(id);
+                // Re-check after publishing the waiter. `set` stores the flag
+                // before draining under this same lock, so either it sees this
+                // id or this check sees the flag; neither can be lost on SMP.
+                if self.signaled.load(Ordering::Acquire) {
+                    queue.remove(id);
+                    cpu::write_flags(flags);
+                    return Ok(());
+                }
+            }
             match deadline {
                 Some(deadline) => sched::sleep_until(deadline),
                 None => sched::block_current(),

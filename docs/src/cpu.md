@@ -135,10 +135,34 @@ pushes to it,
   forcing a real `#PF`-while-delivering-`#PF` double fault. The handler runs on
   IST1, prints its diagnostic, and exits QEMU with status 37.
 
+## Symmetric multiprocessing
+
+The kernel requests Limine's MP response and starts every application
+processor after the heap, scheduler, and timer exist. The BSP assigns dense
+indices (0 is always the BSP) and passes each CPU its index through
+`extra_argument`; `percpu::cpu_id()` returns that index, while `apic_id()`
+returns the firmware identifier used for interrupts.
+
+Per-CPU bring-up, in order:
+
+1. load the kernel's `CR3`;
+2. allocate four guarded IST stacks and the idle stack, then build that CPU's
+   GDT/TSS and IDT;
+3. install `IA32_GS_BASE` (after the GDT load, which resets the hidden GS base);
+4. mirror the BSP's `EFER.NXE`, `CR0.WP`, and `CR4` protection bits;
+5. enable the local APIC with the timer masked;
+6. switch to the idle stack and set the online bit.
+
+The online bit is set only after the stack switch. The BSP waits for the whole
+mask before zeroing the abandoned Limine page tables and reclaiming bootloader
+memory, so no AP is ever running on a bootloader stack or page table when that
+memory is released. A boot prints `SMP: cpu N online` for each CPU and finishes
+with `SMP: N of M CPUs online, mask 0b...`.
+
+Application processors join the scheduler after the SMP micro-goal: each owns a
+run queue, a periodic timer, and an idle loop (`hlt`, or `mwait` when present).
+
 ## Known limitations
 
-* No user mode yet, so the ring-3 `swapgs`, `RSP0`, and `SYSRET` paths are
-  installed but not exercised.
-* SMP is not started; one CPU owns the console and the APIC setup.
 * NMI and machine-check handlers are fatal and untested by the gate; there is
   no machine-check bank decoder.

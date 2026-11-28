@@ -43,8 +43,9 @@
 //! `XSAVE`/`XRSTOR` work does not have to re-lay-out [`Thread`].
 
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-use centaur_sched::Class;
+use centaur_sched::{Class, CpuSet};
 
 use crate::mm::stack::Stack;
 use crate::process::Process;
@@ -62,7 +63,13 @@ const USER_DATA_SELECTOR: u64 = 0x1B;
 /// Initial user RFLAGS: the reserved bit plus `IF`.
 const USER_RFLAGS: u64 = 0x202;
 /// Size of the reserved FXSAVE/XSAVE area per thread.
-pub const FPU_AREA_SIZE: usize = 4096;
+///
+/// The area is unused until the FPU context-switch work lands. Keeping it at a
+/// few hundred bytes means a `Thread` still fits a small slab class, so the
+/// 10k-thread stress does not churn 4 KiB large allocations and fragment the
+/// heap. The future XSAVE implementation must grow this, ideally by allocating
+/// the save area separately.
+pub const FPU_AREA_SIZE: usize = 512;
 
 /// Lifecycle state of a thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,10 +84,31 @@ pub enum ThreadState {
     Dead,
 }
 
+/// Bit set by a waker that could not transition `Blocked` to `Runnable`.
+pub const WAKE_BIT: u8 = 0x10;
+/// Mask for the lifecycle state in the atomic word.
+pub const STATE_MASK: u8 = 0x0F;
+
+/// Result of a wake request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeResult {
+    /// The thread was blocked; it is now runnable and must be queued.
+    Enqueued,
+    /// The thread has not blocked yet; it will observe the pending bit.
+    Pending,
+    /// The thread has exited.
+    Dead,
+}
+
 impl ThreadState {
-    /// Return `true` when the thread may be selected by the scheduler.
-    pub const fn is_runnable(self) -> bool {
-        matches!(self, ThreadState::Runnable | ThreadState::Running)
+    /// Decode the atomic representation.
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => ThreadState::Runnable,
+            1 => ThreadState::Running,
+            2 => ThreadState::Blocked,
+            _ => ThreadState::Dead,
+        }
     }
 }
 
@@ -110,8 +138,22 @@ impl Default for FpuArea {
 pub struct Thread {
     /// Stable identifier, unique for the lifetime of the kernel.
     pub id: u64,
-    /// Current lifecycle state.
-    pub state: ThreadState,
+    /// Current lifecycle state plus a pending-wake bit.
+    ///
+    /// The low nibble is [`ThreadState`]; bit 4 is set by a waker that arrived
+    /// while the thread was still runnable, so the blocker can cancel the
+    /// sleep instead of losing the wake. See [`Thread::try_block`].
+    pub state: AtomicU8,
+    /// Whether the thread is currently linked in a run queue.
+    pub on_queue: AtomicBool,
+    /// Set by the incoming thread after this thread has switched away.
+    ///
+    /// Only then may its kernel stack be unmapped and its object dropped.
+    pub switched_out: AtomicBool,
+    /// CPU affinity mask. Only written while the thread is not running.
+    pub affinity: AtomicU64,
+    /// CPU that ran the thread most recently, for wake placement.
+    pub last_cpu: AtomicU32,
     /// Human-readable name.
     pub name: String,
     /// Guarded kernel stack.
@@ -153,7 +195,11 @@ impl Thread {
     ) -> Self {
         let mut thread = Self {
             id,
-            state: ThreadState::Runnable,
+            state: AtomicU8::new(ThreadState::Runnable as u8),
+            on_queue: AtomicBool::new(false),
+            switched_out: AtomicBool::new(false),
+            affinity: AtomicU64::new(u64::MAX),
+            last_cpu: AtomicU32::new(0),
             name,
             stack,
             saved_rsp: 0,
@@ -183,7 +229,11 @@ impl Thread {
     ) -> Self {
         let mut thread = Self {
             id,
-            state: ThreadState::Runnable,
+            state: AtomicU8::new(ThreadState::Runnable as u8),
+            on_queue: AtomicBool::new(false),
+            switched_out: AtomicBool::new(false),
+            affinity: AtomicU64::new(u64::MAX),
+            last_cpu: AtomicU32::new(0),
             name,
             stack,
             saved_rsp: 0,
@@ -214,6 +264,122 @@ impl Thread {
     /// Top of the kernel stack, used for `TSS.RSP0`.
     pub fn stack_top(&self) -> u64 {
         self.stack.top
+    }
+
+    /// Current lifecycle state (without the pending-wake bit).
+    pub fn state(&self) -> ThreadState {
+        ThreadState::from_u8(self.state.load(Ordering::Acquire) & STATE_MASK)
+    }
+
+    /// Publish a new lifecycle state, preserving a pending wake.
+    pub fn set_state(&self, state: ThreadState) {
+        loop {
+            let old = self.state.load(Ordering::Acquire);
+            let next = (old & !STATE_MASK) | state as u8;
+            if self
+                .state
+                .compare_exchange(old, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Mark the thread as running and drop any stale pending wake.
+    pub fn begin_run(&self) {
+        self.state
+            .store(ThreadState::Running as u8, Ordering::Release);
+    }
+
+    /// Try to enter the blocked state.
+    ///
+    /// Returns `false` when a wake arrived first; the bit is cleared and the
+    /// caller must not sleep. Returns `true` with the state set to `Blocked`.
+    pub fn try_block(&self) -> bool {
+        loop {
+            let old = self.state.load(Ordering::Acquire);
+            if old & WAKE_BIT != 0 {
+                let _ = self.state.compare_exchange(
+                    old,
+                    old & !WAKE_BIT,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                return false;
+            }
+            match self.state.compare_exchange(
+                old,
+                (old & !STATE_MASK) | ThreadState::Blocked as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// Publish a wake request.
+    pub fn wake_request(&self) -> WakeResult {
+        loop {
+            let old = self.state.load(Ordering::Acquire);
+            let base = old & STATE_MASK;
+            if base == ThreadState::Dead as u8 {
+                return WakeResult::Dead;
+            }
+            if old & WAKE_BIT != 0 {
+                // Defensive: a blocked thread must never carry the bit, but if
+                // an interleaving produced it, treat it as a real wake rather
+                // than leaving the thread asleep forever.
+                if base == ThreadState::Blocked as u8 {
+                    if self
+                        .state
+                        .compare_exchange(
+                            old,
+                            (old & !WAKE_BIT) | ThreadState::Runnable as u8,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        return WakeResult::Enqueued;
+                    }
+                    continue;
+                }
+                return WakeResult::Pending;
+            }
+            if base == ThreadState::Blocked as u8 {
+                if self
+                    .state
+                    .compare_exchange(
+                        old,
+                        (old & !STATE_MASK) | ThreadState::Runnable as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return WakeResult::Enqueued;
+                }
+            } else if self
+                .state
+                .compare_exchange(old, old | WAKE_BIT, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return WakeResult::Pending;
+            }
+        }
+    }
+
+    /// The thread's CPU affinity mask.
+    pub fn affinity(&self) -> CpuSet {
+        CpuSet::from_mask(self.affinity.load(Ordering::Acquire))
+    }
+
+    /// Replace the CPU affinity mask.
+    pub fn set_affinity(&self, mask: CpuSet) {
+        self.affinity.store(mask.mask(), Ordering::Release);
     }
 }
 
@@ -310,6 +476,7 @@ core::arch::global_asm!(
     // A switch always leaves IF clear. A new thread must run with interrupts
     // enabled or it can never be preempted or woken.
     "    sti",
+    "    call centaur_thread_start",
     "    call r12",
     "    call centaur_thread_exit",
     "    ud2",

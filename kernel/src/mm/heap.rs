@@ -14,11 +14,14 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use centaur_lock::IrqSpinLock;
 use centaur_log::info;
-use centaur_mm::heap::{Heap, HeapBackend, HeapStats};
+use centaur_mm::heap::{class_for, Heap, HeapBackend, HeapStats, CLASS_SIZES};
 use centaur_mm::paging::Permissions;
 use centaur_mm::{VirtAddr, PAGE_SIZE};
 
 use crate::mm::{frame, paging};
+use crate::percpu::MAX_CPUS;
+use crate::sync::SyncUnsafeCell;
+use crate::{cpu, percpu};
 
 /// Backend that maps heap pages on demand.
 struct KernelBackend {
@@ -222,6 +225,58 @@ impl HeapBackend for KernelBackend {
     }
 }
 
+/// Objects kept per size class on each CPU.
+const MAGAZINE_CAPACITY: usize = 32;
+/// Objects moved between the global heap and a magazine at a time.
+const MAGAZINE_BATCH: usize = 16;
+/// Number of slab classes (must match `CLASS_SIZES`).
+const MAGAZINE_CLASSES: usize = CLASS_SIZES.len();
+
+/// A per-CPU free list for one size class.
+///
+/// Only the owning CPU touches a magazine, with interrupts disabled, so the
+/// fields are plain pointers rather than atomics. Objects in a magazine are
+/// already accounted as live by the global heap; draining returns them to the
+/// slab free list under `HEAP`.
+struct Magazine {
+    free: [*mut u8; MAGAZINE_CAPACITY],
+    len: usize,
+}
+
+// SAFETY: the pointers refer to heap blocks owned by this magazine. Only the
+// owning CPU touches it, with interrupts disabled; moving the pointer value
+// between CPUs (the array itself) carries no shared access.
+unsafe impl Send for Magazine {}
+
+impl Magazine {
+    const fn new() -> Self {
+        Self {
+            free: [core::ptr::null_mut(); MAGAZINE_CAPACITY],
+            len: 0,
+        }
+    }
+
+    fn pop(&mut self) -> Option<*mut u8> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(self.free[self.len])
+    }
+
+    fn push(&mut self, pointer: *mut u8) -> bool {
+        if self.len == MAGAZINE_CAPACITY {
+            return false;
+        }
+        self.free[self.len] = pointer;
+        self.len += 1;
+        true
+    }
+}
+
+static MAGAZINES: [[SyncUnsafeCell<Magazine>; MAGAZINE_CLASSES]; MAX_CPUS] =
+    [const { [const { SyncUnsafeCell::new(Magazine::new()) }; MAGAZINE_CLASSES] }; MAX_CPUS];
+
 static HEAP: IrqSpinLock<Option<Heap<KernelBackend>>> = IrqSpinLock::new(None);
 static INITIALISED: AtomicBool = AtomicBool::new(false);
 
@@ -251,6 +306,49 @@ fn alloc(layout: Layout) -> *mut u8 {
     if layout.size() == 0 {
         return core::ptr::null_mut();
     }
+    let Some(class) = class_for(layout.size(), layout.align()) else {
+        return alloc_global(layout);
+    };
+
+    let flags = cpu::read_flags();
+    cpu::disable_interrupts();
+    let cpu = (percpu::cpu_index() as usize).min(MAX_CPUS - 1);
+    // SAFETY: this CPU is the only writer of its magazine, and interrupts are
+    // disabled for the whole access.
+    let magazine = unsafe { &mut *MAGAZINES[cpu][class].get() };
+    if let Some(pointer) = magazine.pop() {
+        cpu::write_flags(flags);
+        return pointer;
+    }
+
+    // Refill under the global heap lock. The magazine stays private.
+    let mut batch = [core::ptr::null_mut(); MAGAZINE_BATCH];
+    let mut filled = 0;
+    if let Some(heap) = HEAP.lock().as_mut() {
+        for slot in batch.iter_mut() {
+            match heap.alloc(layout.size(), layout.align()) {
+                Some(address) => {
+                    *slot = address as *mut u8;
+                    filled += 1;
+                }
+                None => break,
+            }
+        }
+    }
+    if filled == 0 {
+        cpu::write_flags(flags);
+        return core::ptr::null_mut();
+    }
+    let result = batch[0];
+    for &pointer in batch.iter().take(filled).skip(1) {
+        let _ = magazine.push(pointer);
+    }
+    cpu::write_flags(flags);
+    result
+}
+
+/// Allocate directly from the global heap (large or over-aligned objects).
+fn alloc_global(layout: Layout) -> *mut u8 {
     let mut guard = HEAP.lock();
     let Some(heap) = guard.as_mut() else {
         return core::ptr::null_mut();
@@ -265,6 +363,41 @@ fn dealloc(pointer: *mut u8, layout: Layout) {
     if pointer.is_null() {
         return;
     }
+    let Some(class) = class_for(layout.size(), layout.align()) else {
+        dealloc_global(pointer, layout);
+        return;
+    };
+
+    let flags = cpu::read_flags();
+    cpu::disable_interrupts();
+    let cpu = (percpu::cpu_index() as usize).min(MAX_CPUS - 1);
+    // SAFETY: as in `alloc`; the magazine is owned by this CPU.
+    let magazine = unsafe { &mut *MAGAZINES[cpu][class].get() };
+    if magazine.push(pointer) {
+        cpu::write_flags(flags);
+        return;
+    }
+
+    // Full: return half of the magazine to the global slab so later frees have
+    // room without bouncing through the global lock every time.
+    let mut drain = [core::ptr::null_mut(); MAGAZINE_BATCH];
+    let mut drained = 0;
+    while drained < MAGAZINE_BATCH {
+        let Some(object) = magazine.pop() else {
+            break;
+        };
+        drain[drained] = object;
+        drained += 1;
+    }
+    if let Some(heap) = HEAP.lock().as_mut() {
+        for &object in drain.iter().take(drained) {
+            heap.dealloc(object as u64, layout.size(), layout.align());
+        }
+    }
+    cpu::write_flags(flags);
+}
+
+fn dealloc_global(pointer: *mut u8, layout: Layout) {
     if let Some(heap) = HEAP.lock().as_mut() {
         heap.dealloc(pointer as u64, layout.size(), layout.align());
     }

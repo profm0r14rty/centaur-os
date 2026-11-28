@@ -31,6 +31,16 @@ const APIC_GLOBAL_ENABLE: u64 = 1 << 11;
 const APIC_X2APIC_ENABLE: u64 = 1 << 10;
 /// Base of the x2APIC MSR range.
 const X2APIC_MSR_BASE: u32 = 0x800;
+/// x2APIC interrupt-command register.
+const X2APIC_ICR: u32 = 0x830;
+/// xAPIC ICR delivery-status bit.
+const ICR_DELIVERY_PENDING: u32 = 1 << 12;
+/// ICR level-assert bit (required for fixed IPIs on xAPIC).
+const ICR_ASSERT: u32 = 1 << 14;
+/// Delivery mode: NMI (4 << 8).
+const ICR_NMI: u32 = 4 << 8;
+/// Destination shorthand: all excluding self (3 << 18).
+const ICR_ALL_BUT_SELF: u32 = 3 << 18;
 
 /// Local APIC register offsets.
 const LAPIC_ID: u32 = 0x020;
@@ -40,6 +50,8 @@ const LAPIC_SVR: u32 = 0x0F0;
 const LAPIC_ESR: u32 = 0x280;
 const LAPIC_LVT_TIMER: u32 = 0x320;
 const LAPIC_LVT_ERROR: u32 = 0x370;
+const LAPIC_ICR_LOW: u32 = 0x300;
+const LAPIC_ICR_HIGH: u32 = 0x310;
 const LAPIC_TIMER_INITIAL: u32 = 0x380;
 const LAPIC_TIMER_CURRENT: u32 = 0x390;
 const LAPIC_TIMER_DIVIDE: u32 = 0x3E0;
@@ -164,6 +176,55 @@ pub fn id() -> u32 {
     LAPIC_ID_VALUE.load(Ordering::Acquire)
 }
 
+/// Read this CPU's own APIC id from the local APIC.
+pub fn local_id() -> u32 {
+    match Mode::from_u8(MODE.load(Ordering::Acquire)) {
+        Mode::X2Apic => (cpu::rdmsr(X2APIC_MSR_BASE + (LAPIC_ID >> 4)) & 0xFFFF_FFFF) as u32,
+        Mode::XApic => read(LAPIC_ID) >> 24,
+        Mode::None => 0,
+    }
+}
+
+/// Bring up the local APIC on an application processor.
+///
+/// The BSP already selected the mode in [`init`]; this only enables the local
+/// unit, installs the spurious vector, and leaves the timer masked. It never
+/// touches the I/O APIC. Returns `false` when the BSP never enabled an APIC.
+pub fn init_ap() -> bool {
+    let mode = Mode::from_u8(MODE.load(Ordering::Acquire));
+    if mode == Mode::None {
+        return false;
+    }
+
+    // Keep the firmware-assigned base but force the mode the BSP uses. Limine
+    // starts APs with the same APIC base; only the enable bits need attention.
+    let mut base = cpu::rdmsr(APIC_BASE_MSR);
+    base |= APIC_GLOBAL_ENABLE;
+    match mode {
+        Mode::X2Apic => base |= APIC_X2APIC_ENABLE,
+        Mode::XApic => base &= !APIC_X2APIC_ENABLE,
+        Mode::None => {}
+    }
+    cpu::wrmsr(APIC_BASE_MSR, base);
+
+    // Enable the spurious vector and accept all priorities.
+    write(LAPIC_SVR, 0x100 | 0xFF);
+    write(LAPIC_TPR, 0);
+    // Route APIC errors to the dispatcher.
+    write(LAPIC_LVT_ERROR, 0xFE);
+    // APs do not run the periodic timer; the BSP owns it until the SMP
+    // scheduler work gives every CPU its own tick.
+    timer_init_masked();
+    info!(
+        target: "apic",
+        "cpu {} local APIC ready in {:?} mode, id {}",
+        crate::percpu::cpu_id(),
+        mode,
+        local_id(),
+    );
+    true
+}
+
 /// Read a local APIC register.
 fn read(register: u32) -> u32 {
     match Mode::from_u8(MODE.load(Ordering::Acquire)) {
@@ -239,6 +300,83 @@ pub fn timer_stop() {
 pub fn timer_start_periodic(count: u32) {
     write(LAPIC_LVT_TIMER, u32::from(TIMER_VECTOR) | (1 << 17));
     write(LAPIC_TIMER_INITIAL, count);
+}
+
+/// Send a fixed interrupt to one CPU.
+///
+/// Returns `false` when the APIC is not enabled or the destination is invalid.
+/// The delivery-status poll is bounded so a wedged LAPIC cannot hang a panic.
+pub fn send_ipi(destination: u32, vector: u8) -> bool {
+    if destination == 0xFF {
+        return false;
+    }
+    let low = u64::from(vector) | u64::from(ICR_ASSERT);
+    send(destination, low)
+}
+
+/// Send an NMI to one CPU.
+pub fn send_nmi(destination: u32) -> bool {
+    if destination == 0xFF {
+        return false;
+    }
+    send(destination, u64::from(ICR_NMI))
+}
+
+/// Broadcast an NMI to every other CPU.
+pub fn broadcast_nmi() -> bool {
+    match Mode::from_u8(MODE.load(Ordering::Acquire)) {
+        Mode::X2Apic => {
+            cpu::wrmsr(X2APIC_ICR, u64::from(ICR_NMI | ICR_ALL_BUT_SELF));
+            true
+        }
+        Mode::XApic => broadcast(ICR_NMI | ICR_ALL_BUT_SELF),
+        Mode::None => false,
+    }
+}
+
+/// Write one ICR command and wait for delivery to be accepted.
+///
+/// The destination encoding differs between modes: x2APIC puts it in the low
+/// byte of the 64-bit command's upper half, while the xAPIC `ICR2` MMIO
+/// register keeps it in bits 24..31 of that dword.
+fn send(destination: u32, low: u64) -> bool {
+    match Mode::from_u8(MODE.load(Ordering::Acquire)) {
+        Mode::X2Apic => {
+            cpu::wrmsr(X2APIC_ICR, (u64::from(destination) << 32) | low);
+            true
+        }
+        Mode::XApic => {
+            let high = (destination & 0xFF) << 24;
+            send_xapic(high, low as u32)
+        }
+        Mode::None => false,
+    }
+}
+
+/// Broadcast an NMI with destination shorthand "all excluding self".
+fn broadcast(command_low: u32) -> bool {
+    send_xapic(0, command_low)
+}
+
+fn send_xapic(high: u32, low: u32) -> bool {
+    let base = LAPIC_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `base` is the HHDM mapping of the local APIC page and the ICR
+    // registers are architecture-defined 32-bit MMIO registers.
+    unsafe {
+        core::ptr::write_volatile((base + u64::from(LAPIC_ICR_HIGH)) as *mut u32, high);
+        core::ptr::write_volatile((base + u64::from(LAPIC_ICR_LOW)) as *mut u32, low);
+        for _ in 0..1_000_000u32 {
+            let status = core::ptr::read_volatile((base + u64::from(LAPIC_ICR_LOW)) as *const u32);
+            if status & ICR_DELIVERY_PENDING == 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    false
 }
 
 /// Remap the 8259 PIC away from the exception vectors and mask every line.

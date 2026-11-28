@@ -97,6 +97,24 @@ impl<T> Mutex<T> {
         }
     }
 
+    /// Whether the mutex is currently held (stress diagnostics).
+    #[cfg_attr(not(feature = "qtest-stress"), allow(dead_code))]
+    pub fn is_locked(&self) -> bool {
+        self.state.lock().is_locked()
+    }
+
+    /// The current owner id, if any (stress diagnostics).
+    #[cfg_attr(not(feature = "qtest-stress"), allow(dead_code))]
+    pub fn owner(&self) -> Option<u64> {
+        self.state.lock().owner()
+    }
+
+    /// Number of queued waiters (stress diagnostics).
+    #[cfg_attr(not(feature = "qtest-stress"), allow(dead_code))]
+    pub fn waiters(&self) -> usize {
+        self.state.lock().waiters()
+    }
+
     /// Try to acquire the lock without blocking.
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         let id = thread::current_id();

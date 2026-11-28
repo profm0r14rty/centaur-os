@@ -9,6 +9,7 @@ description = "Host-testable scheduling policy and timer wheel for Chiron"
 
 [dev-dependencies]
 proptest = "1"
+loom = "0.7"
 
 [lints]
 workspace = true

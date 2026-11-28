@@ -25,7 +25,11 @@ use crate::mm::frame;
 use crate::mm::paging::KernelFrames;
 
 /// Maximum number of guarded stacks recorded.
-const MAX_GUARDS: usize = 32;
+///
+/// Eight CPUs use four IST stacks each, every thread has one, and the
+/// self-tests allocate a few more. The table is deliberately generous so a
+/// boot-time overflow can never silently lose a guard range.
+const MAX_GUARDS: usize = 512;
 /// Bootstrap stack size (also the initial RSP0 stack). Large enough for the
 /// heap's 32 KiB run bitmap to be constructed on the stack during init.
 const BOOT_STACK_SIZE: u64 = 128 * 1024;
@@ -65,16 +69,14 @@ static GUARDS: IrqSpinLock<GuardTable> = IrqSpinLock::new(GuardTable {
 static NEXT: AtomicU64 = AtomicU64::new(super::paging::KSTACK_BASE);
 /// Bootstrap stack top.
 static BOOT_TOP: AtomicU64 = AtomicU64::new(0);
-/// IST tops indexed 1..=4.
-static IST_TOPS: [AtomicU64; 5] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+/// IST tops per CPU, indexed 1..=4. Slot 0 is unused.
+static IST_TOPS: [[AtomicU64; 5]; crate::percpu::MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; 5] }; crate::percpu::MAX_CPUS];
 /// Set once [`init`] has run.
 static INITIALISED: AtomicU64 = AtomicU64::new(0);
+/// Number of [`free`] calls and successful unmaps (diagnostics).
+static FREE_CALLS: AtomicU64 = AtomicU64::new(0);
+static FREE_OK: AtomicU64 = AtomicU64::new(0);
 
 /// A stack table built by [`init`].
 pub struct BootStacks {
@@ -89,10 +91,9 @@ pub fn init(table: &mut PageTable<KernelFrames>) -> Option<BootStacks> {
     }
     let boot = allocate(table, BOOT_STACK_SIZE)?;
     BOOT_TOP.store(boot.top, Ordering::Release);
-    for top in IST_TOPS.iter().skip(1) {
-        let stack = allocate(table, IST_STACK_SIZE)?;
-        top.store(stack.top, Ordering::Release);
-    }
+    // IST stacks for the bootstrap processor are allocated before the switch to
+    // the kernel page tables; AP stacks are allocated later by `alloc_ist`.
+    allocate_ist(table, 0)?;
     info!(
         target: "stack",
         "stacks: boot {} KiB + IST1-4 {} KiB each, all with guard pages",
@@ -122,15 +123,58 @@ pub fn alloc(size: u64) -> Option<Stack> {
     Some(Stack { base, top, guard })
 }
 
+/// Free a stack allocated by [`alloc`].
+///
+/// Unmaps the body, invalidates every CPU's TLB once, returns the frames, and
+/// forgets the guard range. The bootstrap and IST stacks are never freed.
+pub fn free(stack: Stack) {
+    FREE_CALLS.fetch_add(1, Ordering::Relaxed);
+    let pages = ((stack.top - stack.base) / PAGE_SIZE) as usize;
+    if let Some(base) = VirtAddr::try_new(stack.base) {
+        if super::paging::unmap_pages_local(base, pages).is_ok() {
+            FREE_OK.fetch_add(1, Ordering::Relaxed);
+            remove_guard(stack.guard);
+        }
+    }
+}
+
+/// `(free calls, successful frees)` for the stress diagnostics.
+#[cfg_attr(not(feature = "qtest-stress"), allow(dead_code))]
+pub fn free_stats() -> (u64, u64) {
+    (
+        FREE_CALLS.load(Ordering::Relaxed),
+        FREE_OK.load(Ordering::Relaxed),
+    )
+}
+
 /// Top of the bootstrap stack.
 pub fn boot_top() -> u64 {
     BOOT_TOP.load(Ordering::Acquire)
 }
 
-/// Top of an IST stack (`index` is 1-based).
-pub fn ist_top(index: usize) -> u64 {
+/// Allocate the four IST stacks for `cpu` after the page tables are active.
+///
+/// Application processors call this from their bring-up path. Returns `false`
+/// when a stack cannot be mapped; the caller must then leave interrupts
+/// disabled and report the CPU as offline.
+pub fn alloc_ist(cpu: usize) -> bool {
+    if cpu >= crate::percpu::MAX_CPUS {
+        return false;
+    }
+    for entry in IST_TOPS[cpu].iter().skip(1) {
+        let Some(stack) = alloc(IST_STACK_SIZE) else {
+            return false;
+        };
+        entry.store(stack.top, Ordering::Release);
+    }
+    true
+}
+
+/// Top of `cpu`'s IST stack (`index` is 1-based).
+pub fn ist_top(cpu: usize, index: usize) -> u64 {
     IST_TOPS
-        .get(index)
+        .get(cpu)
+        .and_then(|tops| tops.get(index))
         .map(|top| top.load(Ordering::Acquire))
         .unwrap_or(0)
 }
@@ -232,6 +276,15 @@ unsafe fn run_on_stack(stack_top: u64, entry: extern "C" fn() -> !) -> ! {
     unsafe { centaur_run_on_stack(stack_top, entry) }
 }
 
+/// Allocate one IST stack from a page table that is still being built.
+fn allocate_ist(table: &mut PageTable<KernelFrames>, cpu: usize) -> Option<()> {
+    for entry in IST_TOPS[cpu].iter().skip(1) {
+        let stack = allocate(table, IST_STACK_SIZE)?;
+        entry.store(stack.top, Ordering::Release);
+    }
+    Some(())
+}
+
 fn allocate(table: &mut PageTable<KernelFrames>, size: u64) -> Option<Stack> {
     let size = align_up(size)?;
     let guard = NEXT.fetch_add(size.checked_add(PAGE_SIZE)?, Ordering::AcqRel);
@@ -249,6 +302,20 @@ fn allocate(table: &mut PageTable<KernelFrames>, size: u64) -> Option<Stack> {
     }
     record_guard(guard, guard + PAGE_SIZE);
     Some(Stack { base, top, guard })
+}
+
+fn remove_guard(start: u64) {
+    let mut table = GUARDS.lock();
+    let Some(index) = table.entries[..table.count]
+        .iter()
+        .position(|guard| guard.start == start)
+    else {
+        return;
+    };
+    for shift in index..table.count - 1 {
+        table.entries[shift] = table.entries[shift + 1];
+    }
+    table.count -= 1;
 }
 
 fn record_guard(start: u64, end: u64) {

@@ -69,7 +69,8 @@ pub fn init() -> CpuFeatures {
     );
     info!(
         target: "cpu",
-        "features: x2apic={} xsave={} avx={} rdrand={} rdseed={} nx={} invtsc={}",
+        "features: mwait={} x2apic={} xsave={} avx={} rdrand={} rdseed={} nx={} invtsc={}",
+        features.monitor_mwait,
         features.x2apic,
         features.xsave,
         features.avx,
@@ -96,6 +97,27 @@ pub fn init() -> CpuFeatures {
     );
 
     features
+}
+
+/// Whether `monitor`/`mwait` are usable for the idle loop.
+///
+/// CPUID advertises the feature, but firmware can disable it through
+/// `IA32_MISC_ENABLE[18]`; both conditions must hold.
+pub fn monitor_mwait() -> bool {
+    const IA32_MISC_ENABLE: u32 = 0x1A0;
+    const MWAIT_DISABLED: u64 = 1 << 18;
+    features().monitor_mwait && cpu::rdmsr(IA32_MISC_ENABLE) & MWAIT_DISABLED == 0
+}
+
+/// Apply the BSP's protection bits to an application processor.
+///
+/// `EFER`, `CR0`, and `CR4` are per logical processor. The AP starts with
+/// firmware state, so it must mirror the BSP before it runs any kernel code
+/// that relies on NX, write-protect, SMEP, SMAP, or UMIP. The feature record was
+/// decoded once on the BSP; every CPU is the same model in this kernel.
+pub fn init_ap() {
+    let features = *FEATURES.lock();
+    let _ = enable_protections(&features);
 }
 
 /// Which protection bits were actually enabled.

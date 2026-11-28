@@ -117,6 +117,8 @@ impl fmt::Display for CpuIdentity {
 /// Features this kernel cares about, decoded from CPUID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuFeatures {
+    /// `CPUID.1:ECX[3]` — MONITOR/MWAIT is available.
+    pub monitor_mwait: bool,
     /// `CPUID.1:ECX[21]` — x2APIC is available.
     pub x2apic: bool,
     /// `CPUID.1:ECX[26]` — XSAVE is available.
@@ -147,6 +149,7 @@ impl CpuFeatures {
     /// A feature set with every bit clear, usable in a `static`.
     pub const fn none() -> Self {
         Self {
+            monitor_mwait: false,
             x2apic: false,
             xsave: false,
             osxsave: false,
@@ -170,6 +173,7 @@ impl CpuFeatures {
         ext7: CpuidResult,
     ) -> Self {
         Self {
+            monitor_mwait: leaf1.ecx_bit(3),
             x2apic: leaf1.ecx_bit(21),
             xsave: leaf1.ecx_bit(26),
             osxsave: leaf1.ecx_bit(27),

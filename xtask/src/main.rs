@@ -62,6 +62,10 @@ const USER_BINS: &[&str] = &[
 static INTERACTIVE_ISO: AtomicBool = AtomicBool::new(false);
 /// Include `/etc/poweroff`, so init powers the machine off after the tests.
 static POWEROFF_ISO: AtomicBool = AtomicBool::new(false);
+/// CPU count for the next `qtest` case (`qtest --smp N`).
+static QTEST_SMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+/// Whether `--smp` was supplied explicitly (so a case default cannot override it).
+static QTEST_SMP_GIVEN: AtomicBool = AtomicBool::new(false);
 
 /// QEMU configuration shared by `run` and `qtest`.
 struct RunConfig {
@@ -176,6 +180,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("iso") => iso(&args[1..]),
         Some("run") => run_qemu(&args[1..]),
         Some("qtest") => qtest(&args[1..]),
+        Some("soak") => soak(&args[1..]),
         Some("loom") => loom(),
         Some("disk") => disk(&args[1..]),
         Some("mkdisk") => mkdisk(&args[1..]),
@@ -252,6 +257,8 @@ fn check() -> Result<(), String> {
     cargo(&["clippy", "--all-targets", "--", "-D", "warnings"])?;
     step("clippy (kernel)");
     kernel("clippy", &["--", "-D", "warnings"], &[])?;
+    step("clippy (kernel, lockdep)");
+    kernel("clippy", &["--", "-D", "warnings"], &["lockdep"])?;
     step("test (host)");
     cargo(&["test"])?;
     loom()?;
@@ -281,10 +288,21 @@ fn loom() -> Result<(), String> {
         .current_dir(root())
         .status()
         .map_err(|e| format!("failed to run ring loom tests: {e}"))?;
+    if !status.success() {
+        return Err(format!("ring loom tests exited with status {status}"));
+    }
+
+    step("loom (centaur-sched)");
+    let status = Command::new("cargo")
+        .args(["test", "-p", "centaur-sched", "--lib", "loom"])
+        .env("RUSTFLAGS", "--cfg loom")
+        .current_dir(root())
+        .status()
+        .map_err(|e| format!("failed to run sched loom tests: {e}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("ring loom tests exited with status {status}"))
+        Err(format!("sched loom tests exited with status {status}"))
     }
 }
 
@@ -553,6 +571,20 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
 /// kernel feature in between. Device cases attach a scratch raw image under
 /// `target/`; the input case drives `sendkey` through a QEMU monitor socket.
 fn qtest(args: &[String]) -> Result<(), String> {
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--smp" {
+            QTEST_SMP.store(
+                args.get(index + 1)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("--smp requires a numeric argument")?,
+                Ordering::Relaxed,
+            );
+            QTEST_SMP_GIVEN.store(true, Ordering::Relaxed);
+            index += 1;
+        }
+        index += 1;
+    }
     let case = parse_case(args)?;
     match case.as_str() {
         "all" => {
@@ -570,6 +602,7 @@ fn qtest(args: &[String]) -> Result<(), String> {
             cfs_case()?;
             shell_case()?;
             power_init_case()?;
+            smp_case()?;
         }
         "normal" => normal_case()?,
         "panic" => panic_case()?,
@@ -585,6 +618,10 @@ fn qtest(args: &[String]) -> Result<(), String> {
         "cfs" => cfs_case()?,
         "shell" => shell_case()?,
         "power-init" => power_init_case()?,
+        "smp" => smp_case()?,
+        "smp-sched" => smp_sched_case()?,
+        "stress" => stress_case()?,
+        "soak" => soak_case()?,
         other => return Err(format!("unknown qtest case `{other}`")),
     }
     Ok(())
@@ -616,6 +653,7 @@ fn normal_case() -> Result<(), String> {
             "QTEST: ticks ok",
             "QTEST: monotonic ok",
             "QTEST: scheduler ready",
+            "QTEST: smp ok cpus=",
             "QTEST: thread switch ok",
             "QTEST: scheduler fairness ok",
             "QTEST: sleep ok",
@@ -882,6 +920,107 @@ fn shell_case() -> Result<(), String> {
     )
 }
 
+/// Boot with the requested CPU count and require every CPU to report online.
+fn smp_case() -> Result<(), String> {
+    let cpus = QTEST_SMP.load(Ordering::Relaxed);
+    let marker = format!("QTEST: smp ok cpus={cpus}");
+    run_qtest_full(
+        "smp",
+        &[],
+        &[
+            "QTEST: memory ok",
+            "QTEST: cr3 switched",
+            &marker,
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        180,
+    )
+}
+
+/// Exercise per-CPU run queues, affinity, IPIs, and TLB shootdown.
+fn smp_sched_case() -> Result<(), String> {
+    if !QTEST_SMP_GIVEN.load(Ordering::Relaxed) {
+        QTEST_SMP.store(4, Ordering::Relaxed);
+    }
+    let cpus = QTEST_SMP.load(Ordering::Relaxed);
+    let smp_marker = format!("QTEST: smp ok cpus={cpus}");
+    run_qtest_full(
+        "smp-sched",
+        &["qtest-smp-sched"],
+        &[
+            "QTEST: memory ok",
+            &smp_marker,
+            "QTEST: smp sched ok",
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        300,
+    )
+}
+
+/// Run the full SMP stress suite on the requested CPU count.
+fn stress_case() -> Result<(), String> {
+    if !QTEST_SMP_GIVEN.load(Ordering::Relaxed) {
+        QTEST_SMP.store(4, Ordering::Relaxed);
+    }
+    let cpus = QTEST_SMP.load(Ordering::Relaxed);
+    let marker = format!("QTEST: stress ok cpus={cpus}");
+    run_qtest_full(
+        "stress",
+        &["qtest-stress"],
+        &[
+            "QTEST: smp ok cpus=",
+            "STRESS: start",
+            &marker,
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        420,
+    )
+}
+
+/// Five-minute soak: same image, repeated until the kernel's deadline.
+fn soak_case() -> Result<(), String> {
+    if !QTEST_SMP_GIVEN.load(Ordering::Relaxed) {
+        QTEST_SMP.store(4, Ordering::Relaxed);
+    }
+    run_qtest_full(
+        "soak",
+        &["qtest-soak"],
+        &[
+            "QTEST: smp ok cpus=",
+            "QTEST: soak ok seconds=300",
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        420,
+    )
+}
+
+/// `soak [--smp N]` — run the five-minute soak case.
+fn soak(args: &[String]) -> Result<(), String> {
+    let mut qtest_args: Vec<String> = vec!["--case".to_string(), "soak".to_string()];
+    qtest_args.extend_from_slice(args);
+    qtest(&qtest_args)
+}
+
 /// Let init perform the orderly shutdown path and power off.
 fn power_init_case() -> Result<(), String> {
     INTERACTIVE_ISO.store(false, Ordering::Relaxed);
@@ -1013,7 +1152,7 @@ fn run_qtest_full(
         bios: false,
         headless: true,
         gdb: false,
-        smp: 1,
+        smp: QTEST_SMP.load(Ordering::Relaxed),
         kvm: false,
         cpu: cpu.map(str::to_string),
     };

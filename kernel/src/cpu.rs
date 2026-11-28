@@ -395,6 +395,45 @@ pub fn rdtsc() -> u64 {
     (high as u64) << 32 | low as u64
 }
 
+/// Arm `monitor` on `address`.
+///
+/// # Safety
+///
+/// The caller must have checked `CPUID.1:ECX[3]` and `IA32_MISC_ENABLE[18]`.
+/// `address` must be a valid, writable linear address.
+pub unsafe fn monitor(address: *const u64) {
+    // SAFETY: the caller guarantees the feature is present and the address is
+    // mapped; `monitor` only arms the monitor for this CPU.
+    unsafe {
+        core::arch::asm!(
+            "monitor",
+            in("rax") address,
+            in("ecx") 0u32,
+            in("edx") 0u32,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Enter the `mwait` state.
+///
+/// # Safety
+///
+/// The caller must have checked `CPUID.1:ECX[3]` and `IA32_MISC_ENABLE[18]`,
+/// and must have armed `monitor` for the wake address.
+pub unsafe fn mwait() {
+    // SAFETY: the caller guarantees the feature is present; `mwait` wakes on
+    // any interrupt or on a store to the monitored address.
+    unsafe {
+        core::arch::asm!(
+            "mwait",
+            in("eax") 0u32,
+            in("ecx") 0u32,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 /// Write one byte to an I/O port.
 pub fn outb(port: u16, value: u8) {
     // SAFETY: port I/O is a ring-0 operation; the caller owns the device.

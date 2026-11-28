@@ -138,8 +138,16 @@ fn threads_test() -> bool {
         && b_count == 1000
         && alternation == 0
         && states == 0
-        && sched::state_of(a) == Some(thread::ThreadState::Dead)
-        && sched::state_of(b) == Some(thread::ThreadState::Dead);
+        // A reaped thread disappears from the table, so `None` also means it
+        // exited; a leftover `Dead` entry is equally acceptable.
+        && matches!(
+            sched::state_of(a),
+            None | Some(thread::ThreadState::Dead)
+        )
+        && matches!(
+            sched::state_of(b),
+            None | Some(thread::ThreadState::Dead)
+        );
     if passed {
         crate::kprintln!(
             "QTEST: thread switch ok yields={} alternation=ok states=ok",

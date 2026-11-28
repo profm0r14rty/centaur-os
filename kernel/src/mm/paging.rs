@@ -266,10 +266,11 @@ pub fn activate(mapping: BootMapping, continuation: extern "C" fn() -> !) -> ! {
     }
 }
 
-/// Verify the switch and destroy the abandoned top-level Limine table.
+/// Verify that the bootstrap processor runs on the kernel's own page tables.
 ///
-/// Zeroing the old PML4 is the practical proof that no later code walks it: a
-/// stale `CR3` would fault immediately. Returns `true` on success.
+/// The abandoned Limine PML4 is *not* destroyed here: parked APs still execute
+/// with it as their `CR3` until the SMP bring-up path releases them. Once every
+/// CPU has switched, [`release_boot_tables`] zeroes the old root.
 pub fn verify_switch() -> bool {
     let expected = root().get();
     let current = cpu::read_cr3() & !0xFFF;
@@ -283,11 +284,25 @@ pub fn verify_switch() -> bool {
         );
         return false;
     }
+    crate::kprintln!("QTEST: cr3 switched old={:#x} new={:#x}", old, expected);
+    true
+}
+
+/// Destroy the abandoned top-level Limine page table.
+///
+/// Must only run after every CPU (including released APs) has loaded the
+/// kernel root. Zeroing the old PML4 is the practical proof that no later code
+/// walks it: a stale `CR3` would fault immediately. Returns `false` when the
+/// table was already released or the old root is unknown.
+pub fn release_boot_tables() -> bool {
+    let old = OLD_CR3.swap(0, Ordering::AcqRel) & !0xFFF;
+    if old == 0 || old == root().get() {
+        return false;
+    }
     if let Some(hhdm) = frame::hhdm() {
         frame::zero_frame(hhdm, PhysAddr::new(old));
     }
     cpu::flush_tlb();
-    crate::kprintln!("QTEST: cr3 switched old={:#x} new={:#x}", old, expected);
     crate::kprintln!("QTEST: limine tables unused");
     true
 }
@@ -311,7 +326,7 @@ pub fn map(
             .map(virtual_address, physical, permissions)
     };
     if result.is_ok() {
-        cpu::invlpg(virtual_address.get());
+        super::tlb::flush_all();
     }
     result
 }
@@ -333,7 +348,7 @@ pub fn map_range(
         )
     };
     if result.is_ok() {
-        cpu::flush_tlb();
+        super::tlb::flush_all();
     }
     result
 }
@@ -348,9 +363,60 @@ pub fn unmap(virtual_address: VirtAddr) -> Result<centaur_mm::Unmapped, MapError
             .unmap(virtual_address)
     };
     if result.is_ok() {
-        cpu::invlpg(virtual_address.get());
+        super::tlb::flush_all();
     }
     result
+}
+
+/// Remove a run of 4 KiB kernel mappings with one TLB shootdown.
+///
+/// General API; the stack reaper uses the local variant because its virtual
+/// range is never reused. The stress TLB test uses this one.
+#[cfg_attr(not(feature = "qtest-stress"), allow(dead_code))]
+pub fn unmap_pages(base: VirtAddr, pages: usize) -> Result<(), MapError> {
+    unmap_pages_impl(base, pages, true)
+}
+
+/// Remove a run of kernel mappings and flush only this CPU.
+///
+/// Kernel stacks are carved from a monotonic virtual region: a freed range is
+/// never handed out again, so no other CPU can ever touch that address and a
+/// cross-CPU shootdown is unnecessary. The local flush is still required before
+/// the frames are returned to the allocator.
+pub fn unmap_pages_local(base: VirtAddr, pages: usize) -> Result<(), MapError> {
+    unmap_pages_impl(base, pages, false)
+}
+
+fn unmap_pages_impl(base: VirtAddr, pages: usize, shootdown: bool) -> Result<(), MapError> {
+    const BATCH: usize = 64;
+    let mut remaining = pages;
+    let mut address = base.get();
+    while remaining > 0 {
+        let count = remaining.min(BATCH);
+        let mut frames = [centaur_mm::PhysAddr::new(0); BATCH];
+        {
+            let mut guard = TABLES.lock();
+            let table = guard.as_mut().ok_or(MapError::NotInitialised)?;
+            for (index, frame) in frames.iter_mut().take(count).enumerate() {
+                let page_address = address + (index as u64) * centaur_mm::PAGE_SIZE;
+                let Some(virtual_address) = VirtAddr::try_new(page_address) else {
+                    return Err(MapError::NotInitialised);
+                };
+                *frame = table.unmap(virtual_address)?.physical;
+            }
+        }
+        if shootdown {
+            super::tlb::flush_all();
+        } else {
+            cpu::flush_tlb();
+        }
+        for frame in frames.iter().take(count) {
+            let _ = frame::free_frame(*frame);
+        }
+        address = address.wrapping_add((count as u64) * centaur_mm::PAGE_SIZE);
+        remaining -= count;
+    }
+    Ok(())
 }
 
 /// Change a 4 KiB kernel mapping's permissions.
@@ -363,7 +429,7 @@ pub fn protect(virtual_address: VirtAddr, permissions: Permissions) -> Result<()
             .protect(virtual_address, permissions)
     };
     if result.is_ok() {
-        cpu::invlpg(virtual_address.get());
+        super::tlb::flush_all();
     }
     result
 }

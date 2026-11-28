@@ -30,6 +30,10 @@ fn panic(info: &PanicInfo) -> ! {
     }
 
     cpu::disable_interrupts();
+    // Freeze the other CPUs before printing so their output (and their use of
+    // shared state) cannot interleave with the dump. NMI is the only delivery
+    // that reaches a CPU with interrupts disabled.
+    crate::smp::stop_others();
 
     emit(format_args!("\x1b[41;97m *** KERNEL PANIC *** \x1b[0m\n"));
     emit(format_args!("PANIC: {}\n", info.message()));

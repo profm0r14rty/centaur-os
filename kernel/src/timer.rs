@@ -128,7 +128,15 @@ pub fn set_tick_hz(hz: u32) -> bool {
     true
 }
 
-/// Increment the tick counter. Called from the trap dispatcher.
+/// The reload value an application processor should use for its own periodic
+/// LAPIC timer, or `None` before calibration.
+pub fn ap_reload() -> Option<u32> {
+    let lapic_hz = LAPIC_HZ.load(Ordering::Acquire);
+    let hz = TICK_HZ.load(Ordering::Acquire);
+    reload_for_rate(lapic_hz, u64::from(hz))
+}
+
+/// Increment the tick counter. Called from the trap dispatcher on the BSP.
 pub fn on_tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
 }

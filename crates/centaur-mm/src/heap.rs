@@ -404,7 +404,9 @@ impl<B: HeapBackend> Heap<B> {
     }
 }
 
-fn class_for(size: usize, align: usize) -> Option<usize> {
+/// Map a layout to a slab class, or `None` when the request must use the
+/// large/allocation path (alignment above 16, or larger than the last class).
+pub fn class_for(size: usize, align: usize) -> Option<usize> {
     if align > 16 {
         return None;
     }

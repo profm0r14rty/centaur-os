@@ -22,9 +22,15 @@ use crate::sync::SyncUnsafeCell;
 pub const MAX_HELD: usize = 16;
 
 /// Lock classes in their global order. Lower values must be acquired first.
+///
+/// The table is the written audit required by Phase 10; not every class is
+/// wired into a lock wrapper yet, so unused constants are intentional.
+#[allow(dead_code)]
 pub mod class {
-    /// The run-queue lock.
+    /// A per-CPU run queue.
     pub const SCHED: u8 = 10;
+    /// The thread registry (spawn/reap only).
+    pub const REGISTRY: u8 = 12;
     /// A thread's state / join lock.
     pub const THREAD: u8 = 20;
     /// Timer-wheel and sleep bookkeeping.
@@ -39,8 +45,14 @@ pub mod class {
     pub const WAITQUEUE: u8 = 55;
     /// One-shot initialisation state.
     pub const ONCE: u8 = 60;
+    /// The global heap backing store.
+    pub const HEAP: u8 = 65;
+    /// The physical frame allocator.
+    pub const FRAMES: u8 = 68;
     /// The address-space / page-table lock.
     pub const PAGING: u8 = 70;
+    /// Cross-CPU TLB shootdown. The only lock held while waiting for an IPI.
+    pub const TLB: u8 = 75;
     /// The console and logging locks.
     pub const CONSOLE: u8 = 80;
 }
@@ -84,22 +96,29 @@ struct Tracker {
     in_irq: bool,
 }
 
+impl Tracker {
+    const fn new() -> Self {
+        Self {
+            held: [0; MAX_HELD],
+            depth: 0,
+            in_irq: false,
+        }
+    }
+}
+
 // SAFETY: only the boot CPU exists and every call is made with interrupts
 // disabled by the lock wrapper that invokes it.
 unsafe impl Sync for Tracker {}
 
-static TRACKER: SyncUnsafeCell<Tracker> = SyncUnsafeCell::new(Tracker {
-    held: [0; MAX_HELD],
-    depth: 0,
-    in_irq: false,
-});
+static TRACKER: [SyncUnsafeCell<Tracker>; crate::percpu::MAX_CPUS] =
+    [const { SyncUnsafeCell::new(Tracker::new()) }; crate::percpu::MAX_CPUS];
 
 /// Set whether the current execution context is an interrupt handler.
 pub fn set_irq(in_irq: bool) {
     // SAFETY: the tracker is only touched with interrupts disabled by the CPU
     // that owns it; Phase 4 has one CPU.
     unsafe {
-        (*TRACKER.get()).in_irq = in_irq;
+        (*TRACKER[crate::percpu::cpu_index() as usize].get()).in_irq = in_irq;
     }
 }
 
@@ -107,7 +126,7 @@ pub fn set_irq(in_irq: bool) {
 pub fn enter(class: u8, irq_safe: bool) -> Result<(), Error> {
     // SAFETY: as in `set_irq`; the caller holds the interrupts-off critical
     // section that protects the tracked locks.
-    let tracker = unsafe { &mut *TRACKER.get() };
+    let tracker = unsafe { &mut *TRACKER[crate::percpu::cpu_index() as usize].get() };
     if tracker.in_irq && !irq_safe {
         return Err(Error::IrqUnsafe { class });
     }
@@ -131,7 +150,7 @@ pub fn enter(class: u8, irq_safe: bool) -> Result<(), Error> {
 /// Record the release of `class`.
 pub fn exit(class: u8) {
     // SAFETY: as in `enter`.
-    let tracker = unsafe { &mut *TRACKER.get() };
+    let tracker = unsafe { &mut *TRACKER[crate::percpu::cpu_index() as usize].get() };
     if tracker.depth == 0 {
         return;
     }
@@ -152,7 +171,7 @@ pub fn exit(class: u8) {
 /// Check that the caller is not sleeping while holding a tracked spin lock.
 pub fn check_sleep() -> Result<(), Error> {
     // SAFETY: as in `set_irq`.
-    let tracker = unsafe { &*TRACKER.get() };
+    let tracker = unsafe { &*TRACKER[crate::percpu::cpu_index() as usize].get() };
     if tracker.depth == 0 {
         Ok(())
     } else {
@@ -164,7 +183,7 @@ pub fn check_sleep() -> Result<(), Error> {
 pub fn reset() {
     // SAFETY: as in `set_irq`.
     unsafe {
-        let tracker = &mut *TRACKER.get();
+        let tracker = &mut *TRACKER[crate::percpu::cpu_index() as usize].get();
         tracker.held = [0; MAX_HELD];
         tracker.depth = 0;
         tracker.in_irq = false;

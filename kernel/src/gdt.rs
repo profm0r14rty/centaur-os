@@ -1,14 +1,20 @@
 //! Global Descriptor Table, Task State Segment, and exception stacks.
 //!
-//! The GDT layout is fixed by the future `SYSRET` path: user data must precede
-//! user code. The TSS supplies `RSP0` for ring-3 interrupts and four Interrupt
-//! Stack Table entries: `IST1` for `#DF`, `IST2` for `NMI`, `IST3` for `#MC`,
-//! and `IST4` for `#PF`. The stacks themselves come from
-//! [`crate::mm::stack`], which allocates them in a dedicated virtual region with
-//! an unmapped guard page below each one.
+//! Each CPU gets its own GDT and TSS: the TSS carries that CPU's `RSP0` and its
+//! four Interrupt Stack Table entries, so the descriptor tables cannot be
+//! shared between processors. The GDT layout itself is identical everywhere and
+//! is fixed by the `SYSRET` path: user data must precede user code.
 //!
-//! Everything here runs once during early boot with interrupts disabled, after
-//! the kernel's own page tables are active.
+//! # Layout
+//!
+//! `IST1` is used by `#DF`, `IST2` by NMI, `IST3` by `#MC`, and `IST4` by
+//! `#PF`. The stacks come from [`crate::mm::stack`], which allocates one guard
+//! page and one mapped region per stack. `RSP0` is updated on every context
+//! switch by [`set_rsp0`] through the calling CPU's own record.
+//!
+//! Everything in the per-CPU arrays is written once during that CPU's bring-up,
+//! before its interrupts are enabled. The only later writer is `TSS.RSP0`,
+//! written by the scheduler on the CPU that owns the TSS.
 
 use core::mem::size_of;
 
@@ -17,38 +23,58 @@ use centaur_cpu::descriptor::{
     user_data_descriptor, DescriptorTablePointer, Tss, GDT_ENTRIES, TSS_SELECTOR,
 };
 
+use crate::cpu;
 use crate::mm::stack;
+use crate::percpu::{self, MAX_CPUS};
 use crate::sync::SyncUnsafeCell;
 
-/// The GDT slots. The TSS descriptor occupies slots 5 and 6.
-static GDT: SyncUnsafeCell<[u64; GDT_ENTRIES]> = SyncUnsafeCell::new([0; GDT_ENTRIES]);
+/// The GDT slots for every CPU. The TSS descriptor occupies slots 5 and 6.
+static GDTS: [SyncUnsafeCell<[u64; GDT_ENTRIES]>; MAX_CPUS] =
+    [const { SyncUnsafeCell::new([0; GDT_ENTRIES]) }; MAX_CPUS];
 
-/// The TSS, aligned so the 64-bit fields start at a cache-friendly boundary.
+/// One TSS, aligned so the 64-bit fields start at a cache-friendly boundary.
 // The field is only ever accessed through its address (the GDT descriptor and
 // the raw pointer in `init`), so the compiler cannot see a direct read.
 #[allow(dead_code)]
 #[repr(align(64))]
 struct AlignedTss(Tss);
 
-/// The single TSS installed at [`TSS_SELECTOR`].
-static TSS: SyncUnsafeCell<AlignedTss> = SyncUnsafeCell::new(AlignedTss(Tss::new()));
+/// The per-CPU TSS. Each entry is installed at [`TSS_SELECTOR`] in that CPU's
+/// GDT.
+static TSSES: [SyncUnsafeCell<AlignedTss>; MAX_CPUS] =
+    [const { SyncUnsafeCell::new(AlignedTss(Tss::new())) }; MAX_CPUS];
 
-/// Build and load the GDT/TSS. Called once, before interrupts are enabled.
-pub fn init() {
-    // SAFETY: this is the single boot-time writer of the GDT and TSS. No other
-    // CPU is started, interrupts are disabled, and the structures are only
-    // observed by hardware after `lgdt`/`ltr`.
+/// Address of `cpu`'s TSS, for the per-CPU record.
+pub fn tss_ptr(cpu: u32) -> *mut Tss {
+    let index = (cpu as usize).min(MAX_CPUS - 1);
+    TSSES[index].get().cast::<Tss>()
+}
+
+/// Build and load the GDT/TSS for `cpu`.
+///
+/// For the bootstrap processor this runs after the page tables switch and
+/// before interrupts are enabled. Application processors call it from their
+/// bring-up path with interrupts still disabled.
+///
+/// `kernel_stack` is the initial `TSS.RSP0`. It may be zero for an AP whose
+/// idle stack is installed later in the same bring-up sequence; interrupts stay
+/// disabled until that pointer is valid.
+pub fn init(cpu: u32, kernel_stack: u64) {
+    let index = (cpu as usize).min(MAX_CPUS - 1);
+    // SAFETY: this is the single writer of `index`'s GDT and TSS. The CPU that
+    // owns them runs this with interrupts disabled, and no other CPU touches
+    // this slot.
     unsafe {
-        let tss = TSS.get().cast::<Tss>();
+        let tss = tss_ptr(cpu);
         core::ptr::write(tss, Tss::new());
-        (*tss).set_rsp0(stack::boot_top());
-        (*tss).set_ist(1, stack::ist_top(1));
-        (*tss).set_ist(2, stack::ist_top(2));
-        (*tss).set_ist(3, stack::ist_top(3));
-        (*tss).set_ist(4, stack::ist_top(4));
+        (*tss).set_rsp0(kernel_stack);
+        (*tss).set_ist(1, stack::ist_top(index, 1));
+        (*tss).set_ist(2, stack::ist_top(index, 2));
+        (*tss).set_ist(3, stack::ist_top(index, 3));
+        (*tss).set_ist(4, stack::ist_top(index, 4));
 
         let descriptor = tss_descriptor(tss as u64, size_of::<Tss>() as u32 - 1);
-        let gdt = GDT.get().cast::<u64>();
+        let gdt = GDTS[index].get().cast::<u64>();
         core::ptr::write(gdt.add(0), 0);
         core::ptr::write(gdt.add(1), kernel_code_descriptor());
         core::ptr::write(gdt.add(2), kernel_data_descriptor());
@@ -57,8 +83,13 @@ pub fn init() {
         core::ptr::write(gdt.add(5), descriptor[0]);
         core::ptr::write(gdt.add(6), descriptor[1]);
 
-        let pointer = DescriptorTablePointer::new(GDT.get() as u64, GDT_ENTRIES, 8);
+        let pointer = DescriptorTablePointer::new(gdt as u64, GDT_ENTRIES, 8);
+        // Loading a data selector resets the hidden GS base from the GDT
+        // descriptor (base zero). Preserve the per-CPU base across the reload;
+        // APs install their record before building their GDT.
+        let gs_base = cpu::rdmsr(0xC000_0101);
         load_gdt(&pointer);
+        cpu::wrmsr(0xC000_0101, gs_base);
         load_tss();
     }
 }
@@ -66,13 +97,16 @@ pub fn init() {
 /// Update the ring-0 stack pointer used by interrupts taken from ring 3.
 ///
 /// The scheduler calls this on every context switch so `TSS.RSP0` always points
-/// at the top of the running thread's kernel stack.
+/// at the top of the running thread's kernel stack on this CPU.
 pub fn set_rsp0(stack_top: u64) {
-    // SAFETY: the TSS was installed by `init` and is only written from the
-    // scheduler with interrupts disabled. `set_rsp0` performs an unaligned
-    // write because the TSS is packed.
+    let tss = percpu::tss_ptr();
+    if tss.is_null() {
+        return;
+    }
+    // SAFETY: `tss` is this CPU's TSS, installed by `init`, and only the owning
+    // CPU writes `RSP0` while running with interrupts disabled or in a region
+    // where a ring-3 entry cannot observe the half-written value.
     unsafe {
-        let tss = TSS.get().cast::<Tss>();
         (*tss).set_rsp0(stack_top);
     }
 }

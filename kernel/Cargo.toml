@@ -55,6 +55,12 @@ qtest-virtio-blk = []
 qtest-nvme = []
 # Power off through ACPI and expect QEMU to exit cleanly (exit 0).
 qtest-shutdown = []
+# Exercise the SMP scheduler, IPIs, and TLB shootdown on 4 CPUs.
+qtest-smp-sched = []
+# Run the full SMP stress suite (thread storm, locks, rings, TLB, allocator).
+qtest-stress = []
+# Repeat the stress suite for five minutes (xtask soak).
+qtest-soak = ["qtest-stress"]
 
 [lints]
 workspace = true
