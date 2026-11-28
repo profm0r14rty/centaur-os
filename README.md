@@ -32,10 +32,17 @@ Correctness and auditability come before cleverness or performance.
 
 ## Status
 
-**v0.1.0 — Phase 9.** CentaurOS has a from-scratch userland: PID 1, a service
-manager with capability manifests and policy, a log service, an async runtime,
-a typed shell, and the core utilities. The kernel builds, boots under Limine on
-both UEFI and BIOS, owns the machine's memory, and runs preemptive threads:
+**Phase 11.** CentaurOS now has a network stack: a virtio-net driver, Ethernet,
+ARP, IPv4, ICMP, UDP, DHCP, DNS, and an RFC 9293 TCP implementation with
+NewReno and a deterministic fault-injection simulator. Sockets are
+capabilities created from a manifest-granted `Net` capability. The userland
+adds `ifconfig`, `ping`, `fetch`, `ncat`, and `chttpd`.
+
+The Phase 9/10 userland foundation remains: PID 1, a service manager with
+capability manifests and policy, a log service, an async runtime, a typed
+shell, per-CPU scheduling, and the core utilities. The kernel builds, boots
+under Limine on both UEFI and BIOS, owns the machine's memory, and runs
+preemptive threads:
 
 - user processes load from `/bin` over capability-relative files, receive
   arguments and environment, and are policed by `/etc/policy.toml`;
@@ -44,7 +51,10 @@ both UEFI and BIOS, owns the machine's memory, and runs preemptive threads:
   executor driven by the ring;
 - the shell passes typed values through pipelines, renders aligned ASCII
   tables, and drives external utilities through structured output;
-- `centaurfetch`, `ed`, and the rest of the core utilities ship in the image.
+- `centaurfetch`, `ed`, and the rest of the core utilities ship in the image;
+- networking is capability-scoped: `Net` creates sockets, socket rights are
+  `CONNECT`/`ACCEPT`/`SEND`/`RECV`/`BIND`/`LISTEN`, and both syscalls and ring
+  operations reach the same kernel handlers.
 
 The Phase 4 foundation remains:
 
@@ -120,8 +130,9 @@ cargo xtask symbolize 0xffffffff80003fcb  # resolve a panic address
 - [x] Phase 8 — channels, signals, futexes, VMOs, async rings
 - [x] Phase 9 — **v0.1.0**: userland, async runtime, manifests/policy, shell,
       core utilities, docs
-- [ ] Per-path capability objects and network capabilities
-- [ ] SMP scheduling and per-CPU run queues
+- [x] Phase 10 — SMP bring-up, per-CPU run queues, IPIs, TLB shootdown, soak
+- [x] Phase 11 — networking, TCP, socket capabilities, network tools
+- [ ] Per-path capability objects
 - [ ] A package manager and a self-hosted build
 
 ## License

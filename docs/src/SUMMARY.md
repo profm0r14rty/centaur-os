@@ -13,6 +13,7 @@
 - [System calls and ABI](./syscalls.md)
 - [Capabilities](./capabilities.md)
 - [IPC and shared memory](./ipc.md)
+- [Networking](./networking.md)
 - [Filesystems](./filesystems.md)
 - [CentaurFS](./centaurfs.md)
 - [Userland and the shell](./userland.md)

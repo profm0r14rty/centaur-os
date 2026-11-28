@@ -157,22 +157,26 @@ impl<'a> DriverRegistry<'a> {
             .find(|driver| driver.device_match().matches(device))
     }
 
-    /// Attach the first matching driver to every device.
+    /// Attach one driver to every device.
     ///
-    /// A driver that fails `attach` does not prevent later devices from being
-    /// offered to it. The returned vector records only successful attachments,
+    /// A driver that fails `attach` (for example a virtio driver offered a
+    /// function with a different device id) does not stop later drivers from
+    /// being tried. The returned vector records only successful attachments,
     /// which keeps the boot log honest about what actually bound.
     pub fn probe_all(&self, devices: &[DeviceInfo]) -> Vec<Attachment> {
         let mut attached = Vec::new();
         for device in devices {
-            let Some(driver) = self.find(device) else {
-                continue;
-            };
-            if driver.attach(device) {
-                attached.push(Attachment {
-                    driver: driver.name(),
-                    address: device.address,
-                });
+            for driver in self.drivers.iter() {
+                if !driver.device_match().matches(device) {
+                    continue;
+                }
+                if driver.attach(device) {
+                    attached.push(Attachment {
+                        driver: driver.name(),
+                        address: device.address,
+                    });
+                    break;
+                }
             }
         }
         attached
@@ -248,6 +252,29 @@ mod tests {
         let virtio = device(0, 0x1AF4, 0x1042, 0x01, 0x00);
         assert_eq!(registry.find(&virtio).map(|d| d.name()), Some("precise"));
         assert_eq!(registry.probe_all(&[virtio]).len(), 1);
+    }
+
+    #[test]
+    fn a_failed_attach_falls_through_to_the_next_match() {
+        let broad = MockDriver::new("broad", DeviceMatch::vendor_device(0x1AF4, 0x1042), false);
+        let net = MockDriver::new(
+            "net",
+            DeviceMatch {
+                vendor: Some(0x1AF4),
+                ..DeviceMatch::default()
+            },
+            true,
+        );
+        let mut registry = DriverRegistry::new();
+        registry.register(&broad);
+        registry.register(&net);
+        assert_eq!(
+            registry
+                .probe_all(&[device(0, 0x1AF4, 0x1000, 0x02, 0x00)])
+                .len(),
+            1
+        );
+        assert_eq!(net.probes.load(Ordering::Relaxed), 1);
     }
 
     #[test]

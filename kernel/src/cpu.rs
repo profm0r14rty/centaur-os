@@ -187,6 +187,18 @@ pub const QTEST_VIRTIO_BLK: u8 = 0x17;
 #[cfg(feature = "qtest-nvme")]
 pub const QTEST_NVME: u8 = 0x18;
 
+/// Exit code: the virtio-net/ARP gate passed.
+#[cfg(feature = "qtest-net-arp")]
+pub const QTEST_NET_ARP: u8 = 0x19;
+
+/// Exit code: the DHCP/ping/DNS gate passed.
+#[cfg(feature = "qtest-net-stack")]
+pub const QTEST_NET_STACK: u8 = 0x1A;
+
+/// Exit code: the 10 MiB TCP loopback gate passed.
+#[cfg(feature = "qtest-net-tcp")]
+pub const QTEST_NET_TCP: u8 = 0x1B;
+
 /// Execute `CPUID` with the supplied leaf and subleaf.
 pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
     let eax: u32;

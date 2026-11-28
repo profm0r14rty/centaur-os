@@ -16,7 +16,7 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 9;
+pub const ABI_VERSION: u32 = 10;
 
 /// Human-readable kernel and ABI version returned by [`INFO_VERSION`].
 pub const VERSION_STRING: &str = "CentaurOS 0.1.0 (Chiron) x86_64";
@@ -127,6 +127,30 @@ pub enum Syscall {
     Unlink = 47,
     /// Terminate only the calling thread.
     ThreadExit = 48,
+    /// Acquire a `Net` capability (PID 1 only).
+    NetAcquire = 49,
+    /// Create a TCP socket from a `Net` capability.
+    SocketCreate = 50,
+    /// Connect a socket to a remote IPv4 endpoint.
+    SocketConnect = 51,
+    /// Bind a socket to a local port.
+    SocketBind = 52,
+    /// Put a socket into the listening state.
+    SocketListen = 53,
+    /// Accept one connection and return a new socket capability.
+    SocketAccept = 54,
+    /// Send bytes on a connected socket.
+    SocketSend = 55,
+    /// Receive bytes from a connected socket.
+    SocketRecv = 56,
+    /// Close a socket gracefully.
+    SocketClose = 57,
+    /// Copy interface information out of a `Net` capability.
+    NetInfo = 58,
+    /// Send an ICMP echo and return the round-trip time in microseconds.
+    NetPing = 59,
+    /// Resolve a DNS name through the interface's resolver.
+    NetResolve = 60,
 }
 
 impl Syscall {
@@ -182,6 +206,18 @@ impl Syscall {
             46 => Some(Self::Mkdir),
             47 => Some(Self::Unlink),
             48 => Some(Self::ThreadExit),
+            49 => Some(Self::NetAcquire),
+            50 => Some(Self::SocketCreate),
+            51 => Some(Self::SocketConnect),
+            52 => Some(Self::SocketBind),
+            53 => Some(Self::SocketListen),
+            54 => Some(Self::SocketAccept),
+            55 => Some(Self::SocketSend),
+            56 => Some(Self::SocketRecv),
+            57 => Some(Self::SocketClose),
+            58 => Some(Self::NetInfo),
+            59 => Some(Self::NetPing),
+            60 => Some(Self::NetResolve),
             _ => None,
         }
     }
@@ -249,6 +285,16 @@ pub enum Error {
     Enosys = 38,
     /// Directory not empty.
     Enotempty = 39,
+    /// Too many open files.
+    Enfile = 23,
+    /// Address already in use.
+    Eaddrinuse = 98,
+    /// Software caused a connection reset.
+    Econnreset = 104,
+    /// Transport endpoint is not connected.
+    Enotconn = 107,
+    /// Connection refused.
+    Econnrefused = 111,
     /// Value too large for the data type.
     Eoverflow = 75,
     /// Operation not supported.
@@ -296,6 +342,11 @@ impl Error {
             36 => Some(Self::Enametoolong),
             38 => Some(Self::Enosys),
             39 => Some(Self::Enotempty),
+            23 => Some(Self::Enfile),
+            98 => Some(Self::Eaddrinuse),
+            104 => Some(Self::Econnreset),
+            107 => Some(Self::Enotconn),
+            111 => Some(Self::Econnrefused),
             75 => Some(Self::Eoverflow),
             95 => Some(Self::Enotsup),
             110 => Some(Self::Etimeout),
@@ -389,6 +440,12 @@ pub const KIND_CHANNEL: u32 = 5;
 pub const KIND_SIGNAL: u32 = 6;
 /// Object kind: an asynchronous ring.
 pub const KIND_RING: u32 = 7;
+/// Object kind: a network capability.
+pub const KIND_NET: u32 = 8;
+/// Object kind: a socket capability.
+pub const KIND_SOCKET: u32 = 9;
+/// Socket kind: a TCP stream.
+pub const SOCKET_KIND_TCP: u32 = 0;
 
 /// The raw handle that PID 1 receives as its bootstrap root directory.
 ///
@@ -423,6 +480,18 @@ pub const RIGHT_WAIT: u64 = 1 << 5;
 pub const RIGHT_SIGNAL: u64 = 1 << 6;
 /// Capability right: kill the object (`centaur_cap::Rights::KILL`).
 pub const RIGHT_KILL: u64 = 1 << 7;
+/// Capability right: connect a socket.
+pub const RIGHT_CONNECT: u64 = 1 << 8;
+/// Capability right: accept a connection.
+pub const RIGHT_ACCEPT: u64 = 1 << 9;
+/// Capability right: send on a socket.
+pub const RIGHT_SEND: u64 = 1 << 10;
+/// Capability right: receive from a socket.
+pub const RIGHT_RECV: u64 = 1 << 11;
+/// Capability right: bind a socket to a port.
+pub const RIGHT_BIND: u64 = 1 << 12;
+/// Capability right: listen on a socket.
+pub const RIGHT_LISTEN: u64 = 1 << 13;
 
 /// Channel message flag: return `EAGAIN` instead of blocking.
 pub const CHANNEL_NONBLOCK: u32 = 1;
@@ -619,6 +688,36 @@ pub struct WallClock {
     pub _reserved: u8,
 }
 
+/// Network interface information returned by [`Syscall::NetInfo`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetInfo {
+    /// Interface MAC address.
+    pub mac: [u8; 6],
+    /// IPv4 address.
+    pub ip: [u8; 4],
+    /// Prefix length.
+    pub prefix: u8,
+    /// Padding.
+    pub reserved: u8,
+    /// Default gateway.
+    pub gateway: [u8; 4],
+    /// DNS server.
+    pub dns: [u8; 4],
+    /// Link MTU.
+    pub mtu: u16,
+    /// Live ARP entries.
+    pub arp_entries: u32,
+    /// Live DNS cache entries.
+    pub dns_entries: u32,
+    /// IPv4 fragments dropped.
+    pub fragments_dropped: u64,
+    /// Frames received.
+    pub rx_frames: u64,
+    /// Frames transmitted.
+    pub tx_frames: u64,
+}
+
 /// Physical memory summary returned by [`INFO_MEMORY`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -655,13 +754,15 @@ mod tests {
 
     #[test]
     fn syscall_numbers_round_trip() {
-        for number in 0..=48u64 {
+        for number in 0..=60u64 {
             let syscall = Syscall::from_u64(number).expect("known syscall");
             assert_eq!(syscall.number(), number);
         }
         assert_eq!(Syscall::from_u64(42), Some(Syscall::Sync));
         assert_eq!(Syscall::from_u64(45), Some(Syscall::Info));
-        assert_eq!(Syscall::from_u64(49), None);
+        assert_eq!(Syscall::from_u64(49), Some(Syscall::NetAcquire));
+        assert_eq!(Syscall::from_u64(60), Some(Syscall::NetResolve));
+        assert_eq!(Syscall::from_u64(61), None);
         assert_eq!(Syscall::from_u64(u64::MAX), None);
     }
 
@@ -693,6 +794,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<super::WallClock>(), 8);
         assert_eq!(core::mem::size_of::<super::MemoryInfo>(), 16);
         assert_eq!(core::mem::size_of::<super::ProcessInfo>(), 16);
+        assert_eq!(core::mem::size_of::<super::NetInfo>(), 56);
         assert_eq!(super::BOOTSTRAP_ROOT_HANDLE, 0);
     }
 

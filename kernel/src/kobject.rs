@@ -14,6 +14,7 @@ use crate::input::InputDevice;
 use crate::process::Process;
 use crate::ring::Ring;
 use crate::signal::Signal;
+use crate::socket::{NetCap, SocketEntry};
 use crate::thread::Thread;
 use crate::vmo::Vmo;
 
@@ -33,6 +34,10 @@ pub const KIND_CHANNEL: u32 = 5;
 pub const KIND_SIGNAL: u32 = 6;
 /// Object kind: an asynchronous submission/completion ring.
 pub const KIND_RING: u32 = 7;
+/// Object kind: a network namespace capability.
+pub const KIND_NET: u32 = 8;
+/// Object kind: a socket.
+pub const KIND_SOCKET: u32 = 9;
 
 /// A reference-counted kernel object behind a capability handle.
 #[derive(Clone)]
@@ -55,6 +60,12 @@ pub enum KernelObject {
     Signal(Arc<Signal>),
     /// An asynchronous submission/completion ring.
     Ring(Arc<Ring>),
+    /// The right to create sockets. The marker object carries no data; the
+    /// authority lives in the handle's rights.
+    #[allow(dead_code)]
+    Net(Arc<NetCap>),
+    /// One TCP socket.
+    Socket(Arc<SocketEntry>),
 }
 
 // SAFETY: each variant is an `Arc` whose pointee has a matching `unsafe impl`
@@ -75,6 +86,8 @@ impl KernelObject {
             KernelObject::Channel(_) => KIND_CHANNEL,
             KernelObject::Signal(_) => KIND_SIGNAL,
             KernelObject::Ring(_) => KIND_RING,
+            KernelObject::Net(_) => KIND_NET,
+            KernelObject::Socket(_) => KIND_SOCKET,
         }
     }
 }

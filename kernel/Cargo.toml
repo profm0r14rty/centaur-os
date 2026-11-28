@@ -19,6 +19,7 @@ centaur-ipc = { path = "../crates/centaur-ipc" }
 centaur-lock = { path = "../crates/centaur-lock" }
 centaur-log = { path = "../crates/centaur-log" }
 centaur-mm = { path = "../crates/centaur-mm" }
+centaur-net = { path = "../crates/centaur-net" }
 centaur-nvme = { path = "../crates/centaur-nvme" }
 centaur-pci = { path = "../crates/centaur-pci" }
 centaur-rand = { path = "../crates/centaur-rand" }
@@ -61,6 +62,12 @@ qtest-smp-sched = []
 qtest-stress = []
 # Repeat the stress suite for five minutes (xtask soak).
 qtest-soak = ["qtest-stress"]
+# Boot the virtio-net driver and resolve the gateway MAC with ARP (exit 51).
+qtest-net-arp = []
+# Acquire a DHCP lease, ping the gateway, and resolve a name (exit 53).
+qtest-net-stack = []
+# Run the 10 MiB in-kernel TCP loopback with checksums (exit 55).
+qtest-net-tcp = []
 
 [lints]
 workspace = true

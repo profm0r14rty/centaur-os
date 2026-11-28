@@ -15,7 +15,8 @@ use centaur_abi::RingSetup;
 use centaur_async::{Op, Reactor};
 use centaur_ring::cqe::Cqe;
 use centaur_ring::sqe::{
-    Sqe, BUF_NONE, OP_CHANNEL_RECV, OP_CHANNEL_SEND, OP_FUTEX_WAIT, OP_NOP, OP_READ, OP_TIMEOUT,
+    Sqe, BUF_NONE, OP_CHANNEL_RECV, OP_CHANNEL_SEND, OP_FUTEX_WAIT, OP_NOP, OP_READ,
+    OP_SOCKET_ACCEPT, OP_SOCKET_CONNECT, OP_SOCKET_RECV, OP_SOCKET_SEND, OP_TIMEOUT,
     OP_WAIT_SIGNAL, OP_WRITE,
 };
 
@@ -256,6 +257,40 @@ fn encode(op: Op, token: u64) -> Sqe {
             sqe.addr = address;
             sqe.len = expected;
             sqe.offset = timeout_ns;
+        }
+        Op::SocketConnect {
+            handle,
+            address,
+            port,
+        } => {
+            sqe.opcode = OP_SOCKET_CONNECT;
+            sqe.handle = handle;
+            sqe.addr = u64::from(address);
+            sqe.offset = u64::from(port);
+        }
+        Op::SocketAccept { handle } => {
+            sqe.opcode = OP_SOCKET_ACCEPT;
+            sqe.handle = handle;
+        }
+        Op::SocketSend {
+            handle,
+            address,
+            length,
+        } => {
+            sqe.opcode = OP_SOCKET_SEND;
+            sqe.handle = handle;
+            sqe.addr = address;
+            sqe.len = length;
+        }
+        Op::SocketRecv {
+            handle,
+            address,
+            length,
+        } => {
+            sqe.opcode = OP_SOCKET_RECV;
+            sqe.handle = handle;
+            sqe.addr = address;
+            sqe.len = length;
         }
     }
     sqe

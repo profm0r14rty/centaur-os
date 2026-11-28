@@ -121,6 +121,38 @@ pub enum Op {
         /// Timeout in nanoseconds.
         timeout_ns: u64,
     },
+    /// Connect a TCP socket to an IPv4 address and port.
+    SocketConnect {
+        /// Socket capability handle.
+        handle: u64,
+        /// IPv4 address as a big-endian integer.
+        address: u32,
+        /// Destination port.
+        port: u16,
+    },
+    /// Accept one connection from a listening socket.
+    SocketAccept {
+        /// Listener capability handle.
+        handle: u64,
+    },
+    /// Send on a socket.
+    SocketSend {
+        /// Socket capability handle.
+        handle: u64,
+        /// Source address.
+        address: u64,
+        /// Byte count.
+        length: u32,
+    },
+    /// Receive from a socket.
+    SocketRecv {
+        /// Socket capability handle.
+        handle: u64,
+        /// Destination address.
+        address: u64,
+        /// Byte count.
+        length: u32,
+    },
 }
 
 /// The asynchronous backend driven by the executor.
@@ -555,6 +587,10 @@ mod tests {
                 Op::Timeout { .. } => 0,
                 Op::WaitSignal { .. } => 0,
                 Op::FutexWait { .. } => 0,
+                Op::SocketConnect { .. } => 0,
+                Op::SocketAccept { .. } => 0,
+                Op::SocketSend { .. } => 0,
+                Op::SocketRecv { .. } => 0,
             }
         }
     }

@@ -675,3 +675,129 @@ unsafe fn unsafe_bytes_mut<T>(value: &mut T) -> &mut [u8] {
         core::slice::from_raw_parts_mut((value as *mut T).cast::<u8>(), core::mem::size_of::<T>())
     }
 }
+
+/// Acquire the initial `Net` capability (PID 1 only).
+pub fn net_acquire() -> i64 {
+    // SAFETY: the syscall is safe to issue; the kernel checks the caller.
+    unsafe { syscall(Syscall::NetAcquire.number(), [0; 6]) as i64 }
+}
+
+/// Create a TCP socket from a `Net` handle.
+pub fn socket_create(net: u64, kind: u32) -> i64 {
+    // SAFETY: the kernel validates the handle.
+    unsafe {
+        syscall(
+            Syscall::SocketCreate.number(),
+            [net, u64::from(kind), 0, 0, 0, 0],
+        ) as i64
+    }
+}
+
+/// Connect a socket to an IPv4 address (big-endian integer) and port.
+pub fn socket_connect(socket: u64, address: u32, port: u16) -> i64 {
+    // SAFETY: the kernel validates the handle.
+    unsafe {
+        syscall(
+            Syscall::SocketConnect.number(),
+            [socket, u64::from(address), u64::from(port), 0, 0, 0],
+        ) as i64
+    }
+}
+
+/// Bind a socket to a local port (zero keeps the ephemeral port).
+pub fn socket_bind(socket: u64, port: u16) -> i64 {
+    // SAFETY: the kernel validates the handle.
+    unsafe {
+        syscall(
+            Syscall::SocketBind.number(),
+            [socket, u64::from(port), 0, 0, 0, 0],
+        ) as i64
+    }
+}
+
+/// Put a bound socket into `LISTEN`.
+pub fn socket_listen(socket: u64) -> i64 {
+    // SAFETY: the kernel validates the handle.
+    unsafe { syscall(Syscall::SocketListen.number(), [socket, 0, 0, 0, 0, 0]) as i64 }
+}
+
+/// Accept one connection, returning a new socket handle.
+pub fn socket_accept(socket: u64) -> i64 {
+    // SAFETY: the kernel validates the handle.
+    unsafe { syscall(Syscall::SocketAccept.number(), [socket, 0, 0, 0, 0, 0]) as i64 }
+}
+
+/// Send bytes on a socket.
+pub fn socket_send(socket: u64, bytes: &[u8]) -> i64 {
+    // SAFETY: the kernel validates the pointer and handle.
+    unsafe {
+        syscall(
+            Syscall::SocketSend.number(),
+            [socket, bytes.as_ptr() as u64, bytes.len() as u64, 0, 0, 0],
+        ) as i64
+    }
+}
+
+/// Receive bytes from a socket.
+pub fn socket_recv(socket: u64, bytes: &mut [u8]) -> i64 {
+    // SAFETY: the kernel validates the pointer and handle.
+    unsafe {
+        syscall(
+            Syscall::SocketRecv.number(),
+            [
+                socket,
+                bytes.as_mut_ptr() as u64,
+                bytes.len() as u64,
+                0,
+                0,
+                0,
+            ],
+        ) as i64
+    }
+}
+
+/// Close a socket.
+pub fn socket_close(socket: u64) -> i64 {
+    // SAFETY: the kernel validates the handle.
+    unsafe { syscall(Syscall::SocketClose.number(), [socket, 0, 0, 0, 0, 0]) as i64 }
+}
+
+/// Copy interface information through a `Net` handle.
+pub fn net_info(net: u64, info: &mut centaur_abi::NetInfo) -> i64 {
+    // SAFETY: the kernel validates the handle and pointer.
+    unsafe {
+        syscall(
+            Syscall::NetInfo.number(),
+            [
+                net,
+                info as *mut centaur_abi::NetInfo as u64,
+                core::mem::size_of::<centaur_abi::NetInfo>() as u64,
+                0,
+                0,
+                0,
+            ],
+        ) as i64
+    }
+}
+
+/// Ping an IPv4 address (big-endian integer), returning the RTT in µs.
+pub fn net_ping(net: u64, address: u32, timeout_ms: u64) -> i64 {
+    // SAFETY: the kernel validates the handle.
+    unsafe {
+        syscall(
+            Syscall::NetPing.number(),
+            [net, u64::from(address), timeout_ms, 0, 0, 0],
+        ) as i64
+    }
+}
+
+/// Resolve a DNS name, returning the address as a big-endian integer.
+pub fn net_resolve(net: u64, name: &str) -> i64 {
+    // SAFETY: the kernel validates the handle and pointer.
+    unsafe {
+        syscall(
+            Syscall::NetResolve.number(),
+            [net, name.as_ptr() as u64, name.len() as u64, 0, 0, 0],
+        ) as i64
+    }
+}

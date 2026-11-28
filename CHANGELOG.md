@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-28
+
+Phase 11: networking.
+
+### Added
+
+- `crates/centaur-net`: host-testable Ethernet, ARP (bounded expiring cache),
+  IPv4, ICMP echo, UDP with a port table, a DHCP client, a DNS stub resolver,
+  and an RFC 9293 TCP implementation (NewReno, RFC 6298 RTO, OOO reassembly,
+  delayed ACK, Nagle, TIME-WAIT) with a seeded loss/duplication/reordering
+  simulator.
+- The `virtio-net` modern virtio-pci driver with interrupt-driven receive.
+- Kernel networking: DHCP at boot, ARP/ICMP/UDP dispatch, DNS, a TCP service
+  thread, and a `Net` capability that creates socket capabilities.
+- ABI v10: `net_acquire`, socket create/connect/bind/listen/accept/send/recv/
+  close, `net_info`, `net_ping`, `net_resolve`, and socket rights.
+- Ring operations `SOCKET_CONNECT`, `SOCKET_ACCEPT`, `SOCKET_SEND`, and
+  `SOCKET_RECV` with the same rights checks as the syscalls.
+- Userland: `ifconfig`, `ping`, `fetch` (HTTP/1.1), `ncat`, and `chttpd`
+  (live system information), plus `centaurlib::net` blocking/async APIs.
+- Docs: networking chapter, ADR 0025 (own TCP versus smoltcp), ADR 0026
+  (sockets as capabilities), and the MG 11.3 TCP design.
+
 ## [0.1.0] - 2026-11-28
 
 The first userland release: Phase 9.

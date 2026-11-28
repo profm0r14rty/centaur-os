@@ -8,10 +8,12 @@
 use std::env;
 use std::fs;
 use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Name of the custom target JSON, relative to the workspace root.
@@ -56,12 +58,19 @@ const USER_BINS: &[&str] = &[
     "captest",
     "crasher",
     "shell",
+    "ping",
+    "ifconfig",
+    "fetch",
+    "ncat",
+    "chttpd",
 ];
 
 /// Include `/etc/interactive`, so init starts the shell service.
 static INTERACTIVE_ISO: AtomicBool = AtomicBool::new(false);
 /// Include `/etc/poweroff`, so init powers the machine off after the tests.
 static POWEROFF_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/nettest`, so init exercises ping/fetch/ifconfig and chttpd.
+static NETTEST_ISO: AtomicBool = AtomicBool::new(false);
 /// CPU count for the next `qtest` case (`qtest --smp N`).
 static QTEST_SMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 /// Whether `--smp` was supplied explicitly (so a case default cannot override it).
@@ -341,11 +350,16 @@ fn iso(args: &[String]) -> Result<(), String> {
 
     step("build initramfs");
     let hello = b"hello from userland\n";
-    let services = b"# CentaurOS services\n\
+    let mut services = String::from(
+        "# CentaurOS services\n\
 # A crashing service exercises restart with backoff.\n\
 crasher /bin/crasher\n\
 # Started only when /etc/interactive is present.\n\
-shell /bin/shell\n";
+shell /bin/shell\n",
+    );
+    if NETTEST_ISO.load(Ordering::Relaxed) {
+        services.push_str("chttpd /bin/chttpd net\n");
+    }
     let policy = b"# Maximum capabilities a role may hold.\n\
 default_read = []\n\
 default_write = []\n\
@@ -357,6 +371,13 @@ default_trace = false\n\
 read = [\"/etc\", \"/bin\"]\n\
 write = []\n\
 net = false\n\
+spawn = false\n\
+trace = false\n\
+\n\
+[role.service]\n\
+read = [\"/etc\", \"/bin\"]\n\
+write = []\n\
+net = true\n\
 spawn = false\n\
 trace = false\n";
     let denied = b"name = \"denied\"\n\
@@ -377,6 +398,15 @@ fs_write = []\n\
 net = false\n\
 spawn = false\n\
 trace = true\n";
+    let service_manifest = b"name = \"chttpd\"\n\
+version = \"1.0.0\"\n\
+role = \"service\"\n\
+optional = false\n\
+fs_read = [\"/etc\"]\n\
+fs_write = []\n\
+net = true\n\
+spawn = false\n\
+trace = false\n";
     let allowed = b"name = \"hello\"\n\
 version = \"1.0.0\"\n\
 role = \"user\"\n\
@@ -431,11 +461,12 @@ expect 20\n";
     files.push(dir("etc"));
     files.push(dir("etc/manifests"));
     files.push(file("etc/hello.txt", hello, false));
-    files.push(file("etc/services", services, false));
+    files.push(file("etc/services", services.as_bytes(), false));
     files.push(file("etc/policy.toml", policy, false));
     files.push(file("etc/manifests/denied.toml", denied, false));
     files.push(file("etc/manifests/optional.toml", optional, false));
     files.push(file("etc/manifests/hello.toml", allowed, false));
+    files.push(file("etc/manifests/chttpd.toml", service_manifest, false));
     files.push(file("etc/utiltest.script", script, false));
     files.push(file("big.log", &big_log, false));
     files.push(file("wide.dat", &wide, false));
@@ -445,6 +476,9 @@ expect 20\n";
     }
     if POWEROFF_ISO.load(Ordering::Relaxed) {
         files.push(file("etc/poweroff", b"1\n", false));
+    }
+    if NETTEST_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/nettest", b"10.0.2.2:8090\n", false));
     }
 
     let entries: Vec<centaur_vfs::cpio::Entry<'_>> = files
@@ -598,6 +632,10 @@ fn qtest(args: &[String]) -> Result<(), String> {
             input_case()?;
             virtio_blk_case()?;
             nvme_case()?;
+            net_arp_case()?;
+            net_stack_case()?;
+            net_tcp_case()?;
+            net_http_case()?;
             shutdown_case()?;
             cfs_case()?;
             shell_case()?;
@@ -614,6 +652,10 @@ fn qtest(args: &[String]) -> Result<(), String> {
         "input" => input_case()?,
         "virtio-blk" => virtio_blk_case()?,
         "nvme" => nvme_case()?,
+        "net-arp" => net_arp_case()?,
+        "net-stack" => net_stack_case()?,
+        "net-tcp" => net_tcp_case()?,
+        "net-http" => net_http_case()?,
         "shutdown" => shutdown_case()?,
         "cfs" => cfs_case()?,
         "shell" => shell_case()?,
@@ -1059,6 +1101,183 @@ fn sendkeys(text: &str) -> Vec<u8> {
 }
 
 /// Power off through ACPI and expect QEMU to exit with status 0.
+/// MG 11.1: boot with QEMU user networking and resolve the gateway with ARP.
+fn net_arp_case() -> Result<(), String> {
+    let extra = vec![
+        "-netdev".to_string(),
+        "user,id=n0".to_string(),
+        "-device".to_string(),
+        "virtio-net-pci,netdev=n0".to_string(),
+    ];
+    run_qtest_full(
+        "net-arp",
+        &["qtest-net-arp"],
+        &[
+            "QTEST: virtio-net ready mac=",
+            "QTEST: arp requesting 10.0.2.2",
+            "QTEST: net arp ok ip=10.0.2.2",
+        ],
+        51,
+        None,
+        &extra,
+        true,
+        None,
+        180,
+    )
+}
+
+/// MG 11.2: DHCP, ICMP ping, and DNS under QEMU user networking.
+fn net_stack_case() -> Result<(), String> {
+    let extra = vec![
+        "-netdev".to_string(),
+        "user,id=n0".to_string(),
+        "-device".to_string(),
+        "virtio-net-pci,netdev=n0".to_string(),
+    ];
+    run_qtest_full(
+        "net-stack",
+        &["qtest-net-stack"],
+        &[
+            "QTEST: virtio-net ready mac=",
+            "QTEST: dhcp ok ip=10.0.2.15",
+            "QTEST: ping ok dst=10.0.2.2",
+            "QTEST: dns ok name=example.com",
+            "QTEST: net stack ok",
+        ],
+        53,
+        None,
+        &extra,
+        true,
+        None,
+        240,
+    )
+}
+
+/// MG 11.3: 10 MiB in-kernel TCP loopback with checksums, no NIC.
+fn net_tcp_case() -> Result<(), String> {
+    run_qtest_full(
+        "net-tcp",
+        &["qtest-net-tcp"],
+        &[
+            "QTEST: tcp loopback ok bytes=10485760",
+            "checksums=0",
+            "QTEST: boot ok",
+        ],
+        55,
+        None,
+        &[],
+        true,
+        None,
+        300,
+    )
+}
+
+/// MG 11.4: hostfwd serves chttpd, and fetch pulls a page from a host server.
+fn net_http_case() -> Result<(), String> {
+    NETTEST_ISO.store(true, Ordering::Relaxed);
+    let result = net_http_case_inner();
+    NETTEST_ISO.store(false, Ordering::Relaxed);
+    result
+}
+
+fn net_http_case_inner() -> Result<(), String> {
+    step("qtest case 'net-http' (headless UEFI, TCG)");
+    iso(&[])?;
+
+    // The guest fetches http://10.0.2.2:8090/hello, which slirp forwards to
+    // this host-side server.
+    let host_server =
+        TcpListener::bind("127.0.0.1:8090").map_err(|e| format!("bind host test server: {e}"))?;
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = host_server.accept() {
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let body = b"host-server-hello\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+
+    let config = RunConfig {
+        bios: false,
+        headless: true,
+        gdb: false,
+        smp: 1,
+        kvm: false,
+        cpu: None,
+    };
+    let mut cmd = qemu_command(&config, None)?;
+    cmd.arg("-device")
+        .arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
+        .arg("-netdev")
+        .arg("user,id=n0,hostfwd=tcp::8080-:80")
+        .arg("-device")
+        .arg("virtio-net-pci,netdev=n0");
+    let log = root().join("target/qtest-net-http.log");
+    let log_file = fs::File::create(&log).map_err(|e| format!("create log: {e}"))?;
+    let mut child = cmd
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::inherit())
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn QEMU: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(240);
+    wait_for_marker(&log, "QTEST: chttpd ready", deadline, "net-http")?;
+
+    // Host side of the gate: request the page through the forwarded port.
+    let mut client = TcpStream::connect("127.0.0.1:8080")
+        .map_err(|e| format!("connect to guest chttpd: {e}"))?;
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: centaur\r\nConnection: close\r\n\r\n")
+        .map_err(|e| format!("write request: {e}"))?;
+    let mut page = String::new();
+    client
+        .read_to_string(&mut page)
+        .map_err(|e| format!("read page: {e}"))?;
+    if !page.contains("CentaurOS") || !page.contains("Uptime") {
+        return Err(format!("chttpd page content mismatch:\n{page}"));
+    }
+    println!("net-http: chttpd page {} bytes, content ok", page.len());
+
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("wait QEMU: {e}"))? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("net-http timed out".to_string());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    let output = fs::read_to_string(&log).map_err(|e| format!("read log: {e}"))?;
+    for marker in [
+        "QTEST: ifconfig ok",
+        "QTEST: ping ok",
+        "QTEST: fetch ok status=200",
+        "QTEST: net capability handle=",
+    ] {
+        if !output.contains(marker) {
+            return Err(format!("net-http: marker '{marker}' missing:\n{output}"));
+        }
+    }
+    if status.code() != Some(33) {
+        return Err(format!(
+            "net-http: expected exit 33, got {status}\n{output}"
+        ));
+    }
+    println!("qtest case 'net-http' passed: chttpd + fetch + ping + ifconfig");
+    Ok(())
+}
+
 fn shutdown_case() -> Result<(), String> {
     run_qtest_full(
         "shutdown",

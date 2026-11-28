@@ -183,6 +183,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "centaur-net"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "centaur-nvme"
 version = "0.1.0"
 
@@ -238,6 +245,7 @@ version = "0.1.0"
 dependencies = [
  "centaur-abi",
  "centaur-input",
+ "centaur-net",
  "centaur-shell-core",
  "centaurlib",
 ]
@@ -262,6 +270,7 @@ dependencies = [
  "centaur-abi",
  "centaur-alloc",
  "centaur-async",
+ "centaur-net",
  "centaur-ring",
 ]
 
@@ -305,6 +314,7 @@ dependencies = [
  "centaur-lock",
  "centaur-log",
  "centaur-mm",
+ "centaur-net",
  "centaur-nvme",
  "centaur-pci",
  "centaur-rand",

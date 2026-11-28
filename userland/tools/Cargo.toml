@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 centaur-abi = { path = "../../crates/centaur-abi" }
 centaur-input = { path = "../../crates/centaur-input" }
+centaur-net = { path = "../../crates/centaur-net" }
 centaur-shell-core = { path = "../../crates/centaur-shell-core" }
 centaurlib = { path = "../centaurlib" }
 
@@ -90,3 +91,23 @@ path = "src/bin/crasher.rs"
 [[bin]]
 name = "shell"
 path = "src/bin/shell.rs"
+
+[[bin]]
+name = "ping"
+path = "src/bin/ping.rs"
+
+[[bin]]
+name = "ifconfig"
+path = "src/bin/ifconfig.rs"
+
+[[bin]]
+name = "fetch"
+path = "src/bin/fetch.rs"
+
+[[bin]]
+name = "ncat"
+path = "src/bin/ncat.rs"
+
+[[bin]]
+name = "chttpd"
+path = "src/bin/chttpd.rs"

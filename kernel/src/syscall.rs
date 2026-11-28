@@ -26,7 +26,9 @@ use centaur_mm::{VirtAddr, VmaKind, PAGE_SIZE};
 use centaur_ring::layout::RingLayout;
 use centaur_vfs::{FileHandle, SeekFrom};
 
-use crate::{cap, channel, console, cpu, fs, futex, input, mm, process, ring, sched, signal, vmo};
+use crate::{
+    cap, channel, console, cpu, fs, futex, input, mm, process, ring, sched, signal, socket, vmo,
+};
 
 /// `IA32_EFER` model-specific register.
 const EFER: u32 = 0xC000_0080;
@@ -247,6 +249,26 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         Some(Syscall::Mkdir) => mkdir(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
         Some(Syscall::Unlink) => unlink(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
         Some(Syscall::ThreadExit) => sched::exit_current(),
+        Some(Syscall::NetAcquire) => net_acquire(cap::current_process()),
+        Some(Syscall::SocketCreate) => socket_create(cap::current_process(), frame.rdi, frame.rsi),
+        Some(Syscall::SocketConnect) => {
+            socket_connect(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
+        Some(Syscall::SocketBind) => socket_bind(cap::current_process(), frame.rdi, frame.rsi),
+        Some(Syscall::SocketListen) => socket_listen(cap::current_process(), frame.rdi),
+        Some(Syscall::SocketAccept) => socket_accept(cap::current_process(), frame.rdi),
+        Some(Syscall::SocketSend) => {
+            socket_send(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
+        Some(Syscall::SocketRecv) => {
+            socket_recv(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
+        Some(Syscall::SocketClose) => socket_close(cap::current_process(), frame.rdi),
+        Some(Syscall::NetInfo) => net_info(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
+        Some(Syscall::NetPing) => net_ping(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
+        Some(Syscall::NetResolve) => {
+            net_resolve(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
         None => Err(Error::Enosys),
     };
     frame.rax = encode(result);
@@ -1435,6 +1457,193 @@ fn wait_many_call(
 }
 
 /// Convert a VFS file kind to the ABI discriminant.
+/// `net_acquire`: create the initial `Net` capability for PID 1.
+fn net_acquire(process: *mut process::Process) -> Result<u64, Error> {
+    use alloc::sync::Arc;
+    use centaur_cap::{Handle, Rights};
+
+    use crate::kobject::KernelObject;
+    use crate::socket::NetCap;
+
+    if process.is_null() {
+        return Err(Error::Eperm);
+    }
+    // SAFETY: the syscall runs on behalf of this live process.
+    if unsafe { (*process).pid } != 1 {
+        return Err(Error::Eperm);
+    }
+    let rights = Rights::READ
+        | Rights::DUP
+        | Rights::TRANSFER
+        | Rights::from_bits_retain(centaur_abi::RIGHT_CONNECT as u32)
+        | Rights::from_bits_retain(centaur_abi::RIGHT_ACCEPT as u32)
+        | Rights::from_bits_retain(centaur_abi::RIGHT_BIND as u32)
+        | Rights::from_bits_retain(centaur_abi::RIGHT_LISTEN as u32)
+        | Rights::from_bits_retain(centaur_abi::RIGHT_SEND as u32)
+        | Rights::from_bits_retain(centaur_abi::RIGHT_RECV as u32);
+    // SAFETY: PID 1 owns the handle table being mutated.
+    let handle: Handle = unsafe {
+        (*process)
+            .handles
+            .insert(KernelObject::Net(Arc::new(NetCap)), rights)
+    };
+    Ok(handle.to_raw())
+}
+
+fn socket_create(process: *mut process::Process, net: u64, kind: u64) -> Result<u64, Error> {
+    if kind != u64::from(centaur_abi::SOCKET_KIND_TCP) {
+        return Err(Error::Einval);
+    }
+    socket::resolve_net(process, net, centaur_abi::RIGHT_READ)?;
+    let entry = socket::create().ok_or(Error::Enfile)?;
+    socket::insert_socket(process, entry)
+}
+
+fn socket_connect(
+    process: *mut process::Process,
+    handle: u64,
+    address: u64,
+    port: u64,
+) -> Result<u64, Error> {
+    let entry = socket::resolve_socket(process, handle, centaur_abi::RIGHT_CONNECT)?;
+    let port = u16::try_from(port).map_err(|_| Error::Einval)?;
+    let address = centaur_net::Ipv4Addr::from_u32(address as u32);
+    socket::connect(&entry, centaur_net::tcp::Endpoint::new(address, port))?;
+    Ok(0)
+}
+
+fn socket_bind(process: *mut process::Process, handle: u64, port: u64) -> Result<u64, Error> {
+    let entry = socket::resolve_socket(process, handle, centaur_abi::RIGHT_BIND)?;
+    let port = u16::try_from(port).map_err(|_| Error::Einval)?;
+    Ok(u64::from(socket::bind(&entry, port)?))
+}
+
+fn socket_listen(process: *mut process::Process, handle: u64) -> Result<u64, Error> {
+    let entry = socket::resolve_socket(process, handle, centaur_abi::RIGHT_LISTEN)?;
+    socket::listen(&entry)?;
+    Ok(0)
+}
+
+fn socket_accept(process: *mut process::Process, handle: u64) -> Result<u64, Error> {
+    let entry = socket::resolve_socket(process, handle, centaur_abi::RIGHT_ACCEPT)?;
+    let child = socket::accept(&entry)?;
+    socket::insert_socket(process, child)
+}
+
+fn socket_send(
+    process: *mut process::Process,
+    handle: u64,
+    address: u64,
+    length: u64,
+) -> Result<u64, Error> {
+    use centaur_abi::CHANNEL_MAX_BYTES;
+    let entry = socket::resolve_socket(process, handle, centaur_abi::RIGHT_SEND)?;
+    let length = usize::try_from(length).map_err(|_| Error::Einval)?;
+    if length > CHANNEL_MAX_BYTES as usize * 16 {
+        return Err(Error::Einval);
+    }
+    let mut scratch = [0u8; 4096];
+    let mut sent = 0usize;
+    while sent < length {
+        let chunk = (length - sent).min(scratch.len());
+        socket::copy_from_user(&mut scratch[..chunk], address + sent as u64)?;
+        let count = socket::send(&entry, &scratch[..chunk])?;
+        sent += count;
+        if count < chunk {
+            break;
+        }
+    }
+    Ok(sent as u64)
+}
+
+fn socket_recv(
+    process: *mut process::Process,
+    handle: u64,
+    address: u64,
+    length: u64,
+) -> Result<u64, Error> {
+    let entry = socket::resolve_socket(process, handle, centaur_abi::RIGHT_RECV)?;
+    let length = usize::try_from(length).map_err(|_| Error::Einval)?;
+    let mut scratch = [0u8; 4096];
+    let chunk = length.min(scratch.len());
+    let count = socket::recv(&entry, &mut scratch[..chunk])?;
+    socket::copy_to_user(address, &scratch[..count])?;
+    Ok(count as u64)
+}
+
+fn socket_close(process: *mut process::Process, handle: u64) -> Result<u64, Error> {
+    let entry = socket::resolve_socket(process, handle, 0)?;
+    socket::close(&entry)?;
+    Ok(0)
+}
+
+fn net_info(
+    process: *mut process::Process,
+    net: u64,
+    address: u64,
+    length: u64,
+) -> Result<u64, Error> {
+    socket::resolve_net(process, net, centaur_abi::RIGHT_READ)?;
+    let interface = crate::net::interface().ok_or(Error::Eio)?;
+    let statistics = crate::net::statistics();
+    let (rx, tx) = crate::virtio_net::counters();
+    let info = centaur_abi::NetInfo {
+        mac: interface.mac.0,
+        ip: interface.ip.0,
+        prefix: interface.prefix,
+        reserved: 0,
+        gateway: interface.gateway.0,
+        dns: interface.dns.0,
+        mtu: 1500,
+        arp_entries: statistics.arp_entries as u32,
+        dns_entries: statistics.dns_entries as u32,
+        fragments_dropped: statistics.fragments_dropped,
+        rx_frames: rx,
+        tx_frames: tx,
+    };
+    let size = core::mem::size_of::<centaur_abi::NetInfo>();
+    if length < size as u64 {
+        return Err(Error::Einval);
+    }
+    // SAFETY: `info` is a live `repr(C)` value and `size` is exactly its size;
+    // the slice is only read and does not outlive `info`.
+    let bytes = unsafe { core::slice::from_raw_parts((&info as *const _) as *const u8, size) };
+    socket::copy_to_user(address, bytes)?;
+    Ok(size as u64)
+}
+
+fn net_ping(
+    process: *mut process::Process,
+    net: u64,
+    address: u64,
+    timeout_ms: u64,
+) -> Result<u64, Error> {
+    socket::resolve_net(process, net, centaur_abi::RIGHT_READ)?;
+    let destination = centaur_net::Ipv4Addr::from_u32(address as u32);
+    let sequence = (crate::timer::ticks() & 0xFFFF) as u16;
+    let rtt = crate::net::ping(destination, 0xCAFE, sequence, timeout_ms.min(10_000))
+        .ok_or(Error::Etimeout)?;
+    Ok(u64::from(rtt))
+}
+
+fn net_resolve(
+    process: *mut process::Process,
+    net: u64,
+    address: u64,
+    length: u64,
+) -> Result<u64, Error> {
+    socket::resolve_net(process, net, centaur_abi::RIGHT_READ)?;
+    let length = usize::try_from(length).map_err(|_| Error::Einval)?;
+    if length == 0 || length > 255 {
+        return Err(Error::Einval);
+    }
+    let mut name = [0u8; 255];
+    socket::copy_from_user(&mut name[..length], address)?;
+    let name = core::str::from_utf8(&name[..length]).map_err(|_| Error::Einval)?;
+    let resolved = crate::net::resolve_name(name, 5_000).ok_or(Error::Enoent)?;
+    Ok(u64::from(resolved.to_u32()))
+}
+
 fn kind_number(kind: centaur_vfs::FileType) -> u32 {
     match kind {
         centaur_vfs::FileType::File => FILE_KIND_FILE,

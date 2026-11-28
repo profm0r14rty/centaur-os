@@ -7,6 +7,7 @@ description = "CentaurOS userland runtime: _start, syscalls, and console output"
 
 [dependencies]
 centaur-abi = { path = "../../crates/centaur-abi" }
+centaur-net = { path = "../../crates/centaur-net" }
 centaur-alloc = { path = "../../crates/centaur-alloc" }
 centaur-async = { path = "../../crates/centaur-async" }
 centaur-ring = { path = "../../crates/centaur-ring" }

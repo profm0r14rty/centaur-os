@@ -23,7 +23,8 @@ use centaur_mm::{PhysAddr, VirtAddr, VmError, PAGE_SIZE};
 use centaur_ring::cqe::Cqe;
 use centaur_ring::layout::{RingLayout, MAX_OP_BYTES};
 use centaur_ring::sqe::{
-    Sqe, BUF_NONE, OP_CHANNEL_RECV, OP_CHANNEL_SEND, OP_FUTEX_WAIT, OP_NOP, OP_READ, OP_TIMEOUT,
+    Sqe, BUF_NONE, OP_CHANNEL_RECV, OP_CHANNEL_SEND, OP_FUTEX_WAIT, OP_NOP, OP_READ,
+    OP_SOCKET_ACCEPT, OP_SOCKET_CONNECT, OP_SOCKET_RECV, OP_SOCKET_SEND, OP_TIMEOUT,
     OP_WAIT_SIGNAL, OP_WRITE,
 };
 use centaur_vfs::SeekFrom;
@@ -285,6 +286,10 @@ impl Ring {
         }
         match sqe.opcode {
             OP_NOP => Ok(0),
+            OP_SOCKET_CONNECT => self.socket_connect(process, sqe),
+            OP_SOCKET_ACCEPT => self.socket_accept(process, sqe),
+            OP_SOCKET_SEND => self.socket_send(process, sqe),
+            OP_SOCKET_RECV => self.socket_recv(process, sqe),
             OP_READ => self.read(process, sqe),
             OP_WRITE => self.write(process, sqe),
             OP_CHANNEL_SEND => self.channel_send(process, sqe),
@@ -308,6 +313,48 @@ impl Ring {
             }
             _ => Err(Error::Einval),
         }
+    }
+
+    fn socket_connect(&self, process: *mut Process, sqe: &Sqe) -> Result<u64, Error> {
+        let entry = crate::socket::resolve_socket(process, sqe.handle, centaur_abi::RIGHT_CONNECT)?;
+        let port = u16::try_from(sqe.offset).map_err(|_| Error::Einval)?;
+        let address = centaur_net::Ipv4Addr::from_u32(sqe.addr as u32);
+        crate::socket::connect(&entry, centaur_net::tcp::Endpoint::new(address, port))?;
+        Ok(0)
+    }
+
+    fn socket_accept(&self, process: *mut Process, sqe: &Sqe) -> Result<u64, Error> {
+        let entry = crate::socket::resolve_socket(process, sqe.handle, centaur_abi::RIGHT_ACCEPT)?;
+        let child = crate::socket::accept(&entry)?;
+        crate::socket::insert_socket(process, child)
+    }
+
+    fn socket_send(&self, process: *mut Process, sqe: &Sqe) -> Result<u64, Error> {
+        let (address, length) = self.buffer(sqe)?;
+        let entry = crate::socket::resolve_socket(process, sqe.handle, centaur_abi::RIGHT_SEND)?;
+        let mut scratch = [0u8; 4096];
+        let mut sent = 0usize;
+        while sent < length {
+            let chunk = (length - sent).min(scratch.len());
+            usercopy::copy_from_user(&mut scratch[..chunk], address + sent as u64)
+                .map_err(|_| Error::Efault)?;
+            let count = crate::socket::send(&entry, &scratch[..chunk])?;
+            sent += count;
+            if count < chunk {
+                break;
+            }
+        }
+        Ok(sent as u64)
+    }
+
+    fn socket_recv(&self, process: *mut Process, sqe: &Sqe) -> Result<u64, Error> {
+        let (address, length) = self.buffer(sqe)?;
+        let entry = crate::socket::resolve_socket(process, sqe.handle, centaur_abi::RIGHT_RECV)?;
+        let mut scratch = [0u8; 4096];
+        let chunk = length.min(scratch.len());
+        let count = crate::socket::recv(&entry, &mut scratch[..chunk])?;
+        usercopy::copy_to_user(address, &scratch[..count]).map_err(|_| Error::Efault)?;
+        Ok(count as u64)
     }
 
     fn buffer(&self, sqe: &Sqe) -> Result<(u64, usize), Error> {

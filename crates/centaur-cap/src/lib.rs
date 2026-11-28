@@ -42,6 +42,18 @@ bitflags! {
         const SIGNAL = 1 << 6;
         /// Terminate the object's process or thread.
         const KILL = 1 << 7;
+        /// Connect a socket.
+        const CONNECT = 1 << 8;
+        /// Accept a connection.
+        const ACCEPT = 1 << 9;
+        /// Send on a socket.
+        const SEND = 1 << 10;
+        /// Receive from a socket.
+        const RECV = 1 << 11;
+        /// Bind a socket to a port.
+        const BIND = 1 << 12;
+        /// Listen on a socket.
+        const LISTEN = 1 << 13;
     }
 }
 

@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod cmds;
 pub mod keys;
+pub mod net_cmds;
 pub mod shell;
 pub mod util;
 

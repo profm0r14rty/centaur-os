@@ -24,10 +24,18 @@ use centaur_manifest::{attenuate, parse_manifest, parse_policy, Decision};
 use centaurlib::fs::File;
 use centaurlib::{exit, print_args, println, proc, sys};
 
+/// The network capability handle, or zero before acquisition.
+static NET_HANDLE: AtomicU64 = AtomicU64::new(0);
+
 /// The userland entry point, called by `centaurlib`'s `_start`.
 #[no_mangle]
 extern "C" fn user_main() {
     let root = BOOTSTRAP_ROOT_HANDLE;
+    let net = sys::net_acquire();
+    if net >= 0 {
+        NET_HANDLE.store(net as u64, Ordering::Release);
+        println!("QTEST: net capability handle={net}");
+    }
     print_file(root, b"etc/hello.txt");
     persist_once(root);
     // The CentaurFS regression boots exist to exercise persistence and
@@ -907,6 +915,7 @@ fn services_once(root: u64) {
 
     run_utility_script(root, log_keep);
     run_services(root, log_keep);
+    run_nettest(root, log_keep);
     let _ = sys::cap_drop(log_keep);
 }
 
@@ -952,7 +961,18 @@ fn run_services(root: u64, log: u64) {
         let Some(path) = fields.next() else {
             continue;
         };
-        let args: alloc::vec::Vec<&str> = fields.collect();
+        let mut wants_net = false;
+        let args: alloc::vec::Vec<&str> = fields
+            .filter(|field| {
+                if *field == "net" {
+                    wants_net = true;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        let wants_net = wants_net && service_manifest_allows(root, name);
         match name {
             "shell" => {
                 if interactive {
@@ -975,10 +995,15 @@ fn run_services(root: u64, log: u64) {
                 }
                 println!("QTEST: service crasher gave up after 3 attempts");
             }
-            other => match spawn_service(root, log, path, &args, &[], &[]) {
-                Some(child) => println!("QTEST: service {other} started pid={}", child.pid),
-                None => println!("QTEST: service {other} FAILED"),
-            },
+            other => {
+                let caps = net_spawn_caps(wants_net);
+                let env: [(&str, &str); 1] = [("CENTAUR_NET", "2")];
+                let env = if wants_net { &env[..] } else { &[][..] };
+                match spawn_service(root, log, path, &args, &caps, env) {
+                    Some(child) => println!("QTEST: service {other} started pid={}", child.pid),
+                    None => println!("QTEST: service {other} FAILED"),
+                }
+            }
         }
     }
 }
@@ -1040,4 +1065,82 @@ fn finish_boot(root: u64) {
     }
     println!("QTEST: init exit");
     exit(0);
+}
+
+/// Check the service manifest and the policy before granting `net`.
+///
+/// A missing manifest or policy falls back to the service-line token, so
+/// minimal initramfs images still work. When both exist, the normal
+/// manifest/policy attenuation decides.
+fn service_manifest_allows(root: u64, name: &str) -> bool {
+    let Some(policy_text) = read_text(root, "etc/policy.toml") else {
+        return true;
+    };
+    let Some(manifest_text) = read_text(root, &format!("etc/manifests/{name}.toml")) else {
+        return true;
+    };
+    let (Ok(policy), Ok(manifest)) = (parse_policy(&policy_text), parse_manifest(&manifest_text))
+    else {
+        return false;
+    };
+    matches!(
+        attenuate(&manifest, &policy),
+        Decision::Granted(grant) | Decision::Reduced { grant, .. } if grant.net
+    )
+}
+
+/// Build the net capability transfer for a service or tool.
+fn net_spawn_caps(wants_net: bool) -> alloc::vec::Vec<CapTransfer> {
+    let handle = NET_HANDLE.load(Ordering::Acquire);
+    if !wants_net || handle == 0 {
+        return alloc::vec::Vec::new();
+    }
+    alloc::vec![CapTransfer {
+        handle,
+        rights: centaur_abi::RIGHT_READ
+            | centaur_abi::RIGHT_CONNECT
+            | centaur_abi::RIGHT_ACCEPT
+            | centaur_abi::RIGHT_BIND
+            | centaur_abi::RIGHT_LISTEN
+            | centaur_abi::RIGHT_SEND
+            | centaur_abi::RIGHT_RECV,
+    }]
+}
+
+/// Run the network tools once when `/etc/nettest` is present.
+fn run_nettest(root: u64, log: u64) {
+    let Some(text) = read_text(root, "etc/nettest") else {
+        return;
+    };
+    let host = text.lines().next().unwrap_or("10.0.2.2:8090").trim();
+    let Some(colon) = host.rfind(':') else {
+        println!("QTEST: nettest FAILED bad target");
+        return;
+    };
+    let address = &host[..colon];
+    let port = &host[colon + 1..];
+    let caps = net_spawn_caps(true);
+    let env: [(&str, &str); 1] = [("CENTAUR_NET", "2")];
+    let ping = format!("ping");
+    let count = format!("-c");
+    let two = format!("2");
+    let fetch = format!("fetch");
+    let url = format!("http://{address}:{port}/hello");
+    let tools: [(&str, alloc::vec::Vec<&str>); 3] = [
+        ("bin/ifconfig", alloc::vec!["ifconfig"]),
+        (
+            "bin/ping",
+            alloc::vec![ping.as_str(), count.as_str(), two.as_str(), address],
+        ),
+        ("bin/fetch", alloc::vec![fetch.as_str(), url.as_str()]),
+    ];
+    for (path, args) in tools {
+        match spawn_service(root, log, path, &args, &caps, &env) {
+            Some(child) => {
+                let status = child.wait().unwrap_or(-1);
+                println!("QTEST: nettest tool={} status={status}", args[0]);
+            }
+            None => println!("QTEST: nettest FAILED spawn {}", args[0]),
+        }
+    }
 }

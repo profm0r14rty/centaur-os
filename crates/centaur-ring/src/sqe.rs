@@ -20,6 +20,14 @@ pub const OP_TIMEOUT: u8 = 5;
 pub const OP_FUTEX_WAIT: u8 = 6;
 /// Wait for a signal object.
 pub const OP_WAIT_SIGNAL: u8 = 7;
+/// Connect a TCP socket.
+pub const OP_SOCKET_CONNECT: u8 = 8;
+/// Accept a TCP connection.
+pub const OP_SOCKET_ACCEPT: u8 = 9;
+/// Send on a TCP socket.
+pub const OP_SOCKET_SEND: u8 = 10;
+/// Receive from a TCP socket.
+pub const OP_SOCKET_RECV: u8 = 11;
 
 /// `buf_index` value meaning "use `addr` / `len` directly".
 pub const BUF_NONE: u16 = u16::MAX;
@@ -102,7 +110,7 @@ impl Sqe {
             && self.reserved2 == 0
             && self.reserved3 == 0
             && self.reserved4 == [0u8; 16]
-            && self.opcode <= OP_WAIT_SIGNAL
+            && self.opcode <= OP_SOCKET_RECV
     }
 }
 

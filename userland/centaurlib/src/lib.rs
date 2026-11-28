@@ -25,6 +25,7 @@ pub mod error;
 pub mod fs;
 pub mod heap;
 pub mod io;
+pub mod net;
 pub mod proc;
 pub mod ring;
 pub mod rt;

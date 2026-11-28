@@ -1,0 +1,14 @@
+[package]
+name = "centaur-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-testable Ethernet, ARP, IPv4, UDP, DHCP, DNS, and TCP for CentaurOS"
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

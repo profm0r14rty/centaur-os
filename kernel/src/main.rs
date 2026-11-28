@@ -45,6 +45,10 @@ mod lockdep;
 mod log;
 mod mm;
 mod mmio;
+// The receive path is exercised by the MG 11.2 service thread and the
+// `qtest-net-*` builds; the default boot only calls `net::init`.
+#[allow(dead_code)]
+mod net;
 mod nvme;
 mod panic;
 mod pci;
@@ -59,6 +63,7 @@ mod sched;
 mod serial;
 mod signal;
 mod smp;
+mod socket;
 #[cfg(any(feature = "qtest-stress", feature = "qtest-soak"))]
 mod stress;
 mod sync;
@@ -69,6 +74,9 @@ mod timer;
 mod trap;
 mod virtio;
 mod virtio_blk;
+// See the note on `net`: transmit is wired in MG 11.2.
+#[allow(dead_code)]
+mod virtio_net;
 mod vmo;
 mod wait_many;
 
@@ -403,7 +411,10 @@ extern "C" fn kmain_after_switch() -> ! {
         feature = "qtest-double-fault",
         feature = "qtest-stack-overflow",
         feature = "qtest-ro-page",
-        feature = "qtest-lockdep"
+        feature = "qtest-lockdep",
+        feature = "qtest-net-arp",
+        feature = "qtest-net-stack",
+        feature = "qtest-net-tcp"
     )))]
     {
         let fadt = acpi.as_ref().and_then(|acpi| acpi.fadt.as_ref());
@@ -421,8 +432,10 @@ extern "C" fn kmain_after_switch() -> ! {
         }
         pci::register_driver(virtio_blk::driver());
         pci::register_driver(nvme::driver());
+        pci::register_driver(virtio_net::driver());
         let attached = pci::probe_drivers();
         info!(target: "driver", "{} PCI driver(s) attached", attached);
+        net::bring_up();
         let _ = block::init();
 
         let cmdline = CMDLINE
@@ -573,6 +586,32 @@ extern "C" fn kmain_after_switch() -> ! {
         warn!(target: "nvme", "qtest NVMe self-test failed");
     }
 
+    #[cfg(any(
+        feature = "qtest-net-arp",
+        feature = "qtest-net-stack",
+        feature = "qtest-net-tcp"
+    ))]
+    {
+        match acpi.as_ref() {
+            Some(acpi) => {
+                let _ = pci::init(acpi);
+                pci::register_driver(virtio_net::driver());
+                let attached = pci::probe_drivers();
+                info!(target: "driver", "{} PCI driver(s) attached for the net gate", attached);
+                #[cfg(feature = "qtest-net-arp")]
+                net::run_arp_qtest();
+                #[cfg(feature = "qtest-net-stack")]
+                net::run_stack_qtest();
+                #[cfg(feature = "qtest-net-tcp")]
+                net::run_tcp_qtest();
+            }
+            None => {
+                crate::kprintln!("QTEST: net gate FAILED no ACPI");
+                cpu::halt_loop();
+            }
+        }
+    }
+
     #[cfg(feature = "qtest-shutdown")]
     {
         if fs::cfs_mounted() && !fs::flush() {
@@ -615,7 +654,10 @@ extern "C" fn kmain_after_switch() -> ! {
         feature = "qtest-double-fault",
         feature = "qtest-stack-overflow",
         feature = "qtest-ro-page",
-        feature = "qtest-lockdep"
+        feature = "qtest-lockdep",
+        feature = "qtest-net-arp",
+        feature = "qtest-net-stack",
+        feature = "qtest-net-tcp"
     )))]
     {
         // Kernel self-tests are finished; start userland now so its threads do
