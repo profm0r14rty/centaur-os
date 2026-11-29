@@ -22,9 +22,15 @@ documentation/branding/release work.
   with `RUSTDOCFLAGS=-D warnings`.
 - Docs CI runs the generated-reference check, `typos`, the mdBook build, the
   local link checker, and deploys Pages on `main`.
-- `assets/logo.svg` and a 1280x640 social preview; the README now has a hero,
-  demo placeholders, a feature table, honest benchmark links, a repository
-  map, and acknowledgements.
+- The CentaurOS brand kit under `assets/brand/`: theme-aware light/dark
+  marks, the icon and favicon sets, a 1280x640 social preview, and raw
+  boot-logo alpha masks. The README hero is a centered `<picture>` that
+  follows the reader's colour scheme, and the docs site uses the mark,
+  icon links, and a brand page.
+- `cargo xtask brand-check` validates every brand file and rejects references
+  to the retired logo, social preview, poster, and demo asset paths.
+- The README now has a hero, a feature table, honest benchmark links, a
+  repository map, and acknowledgements.
 - `cargo xtask release X.Y.Z` builds a reproducible versioned hybrid ISO,
   `SHA256SUMS`, and release notes from this file.
 - A tag-driven release workflow boots the artifact before publishing it.

@@ -1,0 +1,7 @@
+# Brand asset names retired in Phase B1. `cargo xtask brand-check` scans every
+# other file in the repository for these strings; keep one name per line.
+logo.svg
+social-preview.svg
+social-preview.png
+demo-poster
+demo.gif

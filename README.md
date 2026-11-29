@@ -1,6 +1,10 @@
 <p align="center">
   <a href="https://github.com/profm0r14rty/centaur-os">
-    <img src="assets/logo.svg" width="150" alt="CentaurOS logo">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo-light.svg">
+      <source media="(prefers-color-scheme: light)" srcset="assets/brand/logo-dark.svg">
+      <img src="assets/brand/logo-dark.svg" width="220" alt="CentaurOS logo">
+    </picture>
   </a>
 </p>
 
@@ -17,12 +21,11 @@
 
 ---
 
-## 30-second demo
+## Demo
 
-<!-- Replace assets/demo.gif with your recording. Keep the poster for a static preview. -->
-[![CentaurOS booting to the shell](assets/demo.gif)](assets/demo.gif)
-
-<p align="center"><sub>Placeholder: record <code>cargo xtask run</code> to <code>assets/demo.gif</code>. The source poster is <code>assets/demo-poster.svg</code>.</sub></p>
+<!-- The real boot-to-shell recording goes here once it exists. Do not add a
+     placeholder or a poster image; the brand assets in assets/brand/ are final. -->
+A recorded boot-to-shell demo will be added here once a real recording exists.
 
 ## Why CentaurOS
 

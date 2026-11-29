@@ -53,5 +53,6 @@
 - [Benchmarks](./benchmarks.md)
 - [Reproducible builds](./reproducibility.md)
 - [ADR index](./adr-index.md)
+- [Brand](./brand.md)
 - [FAQ](./faq.md)
 - [Glossary](./glossary.md)

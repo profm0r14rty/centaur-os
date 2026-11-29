@@ -244,10 +244,11 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("gen-syscall-docs") => gen_syscall_docs(&args[1..]),
         Some("docs") => docs(&args[1..]),
         Some("linkcheck") => linkcheck(),
+        Some("brand-check") => brand_check(),
         Some("release") => release(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|disk|mkdisk|bench|symbolize|gen-syscall-docs|docs|linkcheck|release>"
+                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|disk|mkdisk|bench|symbolize|gen-syscall-docs|docs|linkcheck|brand-check|release>"
             );
             Err("unknown or missing subcommand".to_string())
         }
@@ -323,9 +324,505 @@ fn check() -> Result<(), String> {
     cargo(&["test"])?;
     loom()?;
     audit_unsafe()?;
+    brand_check()?;
     step("build (kernel)");
     kernel("build", &[], &[])?;
     Ok(())
+}
+
+/// What `brand-check` verifies about one file in `assets/brand/`.
+#[derive(Clone, Copy)]
+enum BrandCheck {
+    /// Well-formed XML with an `<svg>` root.
+    Svg,
+    /// PNG whose IHDR reports these exact pixel dimensions.
+    Png(u32, u32),
+    /// Raw row-major 8-bit alpha mask of these dimensions.
+    Alpha(u32, u32),
+    /// ICO container; the magic and image count are checked.
+    Ico,
+}
+
+/// One file in the brand kit and the invariant it must satisfy.
+struct BrandAsset {
+    path: &'static str,
+    check: BrandCheck,
+}
+
+/// The shipped brand kit. The alpha masks and preview images are intentionally
+/// separate files: the kernel consumes the raw masks, while the previews are
+/// for humans.
+const BRAND_ASSETS: &[BrandAsset] = &[
+    BrandAsset {
+        path: "assets/brand/logo-light.svg",
+        check: BrandCheck::Svg,
+    },
+    BrandAsset {
+        path: "assets/brand/logo-dark.svg",
+        check: BrandCheck::Svg,
+    },
+    BrandAsset {
+        path: "assets/brand/logo-icon.svg",
+        check: BrandCheck::Svg,
+    },
+    BrandAsset {
+        path: "assets/brand/logo-bold-light.svg",
+        check: BrandCheck::Svg,
+    },
+    BrandAsset {
+        path: "assets/brand/favicon.svg",
+        check: BrandCheck::Svg,
+    },
+    BrandAsset {
+        path: "assets/brand/favicon.ico",
+        check: BrandCheck::Ico,
+    },
+    BrandAsset {
+        path: "assets/brand/icon-16.png",
+        check: BrandCheck::Png(16, 16),
+    },
+    BrandAsset {
+        path: "assets/brand/icon-32.png",
+        check: BrandCheck::Png(32, 32),
+    },
+    BrandAsset {
+        path: "assets/brand/icon-48.png",
+        check: BrandCheck::Png(48, 48),
+    },
+    BrandAsset {
+        path: "assets/brand/icon-180.png",
+        check: BrandCheck::Png(180, 180),
+    },
+    BrandAsset {
+        path: "assets/brand/icon-192.png",
+        check: BrandCheck::Png(192, 192),
+    },
+    BrandAsset {
+        path: "assets/brand/icon-512.png",
+        check: BrandCheck::Png(512, 512),
+    },
+    BrandAsset {
+        path: "assets/brand/logo-light-1024.png",
+        check: BrandCheck::Png(1024, 1024),
+    },
+    BrandAsset {
+        path: "assets/brand/logo-dark-1024.png",
+        check: BrandCheck::Png(1024, 1024),
+    },
+    BrandAsset {
+        path: "assets/brand/social-preview-1280x640.png",
+        check: BrandCheck::Png(1280, 640),
+    },
+    BrandAsset {
+        path: "assets/brand/boot-logo-320.alpha",
+        check: BrandCheck::Alpha(320, 320),
+    },
+    BrandAsset {
+        path: "assets/brand/boot-logo-320-preview.png",
+        check: BrandCheck::Png(320, 320),
+    },
+    BrandAsset {
+        path: "assets/brand/boot-logo-192.alpha",
+        check: BrandCheck::Alpha(192, 192),
+    },
+    BrandAsset {
+        path: "assets/brand/boot-logo-192-preview.png",
+        check: BrandCheck::Png(192, 192),
+    },
+];
+
+/// The retired brand names, one per line. Kept in a data file so the checker's
+/// source contains no retired path and can be scanned like every other file.
+const RETIRED_ASSETS: &str = include_str!("../retired-assets.txt");
+
+/// Brand files copied into the book. They must stay byte-identical to the
+/// source assets, because the docs are not allowed to drift from the kit.
+const BRAND_MIRRORS: &[(&str, &str)] = &[
+    ("docs/theme/favicon.svg", "assets/brand/favicon.svg"),
+    ("docs/theme/favicon.png", "assets/brand/icon-32.png"),
+    (
+        "docs/src/brand/logo-light.svg",
+        "assets/brand/logo-light.svg",
+    ),
+    ("docs/src/brand/logo-dark.svg", "assets/brand/logo-dark.svg"),
+    ("docs/src/brand/logo-icon.svg", "assets/brand/logo-icon.svg"),
+    ("docs/src/brand/favicon.svg", "assets/brand/favicon.svg"),
+    ("docs/src/brand/favicon.ico", "assets/brand/favicon.ico"),
+    ("docs/src/brand/icon-180.png", "assets/brand/icon-180.png"),
+    (
+        "docs/src/brand/social-preview-1280x640.png",
+        "assets/brand/social-preview-1280x640.png",
+    ),
+];
+
+/// `brand-check` — verify the brand kit and forbid references to retired
+/// assets. Runs as part of `check`.
+fn brand_check() -> Result<(), String> {
+    step("brand-check");
+    let root = root();
+    let mut problems = Vec::new();
+
+    for asset in BRAND_ASSETS {
+        match fs::read(root.join(asset.path)) {
+            Ok(bytes) => {
+                if let Err(problem) = check_brand_asset(asset, &bytes) {
+                    problems.push(format!("{}: {problem}", asset.path));
+                }
+            }
+            Err(error) => problems.push(format!("{}: cannot read: {error}", asset.path)),
+        }
+    }
+
+    for (mirror, source) in BRAND_MIRRORS {
+        let mirror_path = root.join(mirror);
+        let source_path = root.join(source);
+        match (fs::read(&mirror_path), fs::read(&source_path)) {
+            (Ok(mirror_bytes), Ok(source_bytes)) => {
+                if mirror_bytes != source_bytes {
+                    problems.push(format!(
+                        "{mirror}: differs from {} (copy the brand file verbatim)",
+                        source_path.display()
+                    ));
+                }
+            }
+            (Err(error), _) => problems.push(format!("{mirror}: cannot read: {error}")),
+            (_, Err(error)) => problems.push(format!("{source}: cannot read: {error}")),
+        }
+    }
+
+    problems.extend(retired_asset_references(&root)?);
+
+    for problem in &problems {
+        eprintln!("brand-check: {problem}");
+    }
+    if problems.is_empty() {
+        println!(
+            "brand-check: {} assets, {} docs mirrors, 0 retired references",
+            BRAND_ASSETS.len(),
+            BRAND_MIRRORS.len()
+        );
+        Ok(())
+    } else {
+        Err(format!("{} brand problem(s)", problems.len()))
+    }
+}
+
+/// Apply one [`BrandCheck`] to the file bytes.
+fn check_brand_asset(asset: &BrandAsset, bytes: &[u8]) -> Result<(), String> {
+    match asset.check {
+        BrandCheck::Svg => validate_svg(bytes),
+        BrandCheck::Png(width, height) => {
+            let (actual_width, actual_height) = png_dimensions(bytes)?;
+            if (actual_width, actual_height) == (width, height) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "expected {width}x{height} PNG, found {actual_width}x{actual_height}"
+                ))
+            }
+        }
+        BrandCheck::Alpha(width, height) => {
+            let expected = usize::try_from(u64::from(width) * u64::from(height))
+                .map_err(|_| "alpha mask size does not fit in usize".to_string())?;
+            if bytes.len() == expected {
+                Ok(())
+            } else {
+                Err(format!(
+                    "expected {expected} bytes ({width}x{height} alpha), found {}",
+                    bytes.len()
+                ))
+            }
+        }
+        BrandCheck::Ico => validate_ico(bytes),
+    }
+}
+
+/// Check the PNG signature and return the dimensions from the IHDR chunk.
+fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 24 {
+        return Err("too short to be a PNG".to_string());
+    }
+    if bytes[..8] != PNG_SIGNATURE {
+        return Err("bad PNG signature".to_string());
+    }
+    if &bytes[12..16] != b"IHDR" {
+        return Err("PNG does not start with an IHDR chunk".to_string());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Ok((width, height))
+}
+
+/// Check the ICO directory header. Individual frames are not decoded.
+fn validate_ico(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 6 {
+        return Err("too short to be an ICO file".to_string());
+    }
+    if bytes[..4] != [0, 0, 1, 0] {
+        return Err("bad ICO header".to_string());
+    }
+    let images = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if images == 0 {
+        return Err("ICO contains no images".to_string());
+    }
+    Ok(())
+}
+
+/// Validate an SVG document as well-formed XML with an `<svg>` root.
+fn validate_svg(bytes: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(bytes).map_err(|error| format!("not UTF-8: {error}"))?;
+    let root = validate_xml(text)?;
+    if root == "svg" {
+        Ok(())
+    } else {
+        Err(format!("root element is <{root}>, expected <svg>"))
+    }
+}
+
+/// Minimal XML well-formedness check: matching tags, quoted attributes,
+/// comments, CDATA, processing instructions, and declarations. It is
+/// deliberately not a namespace-aware parser; the brand files are simple SVG.
+fn validate_xml(text: &str) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut stack: Vec<String> = Vec::new();
+    let mut root: Option<String> = None;
+    let mut finished = false;
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            let next = text[index..]
+                .find('<')
+                .map_or(bytes.len(), |offset| index + offset);
+            if stack.is_empty() && !text[index..next].trim().is_empty() {
+                return Err(if finished {
+                    "content after the root element".to_string()
+                } else {
+                    "content before the root element".to_string()
+                });
+            }
+            index = next;
+            continue;
+        }
+        let rest = &text[index..];
+        if rest.starts_with("<?") {
+            let end = rest
+                .find("?>")
+                .ok_or_else(|| "unterminated processing instruction".to_string())?;
+            index += end + 2;
+            continue;
+        }
+        if rest.starts_with("<!--") {
+            let end = rest
+                .find("-->")
+                .ok_or_else(|| "unterminated comment".to_string())?;
+            index += end + 3;
+            continue;
+        }
+        if rest.starts_with("<![CDATA[") {
+            if stack.is_empty() {
+                return Err("CDATA outside the root element".to_string());
+            }
+            let end = rest
+                .find("]]>")
+                .ok_or_else(|| "unterminated CDATA section".to_string())?;
+            index += end + 3;
+            continue;
+        }
+        if rest.starts_with("<!") {
+            let end = rest
+                .find('>')
+                .ok_or_else(|| "unterminated declaration".to_string())?;
+            index += end + 1;
+            continue;
+        }
+        if rest.starts_with("</") {
+            let end = rest
+                .find('>')
+                .ok_or_else(|| "unterminated closing tag".to_string())?;
+            let name = rest[2..end].trim();
+            if !is_xml_name(name) {
+                return Err(format!("invalid closing tag `{name}`"));
+            }
+            let Some(open) = stack.pop() else {
+                return Err(format!("closing </{name}> has no matching open tag"));
+            };
+            if open != name {
+                return Err(format!("closing </{name}> does not match <{open}>"));
+            }
+            if stack.is_empty() {
+                finished = true;
+            }
+            index += end + 1;
+            continue;
+        }
+
+        let end = find_tag_end(rest)?;
+        let inner = rest[1..end].trim();
+        let self_closing = inner.ends_with('/');
+        let inner = inner.trim_end_matches('/').trim_end();
+        let name_end = inner.find(char::is_whitespace).unwrap_or(inner.len());
+        let name = &inner[..name_end];
+        if !is_xml_name(name) {
+            return Err(format!("invalid tag name `{name}`"));
+        }
+        validate_attributes(&inner[name_end..])?;
+        if stack.is_empty() {
+            if finished {
+                return Err("second root element".to_string());
+            }
+            if root.is_none() {
+                root = Some(name.to_string());
+            }
+        }
+        if self_closing {
+            if stack.is_empty() {
+                finished = true;
+            }
+        } else {
+            stack.push(name.to_string());
+        }
+        index += end + 1;
+    }
+    if let Some(open) = stack.last() {
+        return Err(format!("unclosed <{open}>"));
+    }
+    if finished {
+        Ok(root.unwrap_or_default())
+    } else {
+        Err("no root element".to_string())
+    }
+}
+
+/// Find the `>` that ends the tag starting at `rest[0]`, ignoring `>` inside
+/// quoted attribute values.
+fn find_tag_end(rest: &str) -> Result<usize, String> {
+    let mut quote: Option<char> = None;
+    for (offset, ch) in rest.char_indices().skip(1) {
+        match quote {
+            Some(open) => {
+                if ch == open {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '>' => return Ok(offset),
+                _ => {}
+            },
+        }
+    }
+    Err("unterminated tag".to_string())
+}
+
+/// Validate `name="value"` pairs in the attribute portion of a start tag.
+fn validate_attributes(attributes: &str) -> Result<(), String> {
+    let mut rest = attributes.trim();
+    while !rest.is_empty() {
+        let name_end = rest
+            .find(|ch: char| ch.is_whitespace() || ch == '=')
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        if !is_xml_name(name) {
+            return Err(format!("invalid attribute name `{name}`"));
+        }
+        rest = rest[name_end..].trim_start();
+        let Some(after_equals) = rest.strip_prefix('=') else {
+            return Err(format!("attribute `{name}` has no value"));
+        };
+        rest = after_equals.trim_start();
+        let Some(quote) = rest.chars().next() else {
+            return Err(format!("attribute `{name}` has an empty value"));
+        };
+        if quote != '"' && quote != '\'' {
+            return Err(format!("attribute `{name}` is not quoted"));
+        }
+        let value = &rest[1..];
+        let value_end = value
+            .find(quote)
+            .ok_or_else(|| format!("attribute `{name}` has no closing quote"))?;
+        if value[..value_end].contains('<') {
+            return Err(format!("attribute `{name}` contains a raw `<`"));
+        }
+        rest = value[value_end + 1..].trim_start();
+    }
+    Ok(())
+}
+
+/// XML names are deliberately ASCII-only here; every brand asset is ASCII.
+fn is_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_' || first == ':') {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+}
+
+/// Scan tracked and untracked-but-not-ignored files for retired asset names.
+///
+/// The list file itself necessarily contains the patterns, so it is skipped;
+/// every other file in the repository is inspected.
+fn retired_asset_references(root: &Path) -> Result<Vec<String>, String> {
+    let output = Command::new("git")
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|error| format!("run git ls-files: {error}"))?;
+    if !output.status.success() {
+        return Err("git ls-files failed; brand-check needs a git working tree".to_string());
+    }
+    let patterns: Vec<&[u8]> = RETIRED_ASSETS
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::as_bytes)
+        .collect();
+    let mut problems = Vec::new();
+    for entry in output.stdout.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let relative = String::from_utf8_lossy(entry);
+        if relative == "xtask/retired-assets.txt" {
+            continue;
+        }
+        let bytes = match fs::read(root.join(relative.as_ref())) {
+            Ok(bytes) => bytes,
+            // A tracked file deleted in the working tree is not a reference;
+            // the index may still name it until the deletion is staged.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                problems.push(format!("{relative}: cannot read: {error}"));
+                continue;
+            }
+        };
+        for pattern in &patterns {
+            if contains_bytes(&bytes, pattern) {
+                problems.push(format!(
+                    "{relative}: references retired asset `{}`",
+                    String::from_utf8_lossy(pattern)
+                ));
+            }
+        }
+    }
+    Ok(problems)
+}
+
+/// Byte-string containment without pulling a dependency into `xtask`.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 /// `audit-unsafe` — inventory `unsafe` in every Rust source tree.

@@ -4,6 +4,7 @@ authors = ["CentaurOS contributors"]
 language = "en"
 
 [output.html]
+additional-css = ["brand.css"]
 additional-js = ["mermaid.min.js", "mermaid-init.js"]
 
 

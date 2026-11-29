@@ -17,6 +17,8 @@ fixed case count in CI.
 ```sh
 cargo xtask loom      # model-check the ticket-lock protocol
 cargo xtask audit-unsafe
+cargo xtask brand-check
+cargo xtask linkcheck
 cargo deny check
 cargo audit
 ```

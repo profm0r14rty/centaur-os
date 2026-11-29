@@ -1,0 +1,41 @@
+/* CentaurOS brand styles for mdBook. The palette and usage rules live in
+   docs/src/brand.md; keep the two in sync. */
+
+:root {
+    --centaur-ivory: #f4efe6;
+    --centaur-silver: #c8d3dc;
+    --centaur-navy: #071a26;
+    --centaur-deep-navy: #05141e;
+    --centaur-glow: #0e3248;
+}
+
+/* Put the mark at the top of the sidebar, above the chapter list. 1.75rem
+   keeps the full mark above the 24 px minimum from the usage rules. */
+.sidebar .sidebar-scrollbox::before {
+    content: "";
+    display: block;
+    width: 1.75rem;
+    height: 1.75rem;
+    margin: 0.5rem auto 0.75rem;
+    background: url("brand/logo-dark.svg") center / contain no-repeat;
+}
+
+/* logo-light.svg is the mark for dark backgrounds. mdBook's dark themes put
+   one of these classes on <html>; light and rust keep the dark mark. */
+html.navy .sidebar .sidebar-scrollbox::before,
+html.coal .sidebar .sidebar-scrollbox::before,
+html.ayu .sidebar .sidebar-scrollbox::before {
+    background-image: url("brand/logo-light.svg");
+}
+
+/* Match the book title in the top bar to the palette without changing the
+   layout mdBook owns. */
+.menu-title {
+    color: var(--centaur-navy);
+}
+
+html.navy .menu-title,
+html.coal .menu-title,
+html.ayu .menu-title {
+    color: var(--centaur-ivory);
+}
