@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Name of the custom target JSON, relative to the workspace root.
 const KERNEL_TARGET: &str = "targets/x86_64-centaur-kernel.json";
 /// Name of the userland target JSON, relative to the workspace root.
@@ -64,6 +64,9 @@ const USER_BINS: &[&str] = &[
     "ncat",
     "chttpd",
     "sysfuzz",
+    "trace",
+    "crashlog",
+    "bench",
 ];
 
 /// Include `/etc/interactive`, so init starts the shell service.
@@ -74,6 +77,10 @@ static POWEROFF_ISO: AtomicBool = AtomicBool::new(false);
 static NETTEST_ISO: AtomicBool = AtomicBool::new(false);
 /// Include `/etc/sysfuzz`, so init runs the five-minute syscall fuzzer.
 static SYSFUZZ_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/tracetest`, so init runs the Hoofprint tool suite.
+static TRACETEST_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/bench`, so init runs the userland benchmark suite.
+static BENCH_ISO: AtomicBool = AtomicBool::new(false);
 /// CPU count for the next `qtest` case (`qtest --smp N`).
 static QTEST_SMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 /// Whether `--smp` was supplied explicitly (so a case default cannot override it).
@@ -216,10 +223,11 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("audit-unsafe") => audit_unsafe(),
         Some("disk") => disk(&args[1..]),
         Some("mkdisk") => mkdisk(&args[1..]),
+        Some("bench") => bench(&args[1..]),
         Some("symbolize") => symbolize(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|disk|mkdisk|symbolize>"
+                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|disk|mkdisk|bench|symbolize>"
             );
             Err("unknown or missing subcommand".to_string())
         }
@@ -721,6 +729,12 @@ expect 20\n";
     if SYSFUZZ_ISO.load(Ordering::Relaxed) {
         files.push(file("etc/sysfuzz", b"300 0x5EED123456789ABC\n", false));
     }
+    if TRACETEST_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/tracetest", b"1\n", false));
+    }
+    if BENCH_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/bench", b"1\n", false));
+    }
 
     let entries: Vec<centaur_vfs::cpio::Entry<'_>> = files
         .iter()
@@ -885,6 +899,7 @@ fn qtest(args: &[String]) -> Result<(), String> {
             shell_case()?;
             power_init_case()?;
             smp_case()?;
+            bootprofile_case()?;
         }
         "normal" => normal_case()?,
         "panic" => panic_case()?,
@@ -911,6 +926,9 @@ fn qtest(args: &[String]) -> Result<(), String> {
         "smp-sched" => smp_sched_case()?,
         "stress" => stress_case()?,
         "soak" => soak_case()?,
+        "trace" => trace_case()?,
+        "crash" => crash_case()?,
+        "bootprofile" => bootprofile_case()?,
         other => return Err(format!("unknown qtest case `{other}`")),
     }
     Ok(())
@@ -1629,6 +1647,216 @@ fn shutdown_case() -> Result<(), String> {
     )
 }
 
+/// Exercise the Hoofprint tool suite and validate the Chrome JSON on the host.
+fn trace_case() -> Result<(), String> {
+    TRACETEST_ISO.store(true, Ordering::Relaxed);
+    let result = run_qtest_full(
+        "trace",
+        &[],
+        &[
+            "QTEST: trace capability handle=",
+            "QTEST: trace suite passed=4/4",
+            "HOOFPRINT_TRACE_BEGIN",
+            "HOOFPRINT_TRACE_END",
+            "HOOFPRINT_TOP_BEGIN",
+            "HOOFPRINT_TOP_END",
+            "CHROME_TRACE_BEGIN",
+            "CHROME_TRACE_END",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        180,
+    );
+    TRACETEST_ISO.store(false, Ordering::Relaxed);
+    result?;
+    let log = fs::read_to_string(root().join("target/qtest-trace.log"))
+        .map_err(|e| format!("read trace log: {e}"))?;
+    let json = extract_between(&log, "CHROME_TRACE_BEGIN", "CHROME_TRACE_END")
+        .ok_or("trace: Chrome JSON markers missing")?;
+    let json = decode_chrome_hex(json)?;
+    let events = validate_chrome_json(&json)?;
+    println!("qtest case 'trace' validated Chrome schema for {events} events");
+    Ok(())
+}
+
+/// Reassemble the hex-encoded Chrome document.
+fn decode_chrome_hex(region: &str) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    let mut found = false;
+    for line in region.lines() {
+        let Some(start) = line.find("CHROME_HEX ") else {
+            continue;
+        };
+        found = true;
+        let payload = &line[start + "CHROME_HEX ".len()..];
+        let mut high: Option<u8> = None;
+        for byte in payload.bytes() {
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => break,
+            };
+            match high.take() {
+                Some(value) => bytes.push(value << 4 | digit),
+                None => high = Some(digit),
+            }
+        }
+        if high.is_some() {
+            return Err("chrome hex chunk has an odd nibble".to_string());
+        }
+    }
+    if !found {
+        return Err("trace: no CHROME_HEX chunks".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "trace: Chrome JSON is not UTF-8".to_string())
+}
+
+/// Extract the text between two marker lines.
+fn extract_between<'a>(text: &'a str, begin: &str, end: &str) -> Option<&'a str> {
+    let start = text.find(begin)? + begin.len();
+    let rest = &text[start..];
+    let end_index = rest.find(end)?;
+    Some(rest[..end_index].trim())
+}
+
+/// A deliberately small schema check for the Chrome trace document.
+///
+/// The strict parser lives in `centaur-trace`'s unit tests. This host-side
+/// check proves the bytes that actually crossed the kernel/user boundary have
+/// the shape Perfetto needs: balanced JSON, a `traceEvents` array, and the
+/// required fields on every instant event.
+fn validate_chrome_json(text: &str) -> Result<usize, String> {
+    let text = text.trim();
+    if !text.starts_with('{') || !text.ends_with('}') {
+        return Err("chrome JSON is not a single object".to_string());
+    }
+    let mut depth = 0i64;
+    let mut in_string = false;
+    let mut escaped = false;
+    for byte in text.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err("chrome JSON closes before it opens".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || in_string {
+        return Err("chrome JSON is unbalanced".to_string());
+    }
+    if !text.contains("\"traceEvents\":[") {
+        return Err("chrome JSON has no traceEvents array".to_string());
+    }
+    let events = text.matches("\"ph\":\"i\"").count();
+    if events == 0 {
+        return Err("chrome JSON has no instant events".to_string());
+    }
+    for (needle, label) in [
+        ("\"cat\":\"hoofprint\"", "cat"),
+        ("\"s\":\"t\"", "scope"),
+        ("\"pid\":0", "pid"),
+        ("\"args\":{\"a\":", "args"),
+        ("\"traceEvents\":[", "traceEvents"),
+    ] {
+        let count = text.matches(needle).count();
+        let expected = if label == "traceEvents" { 1 } else { events };
+        if count != expected {
+            return Err(format!(
+                "chrome JSON field {label}: expected {expected}, found {count}"
+            ));
+        }
+    }
+    if !text.contains("\"ts\":") || !text.contains("\"tid\":") {
+        return Err("chrome JSON lacks ts/tid".to_string());
+    }
+    Ok(events)
+}
+
+/// Boot once into a panic with tracing on, then reboot the same disk and read
+/// the crash record through the `crashlog` tool.
+fn crash_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-crash.img");
+    let _ = fs::remove_file(&disk);
+    mkdisk(&[
+        "--path".to_string(),
+        disk.display().to_string(),
+        "--size-mb".to_string(),
+        "16".to_string(),
+    ])?;
+    let extra = vec![
+        "-drive".to_string(),
+        format!("if=none,id=crash0,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "virtio-blk-pci,drive=crash0".to_string(),
+    ];
+    run_qtest_full(
+        "crash-boot1",
+        &["qtest-crash"],
+        &[
+            "QTEST: centaurfs mounted",
+            "QTEST: crash panic",
+            "HOOFPRINT: last events (flight recorder)",
+            "PANIC: qtest crash panic",
+        ],
+        35,
+        None,
+        &extra,
+        true,
+        None,
+        180,
+    )?;
+    run_qtest_full(
+        "crash-boot2",
+        &[],
+        &[
+            "QTEST: centaurfs mounted",
+            "QTEST: crash record present",
+            "QTEST: crashlog process status=0",
+            "CHIRONCRASH",
+            "panic=qtest crash panic",
+            "name=panic",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &extra,
+        true,
+        None,
+        180,
+    )?;
+    Ok(())
+}
+
+/// Boot with Hoofprint on for the whole boot and print the event-count top ten.
+fn bootprofile_case() -> Result<(), String> {
+    run_qtest_case(
+        "bootprofile",
+        &["qtest-bootprofile"],
+        &["BOOTPROFILE: hoofprint top events", "BOOTPROFILE: done"],
+        63,
+    )
+}
+
 /// Parse `--case <name>` from the qtest argument list.
 fn parse_case(args: &[String]) -> Result<String, String> {
     let mut index = 0;
@@ -1893,14 +2121,27 @@ fn mkdisk(args: &[String]) -> Result<(), String> {
     }
     step("build userland (release)");
     userland("build", &["--release"])?;
+    userland_package("centaur-utils", "build", &["--release"])?;
     let init_elf = root()
         .join("target/x86_64-centaur-user/release")
         .join(INIT_BIN);
     let init_bytes = fs::read(&init_elf).map_err(|e| format!("read init: {e}"))?;
+    let crashlog_elf = root()
+        .join("target/x86_64-centaur-user/release")
+        .join("crashlog");
+    let crashlog_bytes = fs::read(&crashlog_elf).map_err(|e| format!("read crashlog: {e}"))?;
+    let bench_elf = root()
+        .join("target/x86_64-centaur-user/release")
+        .join("bench");
+    let bench_bytes = fs::read(&bench_elf).map_err(|e| format!("read bench: {e}"))?;
 
     step("mkfs-centaurfs");
-    let device =
-        centaur_fs::mem::MemDevice::from_bytes(vec![0u8; megabytes as usize * 1024 * 1024], 512);
+    // Reserve a tail outside the filesystem for the crash record. The kernel
+    // only persists a panic when it can prove this gap exists.
+    let total_bytes = megabytes as usize * 1024 * 1024;
+    let reserved = 64 * 1024;
+    let usable_bytes = total_bytes.saturating_sub(reserved);
+    let device = centaur_fs::mem::MemDevice::from_bytes(vec![0u8; usable_bytes], 512);
     let mut filesystem =
         centaur_fs::FileSystem::format(device.clone()).map_err(|e| format!("format: {e}"))?;
     let bin = filesystem
@@ -1927,16 +2168,49 @@ fn mkdisk(args: &[String]) -> Result<(), String> {
     filesystem
         .write(persist, 0, b"original\n")
         .map_err(|e| format!("write persist: {e}"))?;
+    let crashlog = filesystem
+        .create(bin, "crashlog", centaur_fs::FileType::File)
+        .map_err(|e| format!("create crashlog: {e}"))?;
+    filesystem
+        .write(crashlog, 0, &crashlog_bytes)
+        .map_err(|e| format!("write crashlog: {e}"))?;
+    let crash_marker = filesystem
+        .create(etc, "crashlog", centaur_fs::FileType::File)
+        .map_err(|e| format!("create crash marker: {e}"))?;
+    filesystem
+        .write(crash_marker, 0, b"1\n")
+        .map_err(|e| format!("write crash marker: {e}"))?;
+    let bench = filesystem
+        .create(bin, "bench", centaur_fs::FileType::File)
+        .map_err(|e| format!("create bench: {e}"))?;
+    filesystem
+        .write(bench, 0, &bench_bytes)
+        .map_err(|e| format!("write bench: {e}"))?;
+    let bench_marker = filesystem
+        .create(etc, "bench", centaur_fs::FileType::File)
+        .map_err(|e| format!("create bench marker: {e}"))?;
+    filesystem
+        .write(bench_marker, 0, b"1\n")
+        .map_err(|e| format!("write bench marker: {e}"))?;
     filesystem.fsync().map_err(|e| format!("fsync: {e}"))?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create disk dir: {e}"))?;
     }
     fs::write(&path, device.image()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    // Pad to the full image size so the reserved crash tail exists on the
+    // block device even though CentaurFS does not own it.
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    file.set_len(total_bytes as u64)
+        .map_err(|e| format!("size {}: {e}", path.display()))?;
     println!(
-        "centaurfs image {} ({} MiB, init {} bytes)",
+        "centaurfs image {} ({} MiB, init {} bytes, crash tail {} KiB)",
         path.display(),
         megabytes,
-        init_bytes.len()
+        init_bytes.len(),
+        reserved / 1024
     );
     Ok(())
 }
@@ -1963,6 +2237,382 @@ fn create_disk(path: &Path, megabytes: u64) -> Result<(), String> {
             .map_err(|e| format!("size disk image: {e}"))?;
     }
     Ok(())
+}
+
+/// `bench [--runs N] [--update-docs]` — boot benchmarks, aggregate, and emit
+/// JSON plus markdown.
+fn bench(args: &[String]) -> Result<(), String> {
+    let mut runs = 3usize;
+    let mut update_docs = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--runs" => {
+                index += 1;
+                runs = args
+                    .get(index)
+                    .and_then(|value| value.parse().ok())
+                    .filter(|value| *value > 0)
+                    .ok_or("--runs requires a positive number")?;
+            }
+            "--update-docs" => update_docs = true,
+            other => return Err(format!("unknown `bench` flag: {other}")),
+        }
+        index += 1;
+    }
+
+    let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut host_boot_ms: Vec<f64> = Vec::new();
+    let mut kvm = Path::new("/dev/kvm").exists();
+    if kvm {
+        step("bench kvm probe");
+        let (_, output) = run_bench_vm("kvm-probe", &["qtest-bench"], &[], true, true)?;
+        if !output.contains("BENCH: done") {
+            step("bench kvm probe failed; continuing on TCG");
+            kvm = false;
+        }
+    }
+
+    // Privileged measurements: demand-zero faults and the exact trace branch.
+    for run in 0..runs {
+        step(&format!("bench kernel run {}/{}", run + 1, runs));
+        let (_, output) = run_bench_vm(&format!("kernel-{run}"), &["qtest-bench"], &[], true, kvm)?;
+        collect_bench(&output, &mut samples);
+    }
+
+    // In-kernel TCP loopback (10 MiB, checksummed, no NIC).
+    for run in 0..runs {
+        step(&format!("bench tcp run {}/{}", run + 1, runs));
+        let (_, output) = run_bench_vm(&format!("tcp-{run}"), &["qtest-net-tcp"], &[], true, kvm)?;
+        collect_bench(&output, &mut samples);
+    }
+
+    // CFS sequential/random I/O on both block drivers.
+    for device in ["virtio", "nvme"] {
+        let disk = root().join(format!("target/bench-{device}.img"));
+        let _ = fs::remove_file(&disk);
+        mkdisk(&[
+            "--path".to_string(),
+            disk.display().to_string(),
+            "--size-mb".to_string(),
+            "16".to_string(),
+        ])?;
+        let (extra, _) = match device {
+            "nvme" => (
+                vec![
+                    "-drive".to_string(),
+                    format!("if=none,id=bench0,format=raw,file={}", disk.display()),
+                    "-device".to_string(),
+                    "nvme,drive=bench0,serial=centaurbench".to_string(),
+                ],
+                (),
+            ),
+            _ => (
+                vec![
+                    "-drive".to_string(),
+                    format!("if=none,id=bench0,format=raw,file={}", disk.display()),
+                    "-device".to_string(),
+                    "virtio-blk-pci,drive=bench0".to_string(),
+                ],
+                (),
+            ),
+        };
+        BENCH_ISO.store(true, Ordering::Relaxed);
+        for run in 0..runs {
+            step(&format!("bench cfs-{device} run {}/{}", run + 1, runs));
+            let (elapsed, output) =
+                run_bench_vm(&format!("cfs-{device}-{run}"), &[], &extra, true, kvm)?;
+            collect_bench_device(&output, device, &mut samples);
+            host_boot_ms.push(elapsed.as_secs_f64() * 1_000.0);
+        }
+        BENCH_ISO.store(false, Ordering::Relaxed);
+    }
+
+    let qemu = command_version("qemu-system-x86_64", &["--version"]);
+    let cpu_model = host_cpu_model();
+    let json = render_bench_json(&samples, &host_boot_ms, runs, kvm, &cpu_model, &qemu);
+    let markdown = render_bench_markdown(&samples, &host_boot_ms, runs, kvm, &cpu_model, &qemu);
+    let json_path = root().join("target/bench.json");
+    let md_path = root().join("docs/benchmarks.md");
+    fs::write(&json_path, &json).map_err(|e| format!("write bench JSON: {e}"))?;
+    if update_docs {
+        fs::write(&md_path, &markdown).map_err(|e| format!("write docs/benchmarks.md: {e}"))?;
+        let book = root().join("docs/src/benchmarks.md");
+        fs::write(&book, &markdown).map_err(|e| format!("write docs/src/benchmarks.md: {e}"))?;
+    }
+    fs::write(root().join("target/bench.md"), &markdown)
+        .map_err(|e| format!("write bench markdown: {e}"))?;
+    print!("{markdown}");
+    println!("bench JSON: {}", json_path.display());
+    Ok(())
+}
+
+/// Run one benchmark QEMU boot, returning elapsed host time and serial output.
+fn run_bench_vm(
+    name: &str,
+    features: &[&str],
+    extra_args: &[String],
+    debug_exit: bool,
+    kvm: bool,
+) -> Result<(Duration, String), String> {
+    iso(&feature_args(features))?;
+    let config = RunConfig {
+        bios: false,
+        headless: true,
+        gdb: false,
+        smp: 1,
+        kvm,
+        cpu: None,
+    };
+    let mut cmd = qemu_command(&config, None)?;
+    if debug_exit {
+        cmd.arg("-device")
+            .arg("isa-debug-exit,iobase=0xf4,iosize=0x04");
+    }
+    for argument in extra_args {
+        cmd.arg(argument);
+    }
+    let log_dir = root().join("target");
+    fs::create_dir_all(&log_dir).map_err(|e| format!("create target dir: {e}"))?;
+    let log = log_dir.join(format!("bench-{name}.log"));
+    let log_file = fs::File::create(&log).map_err(|e| format!("create bench log: {e}"))?;
+    let start = Instant::now();
+    let mut child = cmd
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::inherit())
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn QEMU: {e}"))?;
+    let deadline = start + Duration::from_secs(300);
+    loop {
+        match child.try_wait().map_err(|e| format!("wait QEMU: {e}"))? {
+            Some(_) => break,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("bench '{name}' timed out"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let elapsed = start.elapsed();
+    let output = fs::read_to_string(&log).map_err(|e| format!("read bench log: {e}"))?;
+    Ok((elapsed, output))
+}
+
+/// Collect every `BENCH: key=value` line from `output`.
+fn collect_bench(output: &str, samples: &mut BTreeMap<String, Vec<f64>>) {
+    for line in output.lines() {
+        let Some(rest) = line.find("BENCH: ").map(|index| &line[index + 7..]) else {
+            continue;
+        };
+        let rest = rest.trim();
+        let Some((key, value)) = rest.split_once('=') else {
+            continue;
+        };
+        let value = value.split_whitespace().next().unwrap_or("");
+        if let Ok(value) = value.parse::<f64>() {
+            samples
+                .entry(key.trim().to_string())
+                .or_default()
+                .push(value);
+        }
+    }
+}
+
+/// Collect `BENCH:` lines from a CFS run, prefixing file metrics with the
+/// driver so virtio-blk and NVMe results do not merge.
+fn collect_bench_device(output: &str, device: &str, samples: &mut BTreeMap<String, Vec<f64>>) {
+    let mut local = BTreeMap::new();
+    collect_bench(output, &mut local);
+    for (key, values) in local {
+        let key = match key.strip_prefix("cfs_") {
+            Some(rest) => format!("cfs_{device}_{rest}"),
+            None => key,
+        };
+        samples.entry(key).or_default().extend(values);
+    }
+}
+
+/// Median of a sample set.
+fn median(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let middle = sorted.len() / 2;
+    if sorted.len() % 2 == 0 {
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+    } else {
+        sorted[middle]
+    }
+}
+
+/// Nearest-rank 99th percentile.
+fn p99(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = ((sorted.len() as f64) * 0.99).ceil() as usize;
+    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+/// Unit inferred from a metric name.
+fn bench_unit(key: &str) -> &'static str {
+    if key.ends_with("_ns") {
+        "ns"
+    } else if key.ends_with("_ms") {
+        "ms"
+    } else if key.ends_with("_mbps") {
+        "MiB/s"
+    } else if key.ends_with("_iops") {
+        "ops/s"
+    } else if key.ends_with("_hz") {
+        "Hz"
+    } else if key.contains("cycles") {
+        "cycles"
+    } else {
+        "value"
+    }
+}
+
+/// Build the machine-readable result document.
+fn render_bench_json(
+    samples: &BTreeMap<String, Vec<f64>>,
+    host_boot_ms: &[f64],
+    runs: usize,
+    kvm: bool,
+    cpu_model: &str,
+    qemu: &str,
+) -> String {
+    let mut text = String::from("{\n  \"methodology\": {");
+    text.push_str(&format!(
+        "\"runs\": {}, \"kvm\": {}, \"cpu_model\": \"{}\", \"qemu\": \"{}\"",
+        runs,
+        kvm,
+        escape_json(cpu_model),
+        escape_json(qemu)
+    ));
+    text.push_str("},\n  \"results\": {\n");
+    let mut first = true;
+    if !host_boot_ms.is_empty() {
+        text.push_str(&format!(
+            "    \"host_boot_ms\": {{\"median\": {:.3}, \"p99\": {:.3}, \"unit\": \"ms\"}}",
+            median(host_boot_ms),
+            p99(host_boot_ms)
+        ));
+        first = false;
+    }
+    for (key, values) in samples {
+        if !first {
+            text.push_str(",\n");
+        }
+        first = false;
+        text.push_str(&format!(
+            "    \"{}\": {{\"median\": {:.3}, \"p99\": {:.3}, \"unit\": \"{}\", \"samples\": [{}]}}",
+            escape_json(key),
+            median(values),
+            p99(values),
+            bench_unit(key),
+            values
+                .iter()
+                .map(|value| format!("{value:.3}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    text.push_str("\n  }\n}\n");
+    text
+}
+
+/// Build the human-readable report.
+fn render_bench_markdown(
+    samples: &BTreeMap<String, Vec<f64>>,
+    host_boot_ms: &[f64],
+    runs: usize,
+    kvm: bool,
+    cpu_model: &str,
+    qemu: &str,
+) -> String {
+    let date = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let mut text = String::from("# CentaurOS benchmarks\n\n");
+    text.push_str("Generated by `cargo xtask bench --update-docs`. Do not edit by hand.\n\n");
+    text.push_str("## Methodology\n\n");
+    text.push_str(&format!(
+        "- Host CPU: {cpu_model}\n- QEMU: {qemu}\n- KVM: {}\n- Runs: {runs}\n- Statistic: median and nearest-rank p99 across runs\n- Boot: headless UEFI, one vCPU, `-M q35`, 512 MiB, `isa-debug-exit`\n- Wall time (Unix seconds): {date}\n\n",
+        if kvm { "on" } else { "off (TCG)" }
+    ));
+    text.push_str(
+        "The TSC is the in-guest clock; host boot time is measured from QEMU spawn to\n\
+         the benchmark process exiting. A TCG run is deliberately included when KVM is\n\
+         unavailable: compare trends only between runs with the same accelerator.\n\n",
+    );
+    text.push_str("## Results\n\n| Metric | Median | p99 | Unit |\n|---|---:|---:|---|\n");
+    if !host_boot_ms.is_empty() {
+        text.push_str(&format!(
+            "| host_boot_ms | {:.3} | {:.3} | ms |\n",
+            median(host_boot_ms),
+            p99(host_boot_ms)
+        ));
+    }
+    for (key, values) in samples {
+        text.push_str(&format!(
+            "| {key} | {:.3} | {:.3} | {} |\n",
+            median(values),
+            p99(values),
+            bench_unit(key)
+        ));
+    }
+    text.push_str(
+        "\n## Notes\n\n\
+         - `page_fault_ns` is the demand-zero path in a throwaway user address space.\n\
+         - `trace_disabled_cycles_per_call` is the macro's single load and branch;\n\
+           `trace_enabled_cycles_per_call` includes `RDTSC`, the CPU index lookup, and\n\
+           the ring append.\n\
+         - `cfs_*` metrics are measured through the capability VFS on the mounted root;\n\
+           the same tool runs on virtio-blk and NVMe images.\n\
+         - `tcp_loopback_mbps` is the in-kernel 10 MiB loopback, not a NIC.\n\
+         \n## Boot optimization log\n\n\
+         - 2026-11-29: the exhaustive 10 000-iteration allocator stress moved from\n\
+           ordinary boots to the `qtest-stress`/`qtest-soak` gates; ordinary boots run\n\
+           1 000 iterations. Measured `boot_to_init_ns` fell from ~10.75 s to ~1.74 s on\n\
+           the same TCG configuration.\n",
+    );
+    text
+}
+
+fn escape_json(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn command_version(program: &str, args: &[&str]) -> String {
+    Command::new(program)
+        .args(args)
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn host_cpu_model() -> String {
+    fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|line| line.starts_with("model name"))
+                .and_then(|line| line.split_once(':'))
+                .map(|(_, value)| value.trim().to_string())
+        })
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// `symbolize [--debug|--release] [--elf PATH] <addr>...` — resolve return

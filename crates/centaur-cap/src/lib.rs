@@ -55,6 +55,8 @@ bitflags! {
         const BIND = 1 << 12;
         /// Listen on a socket.
         const LISTEN = 1 << 13;
+        /// Control and read Hoofprint trace buffers.
+        const TRACE = 1 << 14;
     }
 }
 

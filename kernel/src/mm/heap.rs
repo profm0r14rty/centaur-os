@@ -18,10 +18,12 @@ use centaur_mm::heap::{class_for, Heap, HeapBackend, HeapStats, CLASS_SIZES};
 use centaur_mm::paging::Permissions;
 use centaur_mm::{VirtAddr, PAGE_SIZE};
 
+use crate::hoofprint::trace;
 use crate::mm::{frame, paging};
 use crate::percpu::MAX_CPUS;
 use crate::sync::SyncUnsafeCell;
 use crate::{cpu, percpu};
+use centaur_trace::events;
 
 /// Backend that maps heap pages on demand.
 struct KernelBackend {
@@ -318,6 +320,7 @@ fn alloc(layout: Layout) -> *mut u8 {
     let magazine = unsafe { &mut *MAGAZINES[cpu][class].get() };
     if let Some(pointer) = magazine.pop() {
         cpu::write_flags(flags);
+        trace!(events::SLAB_ALLOC, class, pointer as usize, 0);
         return pointer;
     }
 
@@ -344,6 +347,7 @@ fn alloc(layout: Layout) -> *mut u8 {
         let _ = magazine.push(pointer);
     }
     cpu::write_flags(flags);
+    trace!(events::SLAB_ALLOC, class, result as usize, filled);
     result
 }
 
@@ -375,6 +379,7 @@ fn dealloc(pointer: *mut u8, layout: Layout) {
     let magazine = unsafe { &mut *MAGAZINES[cpu][class].get() };
     if magazine.push(pointer) {
         cpu::write_flags(flags);
+        trace!(events::SLAB_FREE, class, pointer as usize, 0);
         return;
     }
 
@@ -395,6 +400,7 @@ fn dealloc(pointer: *mut u8, layout: Layout) {
         }
     }
     cpu::write_flags(flags);
+    trace!(events::SLAB_FREE, class, pointer as usize, drained);
 }
 
 fn dealloc_global(pointer: *mut u8, layout: Layout) {

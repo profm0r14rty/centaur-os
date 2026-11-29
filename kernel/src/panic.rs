@@ -13,7 +13,8 @@ use core::fmt::Write as _;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{console, cpu, serial};
+use crate::{console, cpu, hoofprint, serial};
+use centaur_trace::events;
 
 /// Set on the first panic; a second panic halts without printing.
 static PANICKING: AtomicBool = AtomicBool::new(false);
@@ -51,6 +52,14 @@ fn panic(info: &PanicInfo) -> ! {
     emit(format_args!("BACKTRACE:\n"));
     backtrace();
 
+    // Flight recorder: always add a panic marker, then dump the newest records
+    // per CPU. Nothing here allocates or takes a lock; the console writer falls
+    // back to raw serial if the console lock is unavailable.
+    hoofprint::record_now(events::PANIC, [1, 0, 0]);
+    let mut writer = PanicWriter;
+    let _ = hoofprint::dump_panic(&mut writer, 64);
+    crate::crash::capture(info);
+
     cpu::disable_interrupts();
     cpu::isa_debug_exit(cpu::QTEST_PANIC);
     cpu::halt_loop();
@@ -62,6 +71,16 @@ fn emit(args: fmt::Arguments<'_>) {
     if !console::panic_write(args) {
         let mut port = serial::SerialPort::com1();
         let _ = port.write_fmt(args);
+    }
+}
+
+/// A `fmt::Write` that funnels each fragment through [`emit`].
+struct PanicWriter;
+
+impl fmt::Write for PanicWriter {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        emit(format_args!("{text}"));
+        Ok(())
     }
 }
 

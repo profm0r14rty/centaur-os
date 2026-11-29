@@ -43,7 +43,9 @@ use centaur_sched::{
     choose_cpu, pick_next, pick_victim, should_nudge, slice_for, Candidate, Class, CpuSet,
     RunQueue, TimerWheel,
 };
+use centaur_trace::events;
 
+use crate::hoofprint::trace;
 use crate::mm::stack::{self, Stack};
 use crate::sync::SyncUnsafeCell;
 use crate::thread::{self, Thread, ThreadState, WakeResult};
@@ -761,6 +763,10 @@ fn schedule() {
     // SAFETY: `next` is a live thread selected from the queue or the idle slot.
     let next_id = unsafe { (*next).id };
     LAST_ID[cpu as usize].store(next_id, Ordering::Relaxed);
+    // SAFETY: `current` and `next` are live threads; their ids and classes are
+    // stable while the scheduler holds this CPU with interrupts disabled.
+    let (current_id, class) = unsafe { ((*current).id, (*next).class as u32) };
+    trace!(events::CONTEXT_SWITCH, current_id, next_id, class);
 
     let current_cr3 = cpu::read_cr3() & !0xFFF;
     if current_cr3 != next_cr3 {

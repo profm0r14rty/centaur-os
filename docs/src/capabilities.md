@@ -28,6 +28,13 @@ A handle carries a [`Rights`] bitmask:
 | 5 | `WAIT` | Wait on the object |
 | 6 | `SIGNAL` | Signal the object |
 | 7 | `KILL` | Terminate the object's process or thread |
+| 8 | `CONNECT` | Connect a socket |
+| 9 | `ACCEPT` | Accept a connection |
+| 10 | `SEND` | Send on a socket |
+| 11 | `RECV` | Receive from a socket |
+| 12 | `BIND` | Bind a socket to a port |
+| 13 | `LISTEN` | Listen on a socket |
+| 14 | `TRACE` | Control and read Hoofprint traces and crash records |
 
 **Rights can only decrease.** `cap_dup` and `cap_restrict` both compute the
 intersection of the old rights with a mask, which can only clear bits. There

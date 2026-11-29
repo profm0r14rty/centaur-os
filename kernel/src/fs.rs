@@ -217,6 +217,11 @@ impl CfsFs {
         })
     }
 
+    /// Number of 4 KiB blocks owned by the filesystem.
+    fn block_count(&self) -> u64 {
+        self.state.lock().fs.block_count()
+    }
+
     fn snapshot_create(&self, name: &str) -> Result<u64, CfsError> {
         let mut state = self.state.lock();
         state.flush()?;
@@ -395,8 +400,12 @@ fn map_cfs_error(error: CfsError) -> FsError {
 pub fn init_from_cfs(device: &'static dyn BlockDevice) -> bool {
     match CfsFs::new(device) {
         Ok(fs) => {
+            let blocks = fs.block_count();
             *ROOT.lock() = Some(fs.node(centaur_fs::ROOT_INO));
             *CFS.lock() = Some(fs);
+            if crate::crash::configure(device, blocks) {
+                crate::kprintln!("QTEST: crash record present");
+            }
             crate::kprintln!("QTEST: centaurfs mounted");
             true
         }

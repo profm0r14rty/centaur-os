@@ -38,6 +38,16 @@ pub const KIND_RING: u32 = 7;
 pub const KIND_NET: u32 = 8;
 /// Object kind: a socket.
 pub const KIND_SOCKET: u32 = 9;
+/// Object kind: the right to control and read Hoofprint traces.
+pub const KIND_TRACE: u32 = 10;
+
+/// A marker object granting the tracing capability.
+///
+/// The authority is carried entirely by the handle's `Rights::TRACE` bit; the
+/// object exists so the capability can be transferred and audited like any
+/// other kernel object.
+#[derive(Debug)]
+pub struct TraceCap;
 
 /// A reference-counted kernel object behind a capability handle.
 #[derive(Clone)]
@@ -66,6 +76,9 @@ pub enum KernelObject {
     Net(Arc<NetCap>),
     /// One TCP socket.
     Socket(Arc<SocketEntry>),
+    /// The right to control and read Hoofprint traces.
+    #[allow(dead_code)] // the marker carries no data beyond its right
+    Trace(Arc<TraceCap>),
 }
 
 // SAFETY: each variant is an `Arc` whose pointee has a matching `unsafe impl`
@@ -88,6 +101,7 @@ impl KernelObject {
             KernelObject::Ring(_) => KIND_RING,
             KernelObject::Net(_) => KIND_NET,
             KernelObject::Socket(_) => KIND_SOCKET,
+            KernelObject::Trace(_) => KIND_TRACE,
         }
     }
 }

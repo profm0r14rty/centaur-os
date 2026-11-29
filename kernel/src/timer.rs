@@ -151,6 +151,11 @@ pub fn tick_hz() -> u32 {
     TICK_HZ.load(Ordering::Acquire)
 }
 
+/// The calibrated TSC frequency in hertz, or zero before calibration.
+pub fn tsc_hz() -> u64 {
+    TSC_HZ.load(Ordering::Acquire)
+}
+
 /// Return nanoseconds since boot, monotonically.
 pub fn now_ns() -> u64 {
     if !READY.load(Ordering::Acquire) {

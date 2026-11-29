@@ -19,7 +19,9 @@ use centaur_net::dns::{self, DnsCache};
 use centaur_net::ethernet::{self, ETHERTYPE_ARP, ETHERTYPE_IPV4};
 use centaur_net::ipv4::{self, RouteTable, PROTO_ICMP, PROTO_UDP};
 use centaur_net::{icmp, udp, Ipv4Addr, MacAddr, NetDevice, NetError};
+use centaur_trace::events;
 
+use crate::hoofprint::trace;
 use crate::sync::Mutex;
 use crate::timer;
 use crate::virtio_net;
@@ -182,6 +184,7 @@ fn transmit(
 ) -> Result<(), NetError> {
     let mut frame = [0u8; FRAME_BUFFER];
     let length = ethernet::build(&mut frame, destination, device.mac(), ethertype, payload)?;
+    trace!(events::NET_TX, length, ethertype, 0);
     device.transmit(&frame[..length])
 }
 
@@ -442,6 +445,8 @@ pub fn poll() -> bool {
         return false;
     };
     if length >= ethernet::HEADER_LEN {
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        trace!(events::NET_RX, length, ethertype, 0);
         dispatch(device, &frame[..length]);
         true
     } else {
@@ -459,6 +464,8 @@ pub fn poll_wait(timeout_ms: u64) -> bool {
         return false;
     };
     if length >= ethernet::HEADER_LEN {
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        trace!(events::NET_RX, length, ethertype, 0);
         dispatch(device, &frame[..length]);
         true
     } else {
@@ -956,6 +963,7 @@ pub fn run_tcp_qtest() {
     let mut fnv = 0xCBF2_9CE4_8422_2325u64;
     let mut tx = [0u8; 8192];
     let mut rx = [0u8; 8192];
+    let transfer_start = crate::cpu::rdtsc();
     while received < TOTAL {
         if client
             .next_deadline()
@@ -1066,6 +1074,18 @@ pub fn run_tcp_qtest() {
     }
 
     let client_stats = client.stats();
+    let transfer_cycles = crate::cpu::rdtsc().wrapping_sub(transfer_start).max(1);
+    let hz = timer::tsc_hz().max(1);
+    // bytes per second, then mebibytes per second.
+    let mbps = (received as u128).saturating_mul(u128::from(hz))
+        / u128::from(transfer_cycles)
+        / (1024 * 1024);
+    crate::kprintln!(
+        "BENCH: tcp_loopback_mbps={} bytes={} cycles={}",
+        mbps,
+        received,
+        transfer_cycles
+    );
     crate::kprintln!(
         "QTEST: tcp loopback ok bytes={} fnv={:#018x} checksums={} retransmits={} segments={} states={:?}/{:?}",
         received,

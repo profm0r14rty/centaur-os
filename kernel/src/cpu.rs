@@ -202,6 +202,12 @@ pub const QTEST_NET_TCP: u8 = 0x1B;
 /// Exit code: the KASLR address-report gate passed.
 #[cfg(feature = "qtest-kaslr")]
 pub const QTEST_KASLR: u8 = 0x1C;
+/// The benchmark build completed its privileged measurements.
+#[allow(dead_code)] // consumed by the qtest-bench build
+pub const QTEST_BENCH: u8 = 0x1E;
+/// The boot profiler printed its Hoofprint event counts.
+#[allow(dead_code)] // consumed by the qtest-bootprofile build
+pub const QTEST_BOOTPROFILE: u8 = 0x1F;
 
 /// Exit code: the kernel-hardening negative gate passed.
 #[cfg(feature = "qtest-negative")]

@@ -22,11 +22,13 @@ extern crate alloc;
 
 mod acpi;
 mod apic;
+mod bench;
 mod block;
 mod cap;
 mod channel;
 mod console;
 mod cpu;
+mod crash;
 mod dma;
 mod extable;
 mod fb;
@@ -34,6 +36,7 @@ mod features;
 mod fs;
 mod futex;
 mod gdt;
+mod hoofprint;
 mod idt;
 mod input;
 mod kobject;
@@ -440,7 +443,8 @@ extern "C" fn kmain_after_switch() -> ! {
         feature = "qtest-net-arp",
         feature = "qtest-net-stack",
         feature = "qtest-net-tcp",
-        feature = "qtest-negative"
+        feature = "qtest-negative",
+        feature = "qtest-bench"
     )))]
     {
         let fadt = acpi.as_ref().and_then(|acpi| acpi.fadt.as_ref());
@@ -468,6 +472,9 @@ extern "C" fn kmain_after_switch() -> ! {
             .response()
             .map(|response| response.cmdline())
             .unwrap_or("");
+        if hoofprint::init(cmdline) {
+            info!(target: "hoofprint", "tracing enabled from the kernel command line");
+        }
         if let Some(device_name) = cmdline_value(cmdline, "root") {
             match block::by_name(device_name) {
                 Some(device) => {
@@ -477,6 +484,17 @@ extern "C" fn kmain_after_switch() -> ! {
                     }
                 }
                 None => warn!(target: "cfs", "unknown root device '{}'", device_name),
+            }
+            // A benchmark image can be attached over NVMe while the generic
+            // boot configuration still says `root=virtio`. Try the other
+            // supported driver rather than silently falling back to tmpfs.
+            if !disk_root && matches!(device_name, "virtio" | "virtio-blk" | "disk") {
+                if let Some(device) = block::by_name("nvme") {
+                    disk_root = fs::init_from_cfs(device);
+                    if disk_root {
+                        crate::kprintln!("QTEST: root fell back to nvme");
+                    }
+                }
             }
         }
         if disk_root {
@@ -491,7 +509,17 @@ extern "C" fn kmain_after_switch() -> ! {
         if !disk_root && !mount_initramfs() {
             warn!(target: "boot", "could not mount the initramfs");
         }
-        if !mm::heap::stress_test(10_000) {
+        // The full 10 000-iteration allocator stress is a test workload, not a
+        // boot requirement. Keep a smoke run on ordinary boots and reserve the
+        // exhaustive run for the stress/soak gates; this removes the single
+        // largest measured boot cost without weakening test coverage.
+        let heap_stress_iterations = if cfg!(any(feature = "qtest-stress", feature = "qtest-soak"))
+        {
+            10_000
+        } else {
+            1_000
+        };
+        if !mm::heap::stress_test(heap_stress_iterations) {
             warn!(target: "heap", "heap stress test failed");
         }
         if !user_memory_self_test() {
@@ -658,6 +686,31 @@ extern "C" fn kmain_after_switch() -> ! {
         cpu::halt_loop();
     }
 
+    #[cfg(feature = "qtest-bench")]
+    {
+        bench::run();
+    }
+
+    #[cfg(feature = "qtest-bootprofile")]
+    {
+        crate::kprintln!("BOOTPROFILE: hoofprint top events");
+        let counts = hoofprint::top_counts::<10>();
+        for (id, count) in counts {
+            if count == 0 {
+                continue;
+            }
+            crate::kprintln!(
+                "BOOTPROFILE: id={} name={} count={}",
+                id,
+                hoofprint::name_of(id),
+                count
+            );
+        }
+        crate::kprintln!("BOOTPROFILE: done");
+        cpu::isa_debug_exit(cpu::QTEST_BOOTPROFILE);
+        cpu::halt_loop();
+    }
+
     #[cfg(feature = "qtest-stack-overflow")]
     {
         crate::mm::stack::trigger_overflow();
@@ -686,6 +739,15 @@ extern "C" fn kmain_after_switch() -> ! {
         panic!("qtest panic-expected");
     }
 
+    #[cfg(feature = "qtest-crash")]
+    {
+        crate::hoofprint::enable();
+        crate::hoofprint::record_now(centaur_trace::events::SYSCALL_ENTER, [0x5154, 0, 0]);
+        let _ = fs::flush();
+        crate::kprintln!("QTEST: crash panic");
+        panic!("qtest crash panic");
+    }
+
     #[cfg(not(any(
         feature = "qtest-panic",
         feature = "qtest-double-fault",
@@ -695,7 +757,8 @@ extern "C" fn kmain_after_switch() -> ! {
         feature = "qtest-net-arp",
         feature = "qtest-net-stack",
         feature = "qtest-net-tcp",
-        feature = "qtest-negative"
+        feature = "qtest-negative",
+        feature = "qtest-crash"
     )))]
     {
         // Kernel self-tests are finished; start userland now so its threads do
@@ -713,6 +776,7 @@ extern "C" fn kmain_after_switch() -> ! {
         if process::process_count() == 0 {
             process::reset_next_pid();
         }
+        crate::kprintln!("BENCH: boot_to_init_ns={}", time::now_ns());
         init_started = spawn_init_from_root();
         if !init_started {
             warn!(target: "boot", "no usable /bin/init on the root filesystem");

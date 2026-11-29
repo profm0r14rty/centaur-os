@@ -87,6 +87,9 @@ they are listed separately and included in the total.
 | `centaur-term` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-time` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-time::rtc` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-trace` | 4 | 4 | 1 | 1 | 0 | 5 |
+| `centaur-trace::chrome` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-trace::events` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-vfs` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-vfs::cpio` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-vfs::tmpfs` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -102,7 +105,7 @@ they are listed separately and included in the total.
 | `centaurlib::ring` | 3 | 3 | 0 | 0 | 0 | 3 |
 | `centaurlib::rt` | 0 | 0 | 1 | 1 | 0 | 1 |
 | `centaurlib::sync` | 2 | 2 | 2 | 2 | 0 | 4 |
-| `centaurlib::sys` | 66 | 66 | 0 | 0 | 2 | 68 |
+| `centaurlib::sys` | 74 | 74 | 0 | 0 | 2 | 76 |
 | `centaurlib::thread` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fuzz::cfs_mount` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fuzz::elf_parse` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -116,11 +119,13 @@ they are listed separately and included in the total.
 | `kernel` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::acpi` | 1 | 1 | 0 | 0 | 0 | 1 |
 | `kernel::apic` | 5 | 5 | 0 | 0 | 0 | 5 |
+| `kernel::bench` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::block` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::cap` | 4 | 4 | 0 | 0 | 0 | 4 |
 | `kernel::channel` | 9 | 9 | 0 | 0 | 3 | 12 |
 | `kernel::console` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::cpu` | 35 | 35 | 0 | 0 | 2 | 37 |
+| `kernel::crash` | 5 | 5 | 0 | 0 | 0 | 5 |
 | `kernel::dma` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::extable` | 3 | 3 | 0 | 0 | 0 | 3 |
 | `kernel::fb` | 4 | 4 | 0 | 0 | 0 | 4 |
@@ -128,6 +133,7 @@ they are listed separately and included in the total.
 | `kernel::fs` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::futex` | 1 | 1 | 0 | 0 | 0 | 1 |
 | `kernel::gdt` | 4 | 4 | 0 | 0 | 0 | 4 |
+| `kernel::hoofprint` | 1 | 1 | 0 | 0 | 0 | 1 |
 | `kernel::idt` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::input` | 1 | 1 | 0 | 0 | 0 | 1 |
 | `kernel::kobject` | 0 | 0 | 2 | 2 | 0 | 2 |
@@ -154,7 +160,7 @@ they are listed separately and included in the total.
 | `kernel::rand` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::ring` | 21 | 21 | 0 | 0 | 1 | 22 |
 | `kernel::rtc` | 0 | 0 | 0 | 0 | 0 | 0 |
-| `kernel::sched` | 39 | 39 | 1 | 1 | 0 | 40 |
+| `kernel::sched` | 40 | 40 | 1 | 1 | 0 | 41 |
 | `kernel::serial` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::signal` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::smp` | 5 | 5 | 0 | 0 | 1 | 6 |
@@ -162,7 +168,7 @@ they are listed separately and included in the total.
 | `kernel::stackprot` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::stress` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::sync` | 4 | 4 | 5 | 5 | 0 | 9 |
-| `kernel::syscall` | 29 | 29 | 0 | 0 | 0 | 29 |
+| `kernel::syscall` | 33 | 33 | 0 | 0 | 0 | 33 |
 | `kernel::thread` | 5 | 5 | 2 | 2 | 3 | 10 |
 | `kernel::time` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::timer` | 2 | 2 | 0 | 0 | 0 | 2 |
@@ -173,6 +179,8 @@ they are listed separately and included in the total.
 | `kernel::vmo` | 2 | 2 | 2 | 2 | 0 | 4 |
 | `kernel::wait_many` | 2 | 2 | 0 | 0 | 1 | 3 |
 | `tools` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::bench_cmds` | 4 | 4 | 0 | 0 | 0 | 4 |
+| `tools::bin::bench` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::captest` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::cat` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::centaurfetch` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -180,6 +188,7 @@ they are listed separately and included in the total.
 | `tools::bin::clear` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::cp` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::crasher` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::bin::crashlog` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::date` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::echo` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::ed` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -201,11 +210,14 @@ they are listed separately and included in the total.
 | `tools::bin::snapshot` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::stat` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::sysfuzz` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::bin::trace` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::uname` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::uptime` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::crash_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::keys` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::net_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::shell` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::trace_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::util` | 0 | 0 | 0 | 0 | 0 | 0 |
-| **total** | **428** | **428** | **36** | **36** | **45** | **509** |
+| **total** | **455** | **455** | **37** | **37** | **45** | **537** |

@@ -16,6 +16,8 @@
 - [Networking](./networking.md)
 - [Filesystems](./filesystems.md)
 - [CentaurFS](./centaurfs.md)
+- [Hoofprint tracing and flight recording](./tracing.md)
+- [Benchmarks](./benchmarks.md)
 - [Userland and the shell](./userland.md)
 - [Manifest and policy reference](./manifests.md)
 - [Tutorial: your first CentaurOS app](./app-tutorial.md)

@@ -22,6 +22,7 @@ use centaur_virtio::{
 };
 
 use crate::dma::DmaBuffer;
+use crate::hoofprint::trace;
 use crate::mmio;
 use crate::pci::{self, MsiKind};
 use crate::sync::{Mutex, WaitQueue};
@@ -324,6 +325,12 @@ impl BlockDevice for VirtioBlockDevice {
     }
 
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        trace!(
+            centaur_trace::events::DISK_READ,
+            lba as u32,
+            (buf.len() / SECTOR_SIZE) as u32,
+            0
+        );
         let mut guard = INSTANCE.lock();
         let device = guard.as_mut().ok_or(BlockError::NotReady)?;
         let blocks = checked_range(lba, buf.len(), SECTOR_SIZE, device.capacity_sectors)?;
@@ -343,6 +350,12 @@ impl BlockDevice for VirtioBlockDevice {
     }
 
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+        trace!(
+            centaur_trace::events::DISK_WRITE,
+            lba as u32,
+            (buf.len() / SECTOR_SIZE) as u32,
+            0
+        );
         let mut guard = INSTANCE.lock();
         let device = guard.as_mut().ok_or(BlockError::NotReady)?;
         let blocks = checked_range(lba, buf.len(), SECTOR_SIZE, device.capacity_sectors)?;

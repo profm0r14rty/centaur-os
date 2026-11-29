@@ -24,8 +24,10 @@ use centaur_log::info;
 use centaur_mm::paging::Permissions;
 use centaur_mm::{VirtAddr, VmaKind, PAGE_SIZE};
 use centaur_ring::layout::RingLayout;
+use centaur_trace::events;
 use centaur_vfs::{FileHandle, SeekFrom};
 
+use crate::hoofprint::trace;
 use crate::{
     cap, channel, console, cpu, fs, futex, input, mm, process, ring, sched, signal, socket, vmo,
 };
@@ -89,6 +91,8 @@ pub fn init() -> bool {
 /// the result in `frame.rax` (the signed `i64` convention from `centaur-abi`).
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
+    let number = frame.rax;
+    trace!(events::SYSCALL_ENTER, number, frame.rdi, frame.rsi);
     let result = match Syscall::from_u64(frame.rax) {
         Some(Syscall::DebugWrite) => debug_write(frame.rdi, frame.rsi),
         Some(Syscall::Exit) => process::exit_current(frame.rdi as i32),
@@ -269,9 +273,27 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         Some(Syscall::NetResolve) => {
             net_resolve(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
         }
+        Some(Syscall::TraceAcquire) => trace_acquire(cap::current_process()),
+        Some(Syscall::TraceCtl) => trace_ctl(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
+        Some(Syscall::CrashRead) => {
+            crash_read(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
         None => Err(Error::Enosys),
     };
-    frame.rax = encode(result);
+    let encoded = encode(result);
+    trace!(
+        events::SYSCALL_EXIT,
+        number,
+        encoded as u32,
+        (encoded >> 32) as u32
+    );
+    frame.rax = encoded;
 }
 
 /// Encode a syscall result into the signed `i64` return convention.
@@ -1488,6 +1510,131 @@ fn net_acquire(process: *mut process::Process) -> Result<u64, Error> {
             .insert(KernelObject::Net(Arc::new(NetCap)), rights)
     };
     Ok(handle.to_raw())
+}
+
+/// `trace_acquire`: create the tracing capability for PID 1.
+fn trace_acquire(process: *mut process::Process) -> Result<u64, Error> {
+    use alloc::sync::Arc;
+    use centaur_cap::Handle;
+
+    use crate::kobject::{KernelObject, TraceCap};
+
+    if process.is_null() {
+        return Err(Error::Eperm);
+    }
+    // SAFETY: the syscall runs on behalf of this live process.
+    if unsafe { (*process).pid } != 1 {
+        return Err(Error::Eperm);
+    }
+    // SAFETY: PID 1 owns the handle table being mutated.
+    let handle: Handle = unsafe {
+        (*process).handles.insert(
+            KernelObject::Trace(Arc::new(TraceCap)),
+            Rights::TRACE | Rights::DUP | Rights::TRANSFER,
+        )
+    };
+    Ok(handle.to_raw())
+}
+
+/// `trace_ctl(handle, op, buffer, length)`.
+///
+/// The handle must carry [`Rights::TRACE`]. Recording, clearing, and reading
+/// all go through the same capability so an unprivileged process cannot infer
+/// kernel activity from the trace rings.
+fn trace_ctl(
+    process: *mut process::Process,
+    handle_raw: u64,
+    op: u64,
+    buffer: u64,
+    length: u64,
+) -> Result<u64, Error> {
+    use centaur_abi::{
+        TraceEvent, TraceName, TRACE_OP_CLEAR, TRACE_OP_DUMP, TRACE_OP_INFO, TRACE_OP_NAMES,
+        TRACE_OP_OFF, TRACE_OP_ON,
+    };
+
+    let (object, rights) = resolve_object(process, handle_raw)?;
+    if !rights.contains(Rights::TRACE) || !matches!(object, crate::kobject::KernelObject::Trace(_))
+    {
+        return Err(Error::Eperm);
+    }
+
+    match u32::try_from(op).map_err(|_| Error::Einval)? {
+        TRACE_OP_ON => Ok(u64::from(crate::hoofprint::enable())),
+        TRACE_OP_OFF => Ok(u64::from(crate::hoofprint::disable())),
+        TRACE_OP_CLEAR => {
+            crate::hoofprint::clear();
+            Ok(0)
+        }
+        TRACE_OP_INFO => {
+            let info = crate::hoofprint::info();
+            let bytes = as_bytes(&info);
+            mm::usercopy::copy_to_user(buffer, bytes).map_err(|_| Error::Efault)?;
+            Ok(bytes.len() as u64)
+        }
+        TRACE_OP_DUMP => {
+            let capacity = usize::try_from(length / 32).map_err(|_| Error::Einval)?;
+            let capacity = capacity.min(crate::hoofprint::MAX_DUMP_EVENTS);
+            if capacity == 0 {
+                return Err(Error::Einval);
+            }
+            let mut events = alloc::vec![TraceEvent::default(); capacity];
+            let written = crate::hoofprint::dump_into(&mut events).ok_or(Error::Eoverflow)?;
+            let bytes = count_bytes(&events, written);
+            mm::usercopy::copy_to_user(buffer, bytes).map_err(|_| Error::Efault)?;
+            Ok(written as u64)
+        }
+        TRACE_OP_NAMES => {
+            let capacity = usize::try_from(length / 40).map_err(|_| Error::Einval)?;
+            let capacity = capacity.min(64);
+            if capacity == 0 {
+                return Err(Error::Einval);
+            }
+            let mut names = alloc::vec![TraceName::default(); capacity];
+            let total = crate::hoofprint::names_into(&mut names);
+            let written = total.min(capacity);
+            let count = written
+                .checked_mul(core::mem::size_of::<TraceName>())
+                .ok_or(Error::Einval)?;
+            // SAFETY: `names` is a live vector of `TraceName` and `count`
+            // covers at most its initialised elements.
+            let bytes = unsafe { core::slice::from_raw_parts(names.as_ptr().cast::<u8>(), count) };
+            mm::usercopy::copy_to_user(buffer, bytes).map_err(|_| Error::Efault)?;
+            Ok(total as u64)
+        }
+        _ => Err(Error::Einval),
+    }
+}
+
+/// The initialised prefix of a slice as bytes.
+fn count_bytes<T>(values: &[T], count: usize) -> &[u8] {
+    let length = count.min(values.len()) * core::mem::size_of::<T>();
+    // SAFETY: `length` covers only initialised elements of `values`.
+    unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), length) }
+}
+
+/// `crash_read(handle, buffer, length)`: copy the previous boot's crash record.
+fn crash_read(
+    process: *mut process::Process,
+    handle_raw: u64,
+    buffer: u64,
+    length: u64,
+) -> Result<u64, Error> {
+    let (object, rights) = resolve_object(process, handle_raw)?;
+    if !rights.contains(Rights::TRACE) || !matches!(object, crate::kobject::KernelObject::Trace(_))
+    {
+        return Err(Error::Eperm);
+    }
+    let capacity = usize::try_from(length)
+        .map_err(|_| Error::Einval)?
+        .min(crate::crash::CRASH_BYTES);
+    if capacity == 0 {
+        return Err(Error::Einval);
+    }
+    let mut record = alloc::vec![0u8; capacity];
+    let count = crate::crash::read_record(&mut record)?;
+    mm::usercopy::copy_to_user(buffer, &record[..count]).map_err(|_| Error::Efault)?;
+    Ok(count as u64)
 }
 
 fn socket_create(process: *mut process::Process, net: u64, kind: u64) -> Result<u64, Error> {

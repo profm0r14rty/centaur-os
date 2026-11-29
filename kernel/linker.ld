@@ -45,6 +45,15 @@ SECTIONS
         __rodata_end = .;
     } :rodata
 
+    /* Hoofprint event names. The kernel registers names by placing this section
+     * at compile time; the trace-control syscall enumerates the bounds. Keep it
+     * as its own output section so the linker exports the start/end symbols. */
+    .hoofprint : ALIGN(8) {
+        __hoofprint_start = .;
+        KEEP(*(.hoofprint))
+        __hoofprint_end = .;
+    } :rodata
+
     /* Position-independent relocation metadata. These sections have distinct
      * types in the ELF spec, so they cannot be folded into .rodata. Limine
      * reads them while its own mapping is still writable, before the kernel

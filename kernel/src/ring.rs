@@ -27,8 +27,10 @@ use centaur_ring::sqe::{
     OP_SOCKET_ACCEPT, OP_SOCKET_CONNECT, OP_SOCKET_RECV, OP_SOCKET_SEND, OP_TIMEOUT,
     OP_WAIT_SIGNAL, OP_WRITE,
 };
+use centaur_trace::events;
 use centaur_vfs::SeekFrom;
 
+use crate::hoofprint::trace;
 use crate::kobject::KernelObject;
 use crate::mm::{frame, usercopy};
 use crate::process::Process;
@@ -189,6 +191,7 @@ impl Ring {
         if min_complete > u64::from(to_submit) {
             return Err(Error::Einval);
         }
+        trace!(events::RING_SUBMIT, to_submit, min_complete, 0);
         let mut current = head;
         for _ in 0..to_submit {
             let bytes = self.copy_sqe(current)?;
@@ -205,6 +208,7 @@ impl Ring {
             };
             self.complete(cqe)?;
         }
+        trace!(events::RING_COMPLETE, to_submit, 0, 0);
         Ok(u64::from(to_submit))
     }
 

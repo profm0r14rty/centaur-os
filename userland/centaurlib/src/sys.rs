@@ -813,3 +813,119 @@ pub fn net_resolve(net: u64, name: &str) -> i64 {
         ) as i64
     }
 }
+
+/// Acquire the tracing capability (PID 1 only).
+pub fn trace_acquire() -> i64 {
+    // SAFETY: the syscall is safe to issue.
+    unsafe { syscall(Syscall::TraceAcquire.number(), [0; 6]) as i64 }
+}
+
+/// Enable tracing through the trace capability.
+pub fn trace_on(trace: u64) -> i64 {
+    // SAFETY: the kernel validates the handle.
+    unsafe {
+        syscall(
+            Syscall::TraceCtl.number(),
+            [trace, centaur_abi::TRACE_OP_ON as u64, 0, 0, 0, 0],
+        ) as i64
+    }
+}
+
+/// Disable tracing through the trace capability.
+pub fn trace_off(trace: u64) -> i64 {
+    // SAFETY: the kernel validates the handle.
+    unsafe {
+        syscall(
+            Syscall::TraceCtl.number(),
+            [trace, centaur_abi::TRACE_OP_OFF as u64, 0, 0, 0, 0],
+        ) as i64
+    }
+}
+
+/// Disable tracing and discard every record.
+pub fn trace_clear(trace: u64) -> i64 {
+    // SAFETY: the kernel validates the handle.
+    unsafe {
+        syscall(
+            Syscall::TraceCtl.number(),
+            [trace, centaur_abi::TRACE_OP_CLEAR as u64, 0, 0, 0, 0],
+        ) as i64
+    }
+}
+
+/// Read trace metadata.
+pub fn trace_info(trace: u64, info: &mut centaur_abi::TraceInfo) -> i64 {
+    // SAFETY: the kernel validates the handle and pointer.
+    unsafe {
+        syscall(
+            Syscall::TraceCtl.number(),
+            [
+                trace,
+                centaur_abi::TRACE_OP_INFO as u64,
+                info as *mut centaur_abi::TraceInfo as u64,
+                core::mem::size_of::<centaur_abi::TraceInfo>() as u64,
+                0,
+                0,
+            ],
+        ) as i64
+    }
+}
+
+/// Copy the surviving trace records into `events`; returns the record count.
+pub fn trace_dump(trace: u64, events: &mut [centaur_abi::TraceEvent]) -> i64 {
+    let length = core::mem::size_of_val(events) as u64;
+    // SAFETY: the kernel validates the handle and pointer and never writes
+    // beyond the supplied length.
+    unsafe {
+        syscall(
+            Syscall::TraceCtl.number(),
+            [
+                trace,
+                centaur_abi::TRACE_OP_DUMP as u64,
+                events.as_mut_ptr() as u64,
+                length,
+                0,
+                0,
+            ],
+        ) as i64
+    }
+}
+
+/// Copy the kernel event-name table into `names`; returns the total entry
+/// count (which may exceed `names.len()`).
+pub fn trace_names(trace: u64, names: &mut [centaur_abi::TraceName]) -> i64 {
+    let length = core::mem::size_of_val(names) as u64;
+    // SAFETY: the kernel validates the handle and pointer and never writes
+    // beyond the supplied length.
+    unsafe {
+        syscall(
+            Syscall::TraceCtl.number(),
+            [
+                trace,
+                centaur_abi::TRACE_OP_NAMES as u64,
+                names.as_mut_ptr() as u64,
+                length,
+                0,
+                0,
+            ],
+        ) as i64
+    }
+}
+
+/// Read the previous boot's crash record into `buffer`.
+pub fn crash_read(trace: u64, buffer: &mut [u8]) -> i64 {
+    // SAFETY: the kernel validates the handle and pointer.
+    unsafe {
+        syscall(
+            Syscall::CrashRead.number(),
+            [
+                trace,
+                buffer.as_mut_ptr() as u64,
+                buffer.len() as u64,
+                0,
+                0,
+                0,
+            ],
+        ) as i64
+    }
+}

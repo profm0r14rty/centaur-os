@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   check-and-qtest:
@@ -74,7 +75,7 @@ jobs:
             centaur-input centaur-ipc centaur-log centaur-manifest centaur-mm \
             centaur-net centaur-nvme centaur-pci centaur-rand centaur-ring \
             centaur-sched centaur-sec centaur-shell-core centaur-term \
-            centaur-time centaur-vfs centaur-virtio
+            centaur-time centaur-trace centaur-vfs centaur-virtio
           do
             echo "=== miri: $crate ==="
             cargo miri test -p "$crate"
@@ -100,3 +101,49 @@ jobs:
 
       - name: cargo audit
         run: cargo audit
+
+  benchmarks:
+    runs-on: ubuntu-latest
+    # Benchmarks are trend data, not a correctness gate. Run them on main and
+    # on demand so a noisy shared runner cannot fail a pull request.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf xorriso mtools
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-26
+          components: rust-src, llvm-tools-preview
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch Limine (pinned release + checksum)
+        run: |
+          curl -sSL \
+            https://github.com/limine-bootloader/limine/releases/download/v12.11.1/limine-binary.tar.xz \
+            -o limine-binary.tar.xz
+          echo "493312624a0a7a3afadcf8e9993f5418a87258d6b54f9d7ebb914037fe089220  limine-binary.tar.xz" \
+            | sha256sum -c -
+          tar -xf limine-binary.tar.xz
+          make -C limine-binary
+          echo "LIMINE_DIR=$PWD/limine-binary" >> "$GITHUB_ENV"
+          echo "$PWD/limine-binary" >> "$GITHUB_PATH"
+
+      - name: Run benchmarks
+        run: cargo xtask bench --runs 1
+
+      - name: Upload benchmark JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks-${{ github.sha }}
+          path: |
+            target/bench.json
+            target/bench.md
+          if-no-files-found: error

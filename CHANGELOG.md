@@ -5,6 +5,39 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - Phase 13
+
+Hoofprint tracing, the panic flight recorder, and benchmarks.
+
+### Added
+
+- `centaur-trace`: 32-byte events, per-CPU lock-free overwrite rings, a
+  `.hoofprint` name section, and a Chrome trace-event encoder with a host-side
+  JSON-schema test.
+- `trace!` instrumentation for context switches, syscall enter/exit, IRQs,
+  page faults, slab alloc/free, ring submit/complete, network RX/TX, and disk
+  I/O. The disabled path is measured at roughly one load and one branch.
+- `trace_acquire`, `trace_ctl`, and `crash_read` syscalls gated by the new
+  `RIGHTS::TRACE`, plus the `trace` and `crashlog` tools (`on`, `off`, `dump`,
+  `top`, `dump --chrome`).
+- Panic-time flight-recorder dump and a 16 KiB crash record written directly
+  to a device tail outside CentaurFS, surviving a reboot.
+- `cargo xtask bench`: boot-to-init, null syscall, context switch, ring NOP,
+  VMO touch, demand-zero page fault, CFS sequential/random I/O on virtio-blk
+  and NVMe, and in-kernel TCP loopback throughput, with JSON and markdown
+  output, median/p99, and a methodology page.
+- `qtest` cases `trace`, `crash` (panic, reboot, read the record), and
+  `bootprofile`, plus a CI benchmark-artifact job.
+
+### Changed
+
+- ABI version 11 appends the tracing and crash syscalls.
+- CentaurFS can mount a filesystem whose block count is smaller than the
+  device, which is how the crash tail is reserved.
+- The full allocator stress runs only in the stress/soak gates; ordinary boots
+  run 1 000 iterations, cutting `boot_to_init_ns` from ~10.75 s to ~1.74 s on
+  the reference TCG setup.
+
 ## [0.3.0] - 2026-11-28
 
 Phase 12: security hardening and verification.

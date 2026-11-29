@@ -195,6 +195,26 @@ The kernel queue is bounded; if userland falls behind, the oldest events are
 dropped and the queue's drop counter advances. A short read (fewer than
 `max_events`) means the queue is empty at that moment.
 
+## Tracing and crash records (ABI v11)
+
+Three calls were appended for Hoofprint:
+
+- `trace_acquire()` creates a `Trace` capability for PID 1. The handle carries
+  `Rights::TRACE | DUP | TRANSFER`; no other process can grant itself tracing.
+- `trace_ctl(handle, op, buffer, length)` requires `Rights::TRACE` and one of
+  `TRACE_OP_ON`, `OFF`, `CLEAR`, `INFO`, `DUMP`, or `NAMES`. `DUMP` copies
+  `TraceEvent` records (32 bytes each); `NAMES` copies `TraceName` entries
+  (40 bytes each); `INFO` fills a 32-byte `TraceInfo`. A short dump buffer
+  returns `EOVERFLOW` instead of a truncated sample.
+- `crash_read(handle, buffer, length)` requires the same `RIGHT_TRACE` and
+  copies the previous boot's crash record. It returns zero when no record
+  exists.
+
+The capability right is `RIGHT_TRACE` (`1 << 14`) and the object kind is
+`KIND_TRACE` (10). The trace ring and Chrome encoder live in the host-testable
+`centaur-trace` crate; see the Hoofprint chapter for the record layout and the
+best-effort reader protocol.
+
 ### Error convention
 
 The kernel returns a `Result<u64, Error>` from each handler and encodes it into

@@ -16,7 +16,7 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 
 /// Human-readable kernel and ABI version returned by [`INFO_VERSION`].
 pub const VERSION_STRING: &str = "CentaurOS 0.1.0 (Chiron) x86_64";
@@ -151,11 +151,17 @@ pub enum Syscall {
     NetPing = 59,
     /// Resolve a DNS name through the interface's resolver.
     NetResolve = 60,
+    /// Acquire the tracing capability (PID 1 only).
+    TraceAcquire = 61,
+    /// Control and read Hoofprint trace buffers.
+    TraceCtl = 62,
+    /// Read the previous boot's crash record into a user buffer.
+    CrashRead = 63,
 }
 
 impl Syscall {
     /// Total number of syscalls in this ABI revision (numbers 0..COUNT-1).
-    pub const COUNT: u64 = 61;
+    pub const COUNT: u64 = 64;
 
     /// Decode a raw syscall number, or `None` when it is not a known syscall.
     pub const fn from_u64(number: u64) -> Option<Self> {
@@ -221,6 +227,9 @@ impl Syscall {
             58 => Some(Self::NetInfo),
             59 => Some(Self::NetPing),
             60 => Some(Self::NetResolve),
+            61 => Some(Self::TraceAcquire),
+            62 => Some(Self::TraceCtl),
+            63 => Some(Self::CrashRead),
             _ => None,
         }
     }
@@ -447,6 +456,8 @@ pub const KIND_RING: u32 = 7;
 pub const KIND_NET: u32 = 8;
 /// Object kind: a socket capability.
 pub const KIND_SOCKET: u32 = 9;
+/// Object kind: the tracing capability.
+pub const KIND_TRACE: u32 = 10;
 /// Socket kind: a TCP stream.
 pub const SOCKET_KIND_TCP: u32 = 0;
 
@@ -495,6 +506,8 @@ pub const RIGHT_RECV: u64 = 1 << 11;
 pub const RIGHT_BIND: u64 = 1 << 12;
 /// Capability right: listen on a socket.
 pub const RIGHT_LISTEN: u64 = 1 << 13;
+/// Capability right: control and read Hoofprint traces.
+pub const RIGHT_TRACE: u64 = 1 << 14;
 
 /// Channel message flag: return `EAGAIN` instead of blocking.
 pub const CHANNEL_NONBLOCK: u32 = 1;
@@ -746,6 +759,84 @@ pub struct ProcessInfo {
     pub name_len: u32,
 }
 
+/// `trace_ctl` operation: enable tracing.
+pub const TRACE_OP_ON: u32 = 0;
+/// `trace_ctl` operation: disable tracing.
+pub const TRACE_OP_OFF: u32 = 1;
+/// `trace_ctl` operation: copy every surviving record into the user buffer.
+pub const TRACE_OP_DUMP: u32 = 2;
+/// `trace_ctl` operation: fill a [`TraceInfo`].
+pub const TRACE_OP_INFO: u32 = 3;
+/// `trace_ctl` operation: fill the event-name table.
+pub const TRACE_OP_NAMES: u32 = 4;
+/// `trace_ctl` operation: disable tracing and discard every record.
+pub const TRACE_OP_CLEAR: u32 = 5;
+
+/// One 32-byte Hoofprint record as returned by [`Syscall::TraceCtl`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TraceEvent {
+    /// Raw timestamp counter.
+    pub tsc: u64,
+    /// 1-based write sequence; `0` while the writer is mid-update.
+    pub seq: u32,
+    /// Dense CPU index.
+    pub cpu: u16,
+    /// Compile-time event id.
+    pub id: u16,
+    /// First event argument.
+    pub a: u32,
+    /// Second event argument.
+    pub b: u32,
+    /// Third event argument.
+    pub c: u32,
+    /// Reserved; zero.
+    pub reserved: u32,
+}
+
+/// Summary returned by [`TRACE_OP_INFO`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TraceInfo {
+    /// Non-zero when recording is enabled.
+    pub enabled: u32,
+    /// Number of CPUs with a ring.
+    pub cpu_count: u32,
+    /// Records retained per CPU.
+    pub capacity: u32,
+    /// Number of registered event names.
+    pub event_count: u32,
+    /// TSC frequency in hertz (zero before calibration).
+    pub tsc_hz: u64,
+    /// Total records ever written across all CPUs.
+    pub written: u64,
+}
+
+/// One event-name entry returned by [`TRACE_OP_NAMES`].
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TraceName {
+    /// Numeric event id.
+    pub id: u32,
+    /// Number of valid bytes in `name`.
+    pub len: u32,
+    /// UTF-8 name, NUL-padded to 32 bytes.
+    pub name: [u8; 32],
+}
+
+impl core::fmt::Debug for TraceName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TraceName")
+            .field("id", &self.id)
+            .field("len", &self.len)
+            .field(
+                "name",
+                &core::str::from_utf8(&self.name[..self.len as usize]).unwrap_or("<invalid>"),
+            )
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{decode_ret, Error, Syscall, ABI_VERSION};
@@ -757,7 +848,7 @@ mod tests {
 
     #[test]
     fn syscall_numbers_round_trip() {
-        for number in 0..=60u64 {
+        for number in 0..=63u64 {
             let syscall = Syscall::from_u64(number).expect("known syscall");
             assert_eq!(syscall.number(), number);
         }
@@ -765,7 +856,9 @@ mod tests {
         assert_eq!(Syscall::from_u64(45), Some(Syscall::Info));
         assert_eq!(Syscall::from_u64(49), Some(Syscall::NetAcquire));
         assert_eq!(Syscall::from_u64(60), Some(Syscall::NetResolve));
-        assert_eq!(Syscall::from_u64(61), None);
+        assert_eq!(Syscall::from_u64(62), Some(Syscall::TraceCtl));
+        assert_eq!(Syscall::from_u64(63), Some(Syscall::CrashRead));
+        assert_eq!(Syscall::from_u64(64), None);
         assert_eq!(Syscall::from_u64(u64::MAX), None);
     }
 
@@ -798,6 +891,9 @@ mod tests {
         assert_eq!(core::mem::size_of::<super::MemoryInfo>(), 16);
         assert_eq!(core::mem::size_of::<super::ProcessInfo>(), 16);
         assert_eq!(core::mem::size_of::<super::NetInfo>(), 56);
+        assert_eq!(core::mem::size_of::<super::TraceEvent>(), 32);
+        assert_eq!(core::mem::size_of::<super::TraceInfo>(), 32);
+        assert_eq!(core::mem::size_of::<super::TraceName>(), 40);
         assert_eq!(super::BOOTSTRAP_ROOT_HANDLE, 0);
     }
 

@@ -16,7 +16,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use centaur_cpu::{page_fault_description, vector_name, TrapFrame};
 use centaur_log::warn;
+use centaur_trace::events;
 
+use crate::hoofprint::trace;
 use crate::{apic, console, cpu, input, mm, pci, percpu, sched, serial, smp, timer};
 
 /// Set while the self-test deliberately raises vector 0.
@@ -53,6 +55,7 @@ pub fn self_test() -> bool {
 #[no_mangle]
 pub extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
     let vector = frame.vector as u8;
+    crate::hoofprint::trace_trap(vector, frame);
     // A usercopy may fault with SMAP's AC flag set. Clear it before any Rust
     // handler touches kernel memory so AC cannot leak into interrupt context.
     if cpu::smap_enabled() {
@@ -145,6 +148,12 @@ fn fatal(frame: &TrapFrame, reason: &'static str) -> ! {
 /// Anything else is fatal.
 fn page_fault(frame: &mut TrapFrame) {
     let cr2 = cpu::read_cr2();
+    trace!(
+        events::PAGE_FAULT,
+        cr2 as u32,
+        frame.error as u32,
+        frame.rip as u32
+    );
     // Demand-zero must run before the exception-table lookup: a first write to
     // an anonymous VMA is also a faulting instruction inside `copy_to_user`.
     if mm::address_space::handle_page_fault(cr2, frame.error & 2 != 0) {

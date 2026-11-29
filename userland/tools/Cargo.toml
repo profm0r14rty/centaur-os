@@ -14,6 +14,7 @@ centaur-abi = { path = "../../crates/centaur-abi" }
 centaur-input = { path = "../../crates/centaur-input" }
 centaur-net = { path = "../../crates/centaur-net" }
 centaur-shell-core = { path = "../../crates/centaur-shell-core" }
+centaur-trace = { path = "../../crates/centaur-trace" }
 centaurlib = { path = "../centaurlib" }
 
 [lints]
@@ -115,3 +116,15 @@ path = "src/bin/chttpd.rs"
 [[bin]]
 name = "sysfuzz"
 path = "src/bin/sysfuzz.rs"
+
+[[bin]]
+name = "trace"
+path = "src/bin/trace.rs"
+
+[[bin]]
+name = "crashlog"
+path = "src/bin/crashlog.rs"
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"

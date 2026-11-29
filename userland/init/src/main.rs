@@ -26,6 +26,8 @@ use centaurlib::{exit, print_args, println, proc, sys};
 
 /// The network capability handle, or zero before acquisition.
 static NET_HANDLE: AtomicU64 = AtomicU64::new(0);
+/// The Hoofprint capability handle, or zero before acquisition.
+static TRACE_HANDLE: AtomicU64 = AtomicU64::new(0);
 
 /// The userland entry point, called by `centaurlib`'s `_start`.
 #[no_mangle]
@@ -36,6 +38,11 @@ extern "C" fn user_main() {
         NET_HANDLE.store(net as u64, Ordering::Release);
         println!("QTEST: net capability handle={net}");
     }
+    let trace = sys::trace_acquire();
+    if trace >= 0 {
+        TRACE_HANDLE.store(trace as u64, Ordering::Release);
+        println!("QTEST: trace capability handle={trace}");
+    }
     print_file(root, b"etc/hello.txt");
     persist_once(root);
     // The CentaurFS regression boots exist to exercise persistence and
@@ -44,6 +51,8 @@ extern "C" fn user_main() {
     // on the tmpfs boot instead.
     if exists(root, "etc/persist.txt") {
         println!("QTEST: cfs init done");
+        run_bench(root, 0, true);
+        crashlog_once(root);
         finish_boot(root);
     }
     ipc_once();
@@ -53,6 +62,7 @@ extern "C" fn user_main() {
     heap_once();
     async_once(root);
     policy_once(root);
+    crashlog_once(root);
     services_once(root);
     finish_boot(root);
 }
@@ -914,10 +924,108 @@ fn services_once(root: u64) {
     let _ = sys::cap_drop(log_child);
 
     run_utility_script(root, log_keep);
+    run_trace_tests(root, log_keep);
+    run_bench(root, log_keep, false);
     run_services(root, log_keep);
     run_nettest(root, log_keep);
     run_sysfuzz(root, log_keep);
     let _ = sys::cap_drop(log_keep);
+}
+
+/// Run the userland benchmark tool when `/etc/bench` is present.
+fn run_bench(root: u64, log: u64, without_log: bool) {
+    if !exists(root, "etc/bench") || !exists(root, "bin/bench") {
+        return;
+    }
+    if without_log {
+        let caps = [CapTransfer {
+            handle: root,
+            rights: centaur_abi::RIGHT_READ | centaur_abi::RIGHT_WRITE,
+        }];
+        let env: [(&str, &str); 1] = [("CENTAUR_ROOT", "0")];
+        match proc::spawn(root, "bin/bench", &["bench"], &env, &caps) {
+            Ok(child) => {
+                let status = child.wait().unwrap_or(-1);
+                println!("QTEST: bench process status={status}");
+            }
+            Err(error) => println!("QTEST: bench FAILED spawn: {error}"),
+        }
+        return;
+    }
+    let env: [(&str, &str); 1] = [("CENTAUR_ROOT", "1")];
+    match spawn_service(root, log, "bin/bench", &["bench"], &[], &env) {
+        Some(child) => {
+            let status = child.wait().unwrap_or(-1);
+            println!("QTEST: bench process status={status}");
+        }
+        None => println!("QTEST: bench FAILED spawn"),
+    }
+}
+
+/// Build the capability transfer for a child allowed to use Hoofprint.
+fn trace_spawn_caps(wanted: bool) -> alloc::vec::Vec<CapTransfer> {
+    let handle = TRACE_HANDLE.load(Ordering::Acquire);
+    if !wanted || handle == 0 {
+        return alloc::vec::Vec::new();
+    }
+    alloc::vec![CapTransfer {
+        handle,
+        rights: centaur_abi::RIGHT_TRACE | centaur_abi::RIGHT_DUP,
+    }]
+}
+
+/// Run the crash-log viewer on a disk root that carries a marker.
+fn crashlog_once(root: u64) {
+    if !exists(root, "etc/crashlog") || !exists(root, "bin/crashlog") {
+        return;
+    }
+    let caps = trace_spawn_caps(true);
+    if caps.is_empty() {
+        println!("QTEST: crashlog FAILED no trace capability");
+        return;
+    }
+    let env: [(&str, &str); 1] = [("CENTAUR_TRACE", "0")];
+    match proc::spawn(root, "bin/crashlog", &["crashlog"], &env, &caps) {
+        Ok(child) => {
+            let status = child.wait().unwrap_or(-1);
+            println!("QTEST: crashlog process status={status}");
+        }
+        Err(error) => println!("QTEST: crashlog FAILED spawn: {error}"),
+    }
+}
+
+/// Run the Hoofprint trace suite and the crash-log viewer.
+fn run_trace_tests(root: u64, log: u64) {
+    if !exists(root, "etc/tracetest") {
+        return;
+    }
+    let caps = trace_spawn_caps(true);
+    if caps.is_empty() {
+        println!("QTEST: trace FAILED no trace capability");
+        return;
+    }
+    let env: [(&str, &str); 1] = [("CENTAUR_TRACE", "2")];
+    let cases: [&[&str]; 4] = [
+        &["trace", "on"],
+        &["trace", "dump", "--limit", "64"],
+        &["trace", "top", "--limit", "8"],
+        &["trace", "dump", "--chrome", "--limit", "64"],
+    ];
+    let mut passed = 0usize;
+    for args in cases {
+        match spawn_service(root, log, "bin/trace", args, &caps, &env) {
+            Some(child) => {
+                let status = child.wait().unwrap_or(-1);
+                if status == 0 {
+                    passed += 1;
+                } else {
+                    println!("QTEST: trace tool {} status={status}", args[1]);
+                }
+            }
+            None => println!("QTEST: trace FAILED spawn {}", args[1]),
+        }
+    }
+    println!("QTEST: trace suite passed={passed}/4");
 }
 
 /// Run `/etc/utiltest.script` through the shell and wait for its verdict.

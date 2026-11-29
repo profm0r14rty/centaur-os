@@ -10,10 +10,13 @@
 
 extern crate alloc;
 
+pub mod bench_cmds;
 pub mod cmds;
+pub mod crash_cmds;
 pub mod keys;
 pub mod net_cmds;
 pub mod shell;
+pub mod trace_cmds;
 pub mod util;
 
 pub use cmds::*;

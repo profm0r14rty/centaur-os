@@ -27,6 +27,7 @@ centaur-ring = { path = "../crates/centaur-ring" }
 centaur-sched = { path = "../crates/centaur-sched" }
 centaur-term = { path = "../crates/centaur-term" }
 centaur-time = { path = "../crates/centaur-time" }
+centaur-trace = { path = "../crates/centaur-trace" }
 centaur-vfs = { path = "../crates/centaur-vfs" }
 centaur-virtio = { path = "../crates/centaur-virtio" }
 limine = "0.6.5"
@@ -73,6 +74,14 @@ qtest-net-tcp = []
 qtest-kaslr = []
 # Run the MG 12.1 SMEP/SMAP/NX/RO/user-fault negative tests (exit 59).
 qtest-negative = []
+# Enable tracing, record a marker, and panic so the flight recorder writes the
+# reserved crash record (expected exit 35).
+qtest-crash = []
+# Run the privileged microbenchmarks and exit (expected exit 61).
+qtest-bench = []
+# Enable Hoofprint for the whole boot, print the top event counts, and exit
+# (expected exit 63).
+qtest-bootprofile = []
 
 [lints]
 workspace = true

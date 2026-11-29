@@ -484,7 +484,11 @@ impl<D: BlockDevice> FileSystem<D> {
         for slot in 0..2u64 {
             if let Ok(bytes) = read_fs_block(&device, slot) {
                 if let Ok(sb) = Superblock::decode(&bytes) {
-                    if sb.block_count != block_count {
+                    // A filesystem may live on the first part of a larger
+                    // device: the kernel reserves any tail for the crash
+                    // record. Growing a filesystem is not supported, but
+                    // mounting one whose device has extra blocks is.
+                    if sb.block_count > block_count {
                         continue;
                     }
                     if best
@@ -540,6 +544,14 @@ impl<D: BlockDevice> FileSystem<D> {
     /// Number of free 4 KiB blocks.
     pub fn free_blocks(&self) -> u64 {
         self.sb.free_blocks
+    }
+
+    /// Number of 4 KiB blocks the filesystem owns on the device.
+    ///
+    /// The kernel reserves any device bytes beyond this count as a crash
+    /// record area; the filesystem never touches them.
+    pub fn block_count(&self) -> u64 {
+        self.sb.block_count
     }
 
     /// Read inode metadata.

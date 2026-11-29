@@ -248,6 +248,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "centaur-trace"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "centaur-utils"
 version = "0.1.0"
 dependencies = [
@@ -255,6 +262,7 @@ dependencies = [
  "centaur-input",
  "centaur-net",
  "centaur-shell-core",
+ "centaur-trace",
  "centaurlib",
 ]
 
@@ -330,6 +338,7 @@ dependencies = [
  "centaur-sched",
  "centaur-term",
  "centaur-time",
+ "centaur-trace",
  "centaur-vfs",
  "centaur-virtio",
  "limine",
