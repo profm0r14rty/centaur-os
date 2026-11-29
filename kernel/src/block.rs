@@ -1,7 +1,7 @@
 //! The kernel's block-device registry.
 //!
 //! Phase 7 asks for storage without caring whether it is virtio-blk or NVMe.
-//! Both drivers expose the same [`BlockDevice`](centaur_block::BlockDevice)
+//! Both drivers expose the same [`BlockDevice`]
 //! trait; this module records the devices that came up so future file systems
 //! can enumerate them through one interface.
 

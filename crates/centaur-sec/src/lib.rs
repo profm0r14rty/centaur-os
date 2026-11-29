@@ -11,7 +11,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 /// Compare two byte strings in time proportional to the longer input.
 ///

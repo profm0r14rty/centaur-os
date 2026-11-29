@@ -16,7 +16,7 @@
 #![no_std]
 #![feature(alloc_error_handler)]
 #![deny(unsafe_op_in_unsafe_fn)]
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 extern crate alloc;
 

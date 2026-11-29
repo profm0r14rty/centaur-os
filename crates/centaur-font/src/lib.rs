@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Parser for PSF1 and PSF2 console fonts.
 //!
 //! The framebuffer console embeds a font with `include_bytes!` and hands the

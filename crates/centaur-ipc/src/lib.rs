@@ -16,7 +16,7 @@
 //! same limits before it looks at user memory.
 
 #![no_std]
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 extern crate alloc;
 

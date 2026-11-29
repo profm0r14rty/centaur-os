@@ -105,7 +105,7 @@ pub fn try_with<R>(f: impl FnOnce(&mut Console) -> R) -> Option<R> {
 
 /// Write formatted arguments to the global console.
 ///
-/// This is the implementation behind [`kprint!`] and [`kprintln!`].
+/// This is the implementation behind the `kprint!` and `kprintln!` macros.
 pub fn write_args(args: fmt::Arguments<'_>) {
     let _ = with(|console| console.write_fmt(args));
 }

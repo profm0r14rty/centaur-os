@@ -1,129 +1,165 @@
-# CentaurOS
+<p align="center">
+  <a href="https://github.com/profm0r14rty/centaur-os">
+    <img src="assets/logo.svg" width="150" alt="CentaurOS logo">
+  </a>
+</p>
 
-A from-scratch x86-64 operating system. The kernel is called **Chiron** and is
-written in Rust (`no_std`) with a little assembly, booted by Limine.
+<h1 align="center">CentaurOS</h1>
 
-## Screenshot
+<p align="center"><strong>A capability-based x86-64 operating system, built from scratch in Rust.</strong></p>
 
-```text
-centaur> centaurfetch
-      /\      CentaurOS 0.1.0 (Chiron) x86_64
-     /  \     uptime   0.8s
-    / /\ \    memory   148mb / 401mb
-   / /  \ \   cpu      x86_64
-  /_/    \_\  procs    6
-   CENTAUR    boot     2026-11-28 09:14:02
+<p align="center">
+  <a href="https://github.com/profm0r14rty/centaur-os/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/profm0r14rty/centaur-os/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://profm0r14rty.github.io/centaur-os/"><img alt="Docs" src="https://github.com/profm0r14rty/centaur-os/actions/workflows/docs.yml/badge.svg"></a>
+  <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg"></a>
+  <a href="https://github.com/profm0r14rty/centaur-os/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/profm0r14rty/centaur-os?include_prereleases&label=release"></a>
+</p>
 
-centaur> ls | where size > 1kb | sort-by name
-+----------+-------+-------+
-| name     | type  | size  |
-+----------+-------+-------+
-| big.log  | file  | 2.0kb |
-| wide.dat | file  | 4.0kb |
-+----------+-------+-------+
-```
+---
 
-## Vision
+## 30-second demo
 
-CentaurOS is an exercise in building a complete, modern operating system from
-first principles: a microkernel-oriented design, a clean userspace ABI, real
-memory protection, and a self-hosted toolchain — no inherited Unix baggage.
-Correctness and auditability come before cleverness or performance.
+<!-- Replace assets/demo.gif with your recording. Keep the poster for a static preview. -->
+[![CentaurOS booting to the shell](assets/demo.gif)](assets/demo.gif)
 
-## Status
+<p align="center"><sub>Placeholder: record <code>cargo xtask run</code> to <code>assets/demo.gif</code>. The source poster is <code>assets/demo-poster.svg</code>.</sub></p>
 
-**Phase 12.** CentaurOS is now hardened and continuously verified. The kernel
-is a KASLR-relocated static PIE with stack canaries, SMEP/SMAP/NX/WP, zero-on-
-free frames, bounded usercopy, and a negative test suite that proves each
-protection faults. Seven cargo-fuzz targets, Miri over every host-testable
-crate, `cargo deny`/`cargo audit`, and a five-minute in-guest syscall fuzzer
-run in CI. The threat model, unsafe inventory, and speculative-execution ADR
-are in `docs/security/`.
+## Why CentaurOS
 
-The Phase 11 network stack remains: a virtio-net driver, Ethernet, ARP, IPv4,
-ICMP, UDP, DHCP, DNS, and an RFC 9293 TCP implementation with NewReno and a
-deterministic fault-injection simulator. Sockets are capabilities created
-from a manifest-granted `Net` capability. The userland adds `ifconfig`,
-`ping`, `fetch`, `ncat`, and `chttpd`.
+CentaurOS replaces POSIX ambient authority with capability handles, so a
+process can only touch the objects it was explicitly given. It is built from
+first principles as a small Rust kernel plus host-testable `no_std` crates,
+with every layer meant to be read, tested, and audited. The goal is a complete
+system — boot, memory, scheduling, filesystems, networking, userland, and
+tooling — that you can understand end to end.
 
-The Phase 9/10 userland foundation remains: PID 1, a service manager with
-capability manifests and policy, a log service, an async runtime, a typed
-shell, per-CPU scheduling, and the core utilities. The kernel builds, boots
-under Limine on both UEFI and BIOS, owns the machine's memory, and runs
-preemptive threads:
+## Features
 
-- user processes load from `/bin` over capability-relative files, receive
-  arguments and environment, and are policed by `/etc/policy.toml`;
-- `centaurlib` provides a size-class heap over `vmo_map` pages, files and
-  directories over caps, threads, a safe ring client, and a poll-based async
-  executor driven by the ring;
-- the shell passes typed values through pipelines, renders aligned ASCII
-  tables, and drives external utilities through structured output;
-- `centaurfetch`, `ed`, and the rest of the core utilities ship in the image;
-- networking is capability-scoped: `Net` creates sockets, socket rights are
-  `CONNECT`/`ACCEPT`/`SEND`/`RECV`/`BIND`/`LISTEN`, and both syscalls and ring
-  operations reach the same kernel handlers.
+| Area | What is there |
+| --- | --- |
+| **Capability security** | [64-bit](docs/src/capabilities.md) `(index, generation)` handles with rights that can only shrink; no global root, raw pid, or fd table. See [Capabilities](docs/src/capabilities.md). |
+| **Processes and SMP** | Preemptive three-class scheduler, per-CPU run queues, work stealing, IPIs, and TLB shootdown. See [Scheduling](docs/src/scheduler.md). |
+| **Memory** | Bitmap frame allocator, four-level paging with huge pages, guarded stacks, slab heap, demand-zero VMAs, and SMAP-safe usercopy. See [Memory](docs/src/memory.md). |
+| **CentaurFS** | Copy-on-write B+tree, CRC32C Merkle checksums, extents, snapshots, and a write-back page cache. See [CentaurFS](docs/src/centaurfs.md). |
+| **IPC and rings** | Channels that move capabilities, signals, futexes, VMOs, and async submission/completion rings. See [IPC](docs/src/ipc.md). |
+| **Networking** | virtio-net, ARP, IPv4, ICMP, UDP, DHCP, DNS, and RFC 9293 TCP with NewReno, sockets as capabilities. See [Networking](docs/src/networking.md). |
+| **Userland** | PID 1, service manager, manifests and policy, `centaurlib`, a typed shell, and core utilities. See [Userland](docs/src/userland.md). |
+| **Observability** | Hoofprint fixed [32-byte](docs/src/tracing.md) events in per-CPU lock-free rings, a panic flight recorder, and a `trace` tool with Chrome output. See [Tracing](docs/src/tracing.md). |
+| **Verification** | Boot tests for every subsystem, negative isolation tests, fuzzing, Miri, `cargo deny`/`audit`, and an unsafe inventory. See [Testing](docs/src/developer/testing.md). |
 
-The Phase 4 foundation remains:
+## Quickstart
 
-- a `PerCpu` record reached through `IA32_GS_BASE`, with `current_thread()` and
-  `cpu_id()` free of locks and an `IA32_KERNEL_GS_BASE` slot ready for `swapgs`;
-- kernel threads with guarded stacks, a saved `RSP`, an optional address space,
-  and a reserved FPU/XSAVE area;
-- an assembly `switch_to` that saves RBX/RBP/R12-R15, switches stacks, updates
-  `TSS.RSP0`, and writes `CR3` only when address spaces differ;
-- a preemptive three-class round-robin scheduler (realtime, normal, idle) with
-  time slices, aging, and a four-level timer wheel for `sleep_until`/`sleep_ms`;
-- ticket spin locks and sleeping `Mutex`, `Semaphore`, `WaitQueue`, `Condvar`,
-  `Once`, and `LazyLock` primitives, plus a debug lockdep-lite order checker.
-
-The Phase 3 memory work remains the foundation:
-
-- a bitmap physical frame allocator fed from Limine's memory map, with
-  double-free detection, zero-on-alloc, and deferred bootloader reclamation;
-- a four-level page-table implementation with 1 GiB/2 MiB huge pages, splitting,
-  TLB invalidation, PAT cache types, and W^X enforced by the permission type;
-- its own PML4 (kernel text RX, rodata R+NX, data/bss RW+NX), a write-combining
-  framebuffer window, and a guarded kernel-stack region for IST/RSP0;
-- a slab + page-run kernel heap behind `GlobalAlloc`, with debug poisoning,
-  red zones, leak counters, and a 10 s stress test;
-- user address spaces with a VMA tree, demand-zero anonymous pages, and
-  `copy_from_user`/`copy_to_user` protected by SMAP `STAC`/`CLAC` and an
-  `.ex_table` fixup so bad pointers return `EFAULT`.
-
-On top of the Phase 1/2 console, logging, locking, panic, CPU, interrupt, ACPI,
-timer, and RNG work, `qtest` covers normal boot (including 2000 cooperative
-yields, scheduler fairness, 20-tick sleep accuracy, realtime preemption, and the
-sleeping primitives), a deliberate panic, the double-fault gate, a write to a
-read-only page (`#PF` error 0x3), a guarded kernel-stack overflow, and a
-deliberate lock-order inversion under the lockdep build.
-
-## Layout
-
-- `kernel/` — the Chiron kernel crate (`chiron`).
-- `crates/` — host-testable `no_std` crates: `centaur-abi`, `centaur-acpi`,
-  `centaur-cpu`, `centaur-font`, `centaur-lock`, `centaur-log`, `centaur-mm`
-  (addresses, frames, page tables, heap, VMAs), `centaur-rand`, `centaur-sched`
-  (priority policy and timer wheel), `centaur-term`, and `centaur-time`.
-- `userland/` — `centaurlib`, PID 1 (`init`), and the core utilities/shell.
-- `xtask/` — build, test, run, and symbolization tooling.
-- `targets/` — the custom `x86_64-centaur-kernel` target spec.
-- `docs/` — the mdBook and architecture decision records (ADRs).
-
-## Development
-
-Requires a pinned Rust nightly (see `rust-toolchain.toml`), QEMU, OVMF,
-xorriso, mtools, and Limine (default location `/usr/share/limine`, overridable
-with `LIMINE_DIR`).
+Download the latest ISO from the
+[releases page](https://github.com/profm0r14rty/centaur-os/releases/latest),
+then boot it:
 
 ```sh
-cargo xtask check   # fmt --check, clippy, host + loom tests, kernel build
-cargo xtask iso     # build a hybrid BIOS+UEFI ISO
-cargo xtask run     # boot under QEMU (UEFI by default; --bios for legacy)
-cargo xtask qtest   # every case, including shell, power-init, and the async demo
-cargo xtask loom    # model-check the ticket-lock protocol
-cargo xtask symbolize 0xffffffff80003fcb  # resolve a panic address
+qemu-system-x86_64 -M q35 -m 512M -cdrom centaur-os-v0.1.0-x86_64.iso -boot d -serial stdio
 ```
+
+Write it to a USB stick (check the device with `lsblk` first — this erases it):
+
+```sh
+sudo dd if=centaur-os-v0.1.0-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
+The ISO is a hybrid BIOS+UEFI image. Disable Secure Boot on real hardware. See
+[Installation](docs/INSTALL.md) for VirtualBox, VMware, OVMF, and firmware
+notes, or [docs/src/quickstart.md](docs/src/quickstart.md) for the source
+build.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Userland
+        Init["PID 1 / init"]
+        Shell["shell + utilities"]
+        Lib["centaurlib"]
+    end
+    subgraph Chiron["Chiron kernel"]
+        Sys["syscall + ring entry"]
+        Cap["capabilities"]
+        Sched["per-CPU scheduler"]
+        Mem["paging + heap"]
+        VFS["VFS / CentaurFS"]
+        Net["TCP/IP"]
+        Drv["PCI, virtio, NVMe, PS/2"]
+    end
+    subgraph Hardware
+        CPU["x86-64 CPUs"]
+        Dev["disk, NIC, input, timers"]
+    end
+    Lib --> Sys
+    Init --> Lib
+    Shell --> Lib
+    Sys --> Cap
+    Sys --> Sched
+    Sys --> Mem
+    Sys --> VFS
+    Sys --> Net
+    Net --> Drv
+    VFS --> Drv
+    Drv --> Dev
+    Sched --> CPU
+    Mem --> CPU
+```
+
+More detail: [Architecture overview](docs/src/architecture.md) and the
+[Boot walkthrough](docs/src/boot-flow.md) from power-on to the shell prompt.
+
+## Benchmarks
+
+All numbers below are from one TCG (software-emulated) QEMU run on the host
+recorded in [docs/benchmarks.md](docs/benchmarks.md). They are regression
+trends, not bare-metal claims. KVM and native hardware differ.
+
+| Metric | Result | Unit |
+| --- | ---: | --- |
+| [Null syscall](docs/benchmarks.md) | 185 | ns |
+| [Context switch](docs/benchmarks.md) | 1.63 | µs |
+| [Demand-zero page fault](docs/benchmarks.md) | 6.96 | µs |
+| [Async ring NOP](docs/benchmarks.md) | 370 | ns |
+| [CentaurFS sequential read (virtio-blk)](docs/benchmarks.md) | 226 | MiB/s |
+| [CentaurFS sequential write (virtio-blk)](docs/benchmarks.md) | 80 | MiB/s |
+| [TCP loopback](docs/benchmarks.md) | 46 | MiB/s |
+| [Boot to init](docs/benchmarks.md) | 1.72 | s |
+| [Tracing disabled](docs/benchmarks.md) | 9 | cycles/call |
+| [Tracing enabled](docs/benchmarks.md) | 167 | cycles/call |
+
+Reproduce with `cargo xtask bench --runs 5`; the methodology and p99 values are
+in [docs/benchmarks.md](docs/benchmarks.md) and
+[docs/src/benchmarks.md](docs/src/benchmarks.md).
+
+## Repository map
+
+| Path | Contents |
+| --- | --- |
+| `kernel/` | The Chiron kernel: boot, arch, memory glue, drivers, syscalls. |
+| `crates/` | Host-testable `no_std` crates: ABI, MM, scheduler, FS, VFS, net, IPC, rings, security, tracing. |
+| `userland/` | `centaurlib`, PID 1 (`init`), shell, and core utilities. |
+| `tools/` | Host `mkfs-centaurfs` and `cfsck`. |
+| `xtask/` | Build, test, run, docs, benchmark, and release tooling. |
+| `docs/` | mdBook chapters, ADRs, security documents, install guide. |
+| `targets/` | Custom kernel and userland target specifications. |
+| `boot/` | Limine configuration. |
+
+## Build from source
+
+Requirements: the pinned Rust nightly (from `rust-toolchain.toml`), QEMU, OVMF,
+xorriso, mtools, and Limine 12.11.1.
+
+```sh
+git clone https://github.com/profm0r14rty/centaur-os.git
+cd centaur-os
+cargo xtask check     # fmt, clippy, host tests, kernel build
+cargo xtask run       # build the ISO and boot it (UEFI)
+cargo xtask qtest     # the full boot/test matrix
+```
+
+See [Build from source](docs/src/developer/build.md),
+[Testing](docs/src/developer/testing.md), and
+[Debugging with gdb](docs/src/developer/gdb.md).
 
 ## Roadmap
 
@@ -136,14 +172,37 @@ cargo xtask symbolize 0xffffffff80003fcb  # resolve a panic address
 - [x] Phase 6 — PCI, PS/2 input, virtio-blk, NVMe, RTC, power
 - [x] Phase 7 — capability-relative VFS, CentaurFS, snapshots
 - [x] Phase 8 — channels, signals, futexes, VMOs, async rings
-- [x] Phase 9 — **v0.1.0**: userland, async runtime, manifests/policy, shell,
-      core utilities, docs
-- [x] Phase 10 — SMP bring-up, per-CPU run queues, IPIs, TLB shootdown, soak
-- [x] Phase 11 — networking, TCP, socket capabilities, network tools
-- [x] Phase 12 — KASLR, stack canaries, negative tests, fuzzing, Miri, threat model
-- [ ] Per-path capability objects
-- [ ] A package manager and a self-hosted build
+- [x] Phase 9 — v0.1.0 userland, async runtime, manifests, shell
+- [x] Phase 10 — SMP, per-CPU run queues, IPIs, TLB shootdown
+- [x] Phase 11 — networking, TCP, socket capabilities
+- [x] Phase 12 — KASLR, canaries, negative tests, fuzzing, threat model
+- [x] Phase 13 — Hoofprint tracing, flight recorder, benchmarks
+- [x] Phase 14 — documentation site, branding, release engineering
+- [ ] IOMMU confinement for DMA devices
+- [ ] Per-path capability objects and a package manager
+- [ ] Self-hosted build and bare-metal hardware matrix
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[developer guide](docs/src/developer/build.md). Small, tested changes with a
+clear rationale are best. Security reports should follow [SECURITY.md](SECURITY.md).
 
 ## License
 
-Dual-licensed under MIT OR Apache-2.0 (see `LICENSE-MIT` and `LICENSE-APACHE`).
+Dual-licensed under MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and
+[LICENSE-APACHE](LICENSE-APACHE). The bundled PSF font is covered by
+[assets/LICENSE-terminus.txt](assets/LICENSE-terminus.txt).
+
+## Acknowledgements
+
+- [Limine](https://limine-bootloader.org/) for the bootloader, protocol, and
+  KASLR/SMP support.
+- The [OSDev wiki](https://wiki.osdev.org/) for the hardware and boot
+  references.
+- [Writing an OS in Rust](https://os.phil-opp.com/) by Philipp Oppermann for
+  the paging, allocator, and interrupt groundwork that many Rust kernels learn
+  from.
+- The [Rust OSDev community](https://rust-osdev.com/) and the maintainers of
+  `bootloader`, `linked-list-allocator`, `x86_64`, and the other crates whose
+  ideas informed this implementation.

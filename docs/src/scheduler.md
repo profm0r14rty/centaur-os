@@ -107,10 +107,13 @@ its class beats `Idle`.
 
 ## Limitations
 
-- No SMP load balancing, affinity, or per-CPU queues yet.
 - Priority is fixed at spawn time; there is no nice/renice interface.
 - Slices are in timer ticks, not virtual runtime, so fairness is approximate
   rather than proportional.
+- User threads are pinned to one CPU until address-space activation is
+  per-CPU; only kernel threads migrate through work stealing.
+- The BSP advances the global timer wheel; AP ticks charge the current slice
+  but do not advance sleeping timers independently.
 
 ## SMP scheduling
 

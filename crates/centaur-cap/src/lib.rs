@@ -15,7 +15,7 @@
 //! with a mock; the kernel instantiates it with its `Arc<KernelObject>` values.
 
 #![no_std]
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 extern crate alloc;
 

@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! ChaCha20-based cryptographically secure random number generator.
 //!
 //! The generator follows the fast-key-erasure construction: each 64-byte

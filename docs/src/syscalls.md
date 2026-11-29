@@ -40,56 +40,13 @@ privilege-escalation bug.
 
 ## System calls
 
-| Number | Name | Summary |
-| --- | --- | --- |
-| 0 | `debug_write` | Write a user buffer to the debug console |
-| 1 | `exit` | Terminate the calling process |
-| 2 | `yield` | Yield the CPU to the scheduler |
-| 3 | `nanosleep` | Sleep for a `Timespec` duration |
-| 4 | `getpid` | Return the process id |
-| 5 | `cap_dup` | Duplicate a handle with attenuated rights |
-| 6 | `cap_drop` | Drop a handle |
-| 7 | `cap_info` | Query a handle's kind and rights |
-| 8 | `proc_spawn` | Spawn a child from a VMO with a capability set |
-| 9 | `wait` | Wait for a child and return its exit status |
-| 10 | `kill` | Terminate a process (requires `KILL`) |
-| 11 | `thread_create` | Create a thread in the current process |
-| 12 | `input_read` | Read keyboard/mouse events from an `Input` capability |
-| 13 | `open_at` | Open a path relative to a directory capability |
-| 14 | `read` | Read from a file capability |
-| 15 | `write` | Write to a file capability |
-| 16 | `seek` | Seek a file capability |
-| 17 | `stat` | Read metadata through a file capability |
-| 18 | `readdir` | Read one directory entry |
-| 19 | `snapshot_create` | Create a CentaurFS snapshot |
-| 20 | `snapshot_list` | List CentaurFS snapshots |
-| 21 | `snapshot_rollback` | Roll CentaurFS back to a snapshot |
-| 22 | `snapshot_delete` | Delete a CentaurFS snapshot |
-| 23 | `channel_create` | Create a bidirectional channel and return both endpoints |
-| 24 | `channel_send` | Send a payload and up to eight handles |
-| 25 | `channel_recv` | Receive a payload and its handles |
-| 26 | `signal_create` | Create a manual-reset signal/event |
-| 27 | `signal_set` | Set a signal and wake every waiter |
-| 28 | `signal_clear` | Clear a signal |
-| 29 | `signal_wait` | Wait for a signal with a timeout |
-| 30 | `wait_on` | Futex-style compare-and-wait |
-| 31 | `wake` | Futex-style wake |
-| 32 | `vmo_create` | Create a zeroed virtual memory object |
-| 33 | `vmo_map` | Map a VMO range into the caller |
-| 34 | `vmo_unmap` | Unmap a VMO range |
-| 35 | `vmo_read` | Copy bytes out of a VMO |
-| 36 | `vmo_write` | Copy bytes into a VMO |
-| 37 | `ring_setup` | Create a ring and map its header/SQ/CQ |
-| 38 | `ring_enter` | Submit SQEs and wait for completions |
-| 39 | `ring_register` | Register pinned buffers with a ring |
-| 40 | `nop` | No-op syscall used by the benchmark baseline |
-| 41 | `wait_many` | Wait for one of several objects |
-| 42 | `sync` | Flush dirty filesystem state |
-| 43 | `shutdown` | Power off (PID 1 only) |
-| 44 | `reboot` | Reset the machine (PID 1 only) |
-| 45 | `info` | Query time, memory, processes, or the version |
-| 46 | `mkdir` | Create a directory relative to a directory capability |
-| 47 | `unlink` | Remove a file or empty directory |
+The complete numeric table is generated from `centaur-abi` and lives in the
+[Syscall reference](./syscall-reference.md). The reference also lists error
+values, object kinds, capability rights, open flags, trace operations, info
+kinds, and ring opcodes.
+
+The dispatcher rejects an unknown number with `ENOSYS`. Every handler returns
+`Result<u64, Error>`; the wrapper encodes it as `0` or `-errno`.
 
 Unknown numbers return `-ENOSYS`.
 

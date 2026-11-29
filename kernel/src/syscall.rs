@@ -1,7 +1,7 @@
 //! System calls: entry, dispatch, and the v0 syscall set.
 //!
 //! The assembly entry in `arch/syscall.s` is installed through the `LSTAR` MSR
-//! and builds a [`TrapFrame`](centaur_cpu::TrapFrame) before calling
+//! and builds a [`TrapFrame`] before calling
 //! [`syscall_dispatch`]. The dispatcher is a pure function of the frame, so a
 //! kernel self-test can drive it directly with a synthetic frame and assert the
 //! error conventions without entering ring 3.

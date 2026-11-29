@@ -307,7 +307,7 @@ const fn entry_name_capacity() -> usize {
 ///
 /// No allocation and no locks: the caller supplies a `fmt::Write` that talks to
 /// the console or to the preallocated crash buffer. Only the newest
-/// [`PANIC_EVENTS_PER_CPU`] records per CPU are printed.
+/// `PANIC_EVENTS_PER_CPU` records per CPU are printed.
 pub fn dump_panic<W: core::fmt::Write>(out: &mut W, per_cpu: usize) -> core::fmt::Result {
     let cpus = (cpu_count() as usize).min(percpu::MAX_CPUS);
     writeln!(out, "HOOFPRINT: last events (flight recorder)")?;

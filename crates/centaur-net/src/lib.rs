@@ -25,12 +25,12 @@
 //! Callers pass the current time in microseconds, feed received bytes in, and
 //! receive *actions* (send this packet, deliver these bytes, wake this waiter)
 //! back. That shape is what makes the deterministic TCP link simulation in
-//! [`tcp::sim`] possible: the same code that runs in the kernel runs against a
+//! `tcp::sim` possible: the same code that runs in the kernel runs against a
 //! seeded lossy link on the host.
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 extern crate alloc;
 

@@ -17,7 +17,7 @@
 // The loom model is enabled with `RUSTFLAGS="--cfg loom"`, which Cargo cannot
 // know about when it computes the lint configuration.
 #![allow(unexpected_cfgs)]
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 extern crate alloc;
 

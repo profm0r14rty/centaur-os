@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -14,6 +15,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Name of the custom target JSON, relative to the workspace root.
@@ -85,6 +87,20 @@ static BENCH_ISO: AtomicBool = AtomicBool::new(false);
 static QTEST_SMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 /// Whether `--smp` was supplied explicitly (so a case default cannot override it).
 static QTEST_SMP_GIVEN: AtomicBool = AtomicBool::new(false);
+/// ISO path override for `run`, `iso --output`, and `qtest --iso`.
+static ISO_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// When set, `qtest` boots this ISO instead of rebuilding one.
+static QTEST_ISO: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The ISO QEMU should boot: `--iso`/`--output`, or the default path.
+fn current_iso() -> PathBuf {
+    QTEST_ISO
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .or_else(|| ISO_OVERRIDE.lock().ok().and_then(|guard| guard.clone()))
+        .unwrap_or_else(|| root().join(ISO_OUTPUT))
+}
 
 /// QEMU configuration shared by `run` and `qtest`.
 struct RunConfig {
@@ -225,9 +241,13 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("mkdisk") => mkdisk(&args[1..]),
         Some("bench") => bench(&args[1..]),
         Some("symbolize") => symbolize(&args[1..]),
+        Some("gen-syscall-docs") => gen_syscall_docs(&args[1..]),
+        Some("docs") => docs(&args[1..]),
+        Some("linkcheck") => linkcheck(),
+        Some("release") => release(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|disk|mkdisk|bench|symbolize>"
+                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|disk|mkdisk|bench|symbolize|gen-syscall-docs|docs|linkcheck|release>"
             );
             Err("unknown or missing subcommand".to_string())
         }
@@ -561,9 +581,19 @@ fn loom() -> Result<(), String> {
     }
 }
 
-/// `iso [--features a,b]` — build the kernel and assemble a hybrid BIOS+UEFI ISO.
+/// `iso [--features a,b] [--output PATH]` — build the kernel and assemble a
+/// hybrid BIOS+UEFI ISO.
 fn iso(args: &[String]) -> Result<(), String> {
     let features = parse_features(args)?;
+    if let Some(output) = parse_iso_output(args)? {
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create output dir: {e}"))?;
+        }
+        if let Ok(mut guard) = ISO_OVERRIDE.lock() {
+            *guard = Some(output);
+        }
+    }
+    let iso_path = current_iso();
     step("build kernel (release)");
     kernel("build", &["--release"], &features)?;
 
@@ -773,38 +803,93 @@ expect 20\n";
     }
 
     step("xorriso");
+    let iso_arg = iso_path.to_string_lossy().into_owned();
+    let epoch = source_date_epoch();
+    // xorriso does not apply SOURCE_DATE_EPOCH to Rock Ridge directory
+    // records, so normalise every staged file and directory first.
+    let stamp = format!("@{epoch}");
     run(
-        "xorriso",
-        &[
-            "-as",
-            "mkisofs",
-            "-R",
-            "-r",
-            "-J",
-            "-b",
-            "boot/limine/limine-bios-cd.bin",
-            "-no-emul-boot",
-            "-boot-load-size",
-            "4",
-            "-boot-info-table",
-            "-hfsplus",
-            "-apm-block-size",
-            "2048",
-            "--efi-boot",
-            "boot/limine/limine-uefi-cd.bin",
-            "-efi-boot-part",
-            "--efi-boot-image",
-            "--protective-msdos-label",
-            ISO_ROOT,
-            "-o",
-            ISO_OUTPUT,
-        ],
+        "find",
+        &[ISO_ROOT, "-exec", "touch", "-h", "-d", &stamp, "{}", "+"],
     )?;
+    let mut xorriso = Command::new("xorriso");
+    xorriso.args([
+        "-as",
+        "mkisofs",
+        "-R",
+        "-r",
+        "-J",
+        "-b",
+        "boot/limine/limine-bios-cd.bin",
+        "-no-emul-boot",
+        "-boot-load-size",
+        "4",
+        "-boot-info-table",
+        "-hfsplus",
+        "-apm-block-size",
+        "2048",
+        "--efi-boot",
+        "boot/limine/limine-uefi-cd.bin",
+        "-efi-boot-part",
+        "--efi-boot-image",
+        "--protective-msdos-label",
+        ISO_ROOT,
+        "-o",
+        &iso_arg,
+    ]);
+    xorriso
+        .env("SOURCE_DATE_EPOCH", epoch.to_string())
+        .current_dir(&root);
+    let status = xorriso
+        .status()
+        .map_err(|e| format!("failed to run xorriso: {e}"))?;
+    if !status.success() {
+        return Err(format!("xorriso exited with status {status}"));
+    }
 
     step("limine bios-install");
-    run("limine", &["bios-install", ISO_OUTPUT])?;
+    run("limine", &["bios-install", &iso_arg])?;
 
     Ok(())
+}
+
+/// Parse `--output PATH` for `iso`.
+fn parse_iso_output(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--output" {
+            let path = args.get(index + 1).ok_or("--output requires a path")?;
+            let path = PathBuf::from(path);
+            return Ok(Some(if path.is_absolute() {
+                path
+            } else {
+                root().join(path)
+            }));
+        }
+        index += 1;
+    }
+    Ok(None)
+}
+
+/// The timestamp used for reproducible ISO metadata.
+fn source_date_epoch() -> i64 {
+    if let Ok(value) = env::var("SOURCE_DATE_EPOCH") {
+        if let Ok(epoch) = value.parse::<i64>() {
+            return epoch;
+        }
+    }
+    if let Ok(output) = Command::new("git")
+        .args(["show", "-s", "--format=%ct", "HEAD"])
+        .current_dir(root())
+        .output()
+    {
+        if let Ok(text) = String::from_utf8(output.stdout) {
+            if let Ok(epoch) = text.trim().parse::<i64>() {
+                return epoch;
+            }
+        }
+    }
+    1_700_000_000
 }
 
 /// `run [--bios] [--headless] [--gdb] [--smp N] [--kvm|--no-kvm]` — boot the ISO
@@ -870,6 +955,19 @@ fn qtest(args: &[String]) -> Result<(), String> {
                 Ordering::Relaxed,
             );
             QTEST_SMP_GIVEN.store(true, Ordering::Relaxed);
+            index += 1;
+        }
+        if args[index] == "--iso" {
+            let path = args.get(index + 1).ok_or("--iso requires a path")?;
+            let path = PathBuf::from(path);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                root().join(path)
+            };
+            if let Ok(mut guard) = QTEST_ISO.lock() {
+                *guard = Some(path);
+            }
             index += 1;
         }
         index += 1;
@@ -1930,7 +2028,10 @@ fn run_qtest_full(
     timeout_secs: u64,
 ) -> Result<(), String> {
     step(&format!("qtest case '{name}' (headless UEFI, TCG)"));
-    iso(&feature_args(features))?;
+    let boot_existing = QTEST_ISO.lock().ok().and_then(|guard| guard.clone());
+    if boot_existing.is_none() {
+        iso(&feature_args(features))?;
+    }
 
     let config = RunConfig {
         bios: false,
@@ -2615,6 +2716,655 @@ fn host_cpu_model() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// One variant of an ABI enum, parsed from `centaur-abi`.
+struct EnumItem {
+    name: String,
+    value: i64,
+    docs: String,
+}
+
+/// `gen-syscall-docs [--check]` — regenerate `docs/src/syscall-reference.md`
+/// from `crates/centaur-abi/src/lib.rs`.
+fn gen_syscall_docs(args: &[String]) -> Result<(), String> {
+    let check = args.iter().any(|arg| arg == "--check");
+    let source_path = root().join("crates/centaur-abi/src/lib.rs");
+    let source = fs::read_to_string(&source_path)
+        .map_err(|e| format!("read {}: {e}", source_path.display()))?;
+    let rendered = render_syscall_reference(&source)?;
+    let target = root().join("docs/src/syscall-reference.md");
+    if check {
+        let current = fs::read_to_string(&target).unwrap_or_default();
+        if current != rendered {
+            return Err(
+                "docs/src/syscall-reference.md is stale; run `cargo xtask gen-syscall-docs`"
+                    .to_string(),
+            );
+        }
+        println!("syscall reference is up to date");
+    } else {
+        fs::write(&target, rendered).map_err(|e| format!("write {}: {e}", target.display()))?;
+        println!("wrote {}", target.display());
+    }
+    Ok(())
+}
+
+/// Render the syscall reference from ABI source text.
+fn render_syscall_reference(source: &str) -> Result<String, String> {
+    let syscalls = parse_docs_enum(source, "Syscall")?;
+    let errors = parse_docs_enum(source, "Error")?;
+    let abi_version = parse_const_text(source, "ABI_VERSION").unwrap_or_else(|| "?".to_string());
+    let version_string =
+        parse_string_const(source, "VERSION_STRING").unwrap_or_else(|| "?".to_string());
+
+    let mut out = String::new();
+    writeln!(out, "# Syscall reference\n").map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "Generated by `cargo xtask gen-syscall-docs` from \
+         `crates/centaur-abi/src/lib.rs`. Do not edit by hand.\n"
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(out, "- ABI version: **{abi_version}**").map_err(|e| e.to_string())?;
+    writeln!(out, "- Version string: `{version_string}`\n").map_err(|e| e.to_string())?;
+
+    writeln!(out, "## Calling convention\n").map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "The syscall number is passed in `RAX` and up to six arguments in \
+         `RDI, RSI, RDX, R10, R8, R9`. The signed result is returned in `RAX`: \
+         a non-negative value is a success payload, and a negative value is \
+         `-errno`. `RCX` and `R11` are clobbered; every other register is \
+         preserved.\n"
+    )
+    .map_err(|e| e.to_string())?;
+
+    writeln!(out, "## Calls\n").map_err(|e| e.to_string())?;
+    writeln!(out, "| # | Name | Rust variant | Summary |").map_err(|e| e.to_string())?;
+    writeln!(out, "|---:|---|---|---|").map_err(|e| e.to_string())?;
+    for item in &syscalls {
+        let snake = snake_case(&item.name);
+        writeln!(
+            out,
+            "| {} | `{}` | `Syscall::{}` | {} |",
+            item.value,
+            snake,
+            item.name,
+            markdown_cell(&item.docs)
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    writeln!(out, "\n## Errors\n").map_err(|e| e.to_string())?;
+    writeln!(out, "Errors are returned as `-errno`.\n").map_err(|e| e.to_string())?;
+    writeln!(out, "| errno | Rust variant | Meaning |").map_err(|e| e.to_string())?;
+    writeln!(out, "|---:|---|---|").map_err(|e| e.to_string())?;
+    for item in &errors {
+        writeln!(
+            out,
+            "| {} | `Error::{}` | {} |",
+            item.value,
+            item.name,
+            markdown_cell(&item.docs)
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    let groups = [
+        ("Object kinds", "KIND_"),
+        ("Capability rights", "RIGHT_"),
+        ("Open flags", "OPEN_"),
+        ("Trace operations", "TRACE_OP_"),
+        ("Info kinds", "INFO_"),
+        ("Ring operations", "RING_OP_"),
+    ];
+    for (title, prefix) in groups {
+        let constants = parse_consts(source, prefix);
+        if constants.is_empty() {
+            continue;
+        }
+        writeln!(out, "\n## {title}\n").map_err(|e| e.to_string())?;
+        writeln!(out, "| Constant | Value | Meaning |").map_err(|e| e.to_string())?;
+        writeln!(out, "|---|---|---|").map_err(|e| e.to_string())?;
+        for (name, value, docs) in constants {
+            writeln!(out, "| `{name}` | `{value}` | {} |", markdown_cell(&docs))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    writeln!(
+        out,
+        "\n## See also\n\n- [System calls and ABI](./syscalls.md) for the \
+         dispatch path and per-call rules.\n- [Capabilities](./capabilities.md) \
+         for the rights model.\n- The `centaur-abi` crate is the source of \
+         truth for every number above.\n"
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Parse a documented `pub enum NAME { Variant = N, ... }` block.
+fn parse_docs_enum(source: &str, name: &str) -> Result<Vec<EnumItem>, String> {
+    let marker = format!("pub enum {name} {{");
+    let start = source
+        .find(&marker)
+        .ok_or_else(|| format!("enum {name} not found in centaur-abi"))?;
+    let body = &source[start + marker.len()..];
+    let end = body
+        .find("\n}")
+        .ok_or_else(|| format!("unterminated enum {name}"))?;
+    let mut docs: Vec<String> = Vec::new();
+    let mut items = Vec::new();
+    for raw in body[..end].lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("///") {
+            docs.push(rest.trim().to_string());
+            continue;
+        }
+        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
+        let head = line.split(',').next().unwrap_or(line).trim();
+        let Some((variant, value)) = head.split_once('=') else {
+            continue;
+        };
+        let variant = variant.trim();
+        let value = value
+            .trim()
+            .parse::<i64>()
+            .map_err(|e| format!("bad value for {name}::{variant}: {e}"))?;
+        items.push(EnumItem {
+            name: variant.to_string(),
+            value,
+            docs: docs.join(" "),
+        });
+        docs.clear();
+    }
+    Ok(items)
+}
+
+/// Parse `pub const NAME: ... = VALUE;` and return the raw value expression.
+fn parse_const_text(source: &str, name: &str) -> Option<String> {
+    let needle = format!("pub const {name}:");
+    for line in source.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix(&needle) {
+            if let Some((_, value)) = rest.split_once('=') {
+                return Some(value.trim().trim_end_matches(';').trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse a string constant such as `pub const VERSION_STRING: &str = "..."`.
+fn parse_string_const(source: &str, name: &str) -> Option<String> {
+    let value = parse_const_text(source, name)?;
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .map(str::to_string)
+}
+
+/// Parse all documented constants with the given prefix.
+fn parse_consts(source: &str, prefix: &str) -> Vec<(String, String, String)> {
+    let mut docs: Vec<String> = Vec::new();
+    let mut items = Vec::new();
+    for raw in source.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("///") {
+            docs.push(rest.trim().to_string());
+            continue;
+        }
+        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("pub const ") {
+            if let Some((name, tail)) = rest.split_once(':') {
+                if name.starts_with(prefix) {
+                    if let Some((_, value)) = tail.split_once('=') {
+                        items.push((
+                            name.to_string(),
+                            value.trim().trim_end_matches(';').trim().to_string(),
+                            docs.join(" "),
+                        ));
+                        docs.clear();
+                        continue;
+                    }
+                }
+            }
+        }
+        docs.clear();
+    }
+    items
+}
+
+/// Convert a CamelCase variant name to the userland snake_case spelling.
+fn snake_case(name: &str) -> String {
+    let mut out = String::new();
+    for (index, ch) in name.chars().enumerate() {
+        if ch.is_uppercase() {
+            if index != 0 {
+                out.push('_');
+            }
+            out.extend(ch.to_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Make a doc comment safe inside a Markdown table cell.
+fn markdown_cell(text: &str) -> String {
+    let cleaned = text
+        .replace(['[', ']'], "")
+        .replace('|', "\\|")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        "—".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// `docs [--no-api]` — regenerate the reference, build the book, and publish
+/// rustdoc under `docs/book/api`.
+fn docs(args: &[String]) -> Result<(), String> {
+    gen_syscall_docs(&[])?;
+    step("mdbook");
+    run("mdbook", &["build", "docs"])?;
+    if !args.iter().any(|arg| arg == "--no-api") {
+        build_api_docs()?;
+    }
+    Ok(())
+}
+
+/// Build rustdoc for host crates and the kernel and copy it into the book.
+fn build_api_docs() -> Result<(), String> {
+    step("rustdoc (host crates)");
+    cargo(&["doc", "--no-deps"])?;
+    step("rustdoc (kernel)");
+    kernel("doc", &["--no-deps"], &[])?;
+
+    let doc_root = root().join("target/doc");
+    let kernel_doc = root().join("target/x86_64-centaur-kernel/doc/chiron");
+    if kernel_doc.is_dir() {
+        let destination = doc_root.join("chiron");
+        if destination.exists() {
+            fs::remove_dir_all(&destination).map_err(|e| format!("remove kernel docs: {e}"))?;
+        }
+        copy_dir(&kernel_doc, &destination)?;
+    }
+    write_api_index(&doc_root)?;
+
+    let api = root().join("docs/book/api");
+    if api.exists() {
+        fs::remove_dir_all(&api).map_err(|e| format!("remove old api docs: {e}"))?;
+    }
+    copy_dir(&doc_root, &api)?;
+    println!("API documentation: docs/book/api/index.html");
+    Ok(())
+}
+
+/// Write a small landing page that links every rustdoc crate.
+fn write_api_index(doc_root: &Path) -> Result<(), String> {
+    let mut crates = Vec::new();
+    let entries = fs::read_dir(doc_root).map_err(|e| format!("read target/doc: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read target/doc entry: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() && path.join("index.html").is_file() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name != "src" {
+                    crates.push(name.to_string());
+                }
+            }
+        }
+    }
+    crates.sort();
+    let mut html = String::from(
+        "<!doctype html><meta charset=\"utf-8\"><title>CentaurOS API</title>\
+         <style>body{font-family:system-ui,sans-serif;max-width:52rem;margin:3rem auto;\
+         line-height:1.5}h1{font-size:1.6rem}a{color:#0b6bcb}</style>\
+         <h1>CentaurOS API documentation</h1>\
+         <p>Rustdoc for the kernel and host-testable crates, generated by \
+         <code>cargo xtask docs</code>.</p><ul>",
+    );
+    for krate in crates {
+        let _ = writeln!(
+            html,
+            "<li><a href=\"./{krate}/index.html\">{krate}</a></li>"
+        );
+    }
+    html.push_str("</ul>\n");
+    fs::write(doc_root.join("index.html"), html).map_err(|e| format!("write api index: {e}"))?;
+    Ok(())
+}
+
+/// Recursively copy a directory tree.
+fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|e| format!("create {}: {e}", to.display()))?;
+    for entry in fs::read_dir(from).map_err(|e| format!("read {}: {e}", from.display()))? {
+        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        if source.is_dir() {
+            copy_dir(&source, &destination)?;
+        } else {
+            fs::copy(&source, &destination)
+                .map_err(|e| format!("copy {}: {e}", source.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// `linkcheck` — verify every relative Markdown link and `include` directive.
+fn linkcheck() -> Result<(), String> {
+    let mut files = Vec::new();
+    for directory in ["docs/src", "docs/adr", "docs/security", "docs/design"] {
+        collect_markdown(&root().join(directory), &mut files)?;
+    }
+    for file in [
+        "README.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CODE_OF_CONDUCT.md",
+        "docs/INSTALL.md",
+        "docs/benchmarks.md",
+    ] {
+        let path = root().join(file);
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files.dedup();
+
+    let mut headings: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    let mut checked = 0usize;
+    for file in &files {
+        let text = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+        checked += check_file_links(file, &text, &mut headings)?;
+    }
+    println!(
+        "link check: {} files, {} links, 0 broken",
+        files.len(),
+        checked
+    );
+    Ok(())
+}
+
+/// Recursively collect Markdown files under `directory`.
+fn collect_markdown(directory: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !directory.is_dir() {
+        return Ok(());
+    }
+    for entry in
+        fs::read_dir(directory).map_err(|e| format!("read {}: {e}", directory.display()))?
+    {
+        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_markdown(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Check one Markdown file, returning the number of links inspected.
+fn check_file_links(
+    file: &Path,
+    text: &str,
+    headings: &mut BTreeMap<PathBuf, Vec<String>>,
+) -> Result<usize, String> {
+    let mut checked = 0usize;
+    let mut in_fence = false;
+    let mut index = 0usize;
+    for line in text.lines() {
+        index += 1;
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(rest) = line.trim_start().strip_prefix("{{#include ") {
+            let target = rest.trim_end_matches("}}").trim();
+            let path = resolve_link(file, target);
+            if !path.exists() {
+                return Err(format!(
+                    "{}:{}: include target not found: {target}",
+                    file.display(),
+                    index
+                ));
+            }
+            checked += 1;
+            continue;
+        }
+        let mut rest = line;
+        while let Some(position) = rest.find("](") {
+            let after = &rest[position + 2..];
+            let Some(end) = after.find(')') else {
+                break;
+            };
+            let raw = after[..end].trim();
+            rest = &after[end + 1..];
+            let target = raw
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches('<')
+                .trim_matches('>');
+            if target.is_empty()
+                || target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+                || target.starts_with("data:")
+            {
+                continue;
+            }
+            let (path_part, anchor) = match target.split_once('#') {
+                Some((path, anchor)) => (path, Some(anchor)),
+                None => (target, None),
+            };
+            if path_part.is_empty() {
+                // Same-file anchor; the heading check below handles it.
+                continue;
+            }
+            let resolved = resolve_link(file, path_part);
+            if !resolved.exists() {
+                return Err(format!(
+                    "{}:{}: broken link: {target} (resolved to {})",
+                    file.display(),
+                    index,
+                    resolved.display()
+                ));
+            }
+            if let Some(anchor) = anchor {
+                if resolved.extension().and_then(|e| e.to_str()) == Some("md") {
+                    let slugs = headings
+                        .entry(resolved.clone())
+                        .or_insert_with(|| heading_slugs(&resolved));
+                    if !slugs.iter().any(|slug| slug == anchor) {
+                        return Err(format!(
+                            "{}:{}: unknown anchor #{anchor} in {}",
+                            file.display(),
+                            index,
+                            resolved.display()
+                        ));
+                    }
+                }
+            }
+            checked += 1;
+        }
+    }
+    Ok(checked)
+}
+
+/// Resolve a relative Markdown link against the file that contains it.
+fn resolve_link(file: &Path, target: &str) -> PathBuf {
+    let target = target.split(['?', '#']).next().unwrap_or(target);
+    let target = target.trim_matches('<').trim_matches('>');
+    if target.starts_with('/') {
+        root().join(target.trim_start_matches('/'))
+    } else {
+        file.parent().unwrap_or(&root()).join(target)
+    }
+}
+
+/// Collect GitHub-style heading anchors from a Markdown file.
+fn heading_slugs(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut slugs = Vec::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let Some(heading) = line.trim_start().strip_prefix('#') else {
+            continue;
+        };
+        let heading = heading.trim_start_matches('#').trim();
+        let mut slug = String::new();
+        for ch in heading.chars() {
+            if ch.is_alphanumeric() {
+                slug.extend(ch.to_lowercase());
+            } else if ch == ' ' || ch == '-' || ch == '_' {
+                slug.push('-');
+            }
+        }
+        while slug.contains("--") {
+            slug = slug.replace("--", "-");
+        }
+        slugs.push(slug.trim_matches('-').to_string());
+    }
+    slugs
+}
+
+/// `release <version>` — build a versioned ISO, checksums, and release notes.
+fn release(args: &[String]) -> Result<(), String> {
+    let version = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .ok_or("usage: cargo xtask release <version> [--dry-run] [--no-clean] [--skip-qtest]")?
+        .trim_start_matches('v')
+        .to_string();
+    if version.is_empty()
+        || !version.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        || version.split('.').count() != 3
+    {
+        return Err(format!("version must be X.Y.Z (got `{version}`)"));
+    }
+    let dry_run = args.iter().any(|arg| arg == "--dry-run");
+    let no_clean = args.iter().any(|arg| arg == "--no-clean");
+    let skip_qtest = args.iter().any(|arg| arg == "--skip-qtest");
+
+    if !dry_run && !no_clean {
+        step("cargo clean");
+        cargo(&["clean"])?;
+    }
+
+    let dist = root().join("dist");
+    fs::create_dir_all(&dist).map_err(|e| format!("create dist: {e}"))?;
+    let iso_name = format!("centaur-os-v{version}-x86_64.iso");
+    let iso_path = dist.join(&iso_name);
+    step("build release ISO");
+    iso(&[
+        "--output".to_string(),
+        iso_path.to_string_lossy().into_owned(),
+    ])?;
+
+    step("checksums");
+    let checksum = sha256_file(&iso_path)?;
+    let sums = format!("{checksum}  {iso_name}\n");
+    fs::write(dist.join("SHA256SUMS"), &sums).map_err(|e| format!("write SHA256SUMS: {e}"))?;
+
+    step("release notes");
+    let notes = extract_release_notes(&version)?;
+    let notes_path = dist.join("RELEASE_NOTES.md");
+    let mut body = format!("# CentaurOS v{version}\n\n");
+    body.push_str(&notes);
+    body.push_str("\n\n## Artifact\n\n");
+    let _ = writeln!(body, "- `{iso_name}`");
+    let _ = writeln!(body, "- SHA-256: `{checksum}`");
+    let _ = writeln!(
+        body,
+        "- Toolchain: `{}`",
+        fs::read_to_string(root().join("rust-toolchain.toml"))
+            .unwrap_or_default()
+            .lines()
+            .find(|line| line.trim_start().starts_with("channel"))
+            .unwrap_or("unknown")
+            .trim()
+    );
+    let _ = writeln!(body, "- Limine: v12.11.1 (pinned tarball)");
+    let _ = writeln!(body, "- SOURCE_DATE_EPOCH: `{}`", source_date_epoch());
+    fs::write(&notes_path, body).map_err(|e| format!("write release notes: {e}"))?;
+
+    if !skip_qtest {
+        step("qtest release ISO");
+        qtest(&[
+            "--case".to_string(),
+            "normal".to_string(),
+            "--iso".to_string(),
+            iso_path.to_string_lossy().into_owned(),
+        ])?;
+    }
+
+    println!("release {version}:");
+    println!("  {}", iso_path.display());
+    println!("  {}", dist.join("SHA256SUMS").display());
+    println!("  {}", notes_path.display());
+    Ok(())
+}
+
+/// Compute a file's SHA-256 with the system `sha256sum`.
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let output = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("run sha256sum: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("sha256sum failed for {}", path.display()));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|e| format!("sha256sum output is not UTF-8: {e}"))?;
+    text.split_whitespace()
+        .next()
+        .map(str::to_string)
+        .ok_or_else(|| "sha256sum produced no hash".to_string())
+}
+
+/// Extract the `## [version] - date` section from `CHANGELOG.md`.
+fn extract_release_notes(version: &str) -> Result<String, String> {
+    let path = root().join("CHANGELOG.md");
+    let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let marker = format!("## [{version}]");
+    let start = text
+        .find(&marker)
+        .ok_or_else(|| format!("CHANGELOG.md has no `{marker}` section for release {version}"))?;
+    let rest = &text[start + marker.len()..];
+    let end = rest.find("\n## ").unwrap_or(rest.len());
+    let section = &rest[..end];
+    let body = section.trim_start_matches([' ', '-']).trim();
+    if body.is_empty() {
+        return Err(format!("release {version} has an empty CHANGELOG section"));
+    }
+    Ok(format!("{}{}", marker, section).trim().to_string())
+}
+
 /// `symbolize [--debug|--release] [--elf PATH] <addr>...` — resolve return
 /// addresses from a panic backtrace against the kernel ELF.
 fn symbolize(args: &[String]) -> Result<(), String> {
@@ -2825,7 +3575,7 @@ fn qemu_command(config: &RunConfig, monitor: Option<&str>) -> Result<Command, St
         .arg("-m")
         .arg("512M")
         .arg("-cdrom")
-        .arg(ISO_OUTPUT)
+        .arg(current_iso())
         .arg("-boot")
         .arg("d")
         .arg("-serial")

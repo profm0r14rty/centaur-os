@@ -4,17 +4,69 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-book:
+  build:
     runs-on: ubuntu-latest
+    env:
+      # Broken intra-doc links and missing documentation are errors, not
+      # warnings. The crates also deny(missing_docs) themselves.
+      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install mdBook
-        uses: peaceiris/actions-mdbook@v2
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
         with:
-          mdbook-version: '0.4.40'
+          toolchain: nightly-2026-11-26
+          components: rust-src, llvm-tools-preview
 
-      - name: Build the book
-        run: mdbook build docs
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install mdBook, mdbook-mermaid, and typos
+        run: |
+          cargo install mdbook --version 0.4.40 --locked
+          cargo install mdbook-mermaid --version 0.17.1 --locked
+          cargo install typos-cli --version 1.52.2 --locked
+
+      - name: Check the generated syscall reference
+        run: cargo xtask gen-syscall-docs --check
+
+      - name: Spell check
+        run: typos
+
+      - name: Build the book and rustdoc
+        run: cargo xtask docs
+
+      - name: Link check
+        run: cargo xtask linkcheck
+
+      - uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/book
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

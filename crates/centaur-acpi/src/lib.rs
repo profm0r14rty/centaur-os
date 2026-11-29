@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! ACPI static-table parsing for the Chiron kernel.
 //!
 //! The kernel uses ACPI tables only to discover platform hardware: the local

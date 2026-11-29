@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Terminal input handling for the framebuffer console.
 //!
 //! The console receives UTF-8 text from the logger and from kernel code. This

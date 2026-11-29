@@ -68,7 +68,7 @@ Two boundaries deserve emphasis:
 
 ## STRIDE per subsystem
 
-Legend: **S**poofing, **T**ampering, **R**epudiation, **I**nformation
+Legend: **S**poofing, **T**ampering, **R**epudiation, **I**information
 disclosure, **D**enial of service, **E**levation of privilege.
 
 ### Boot and image loading

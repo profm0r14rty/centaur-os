@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Chiron kernel entry point and early boot.
 //!
 //! [`_start`] records the stack bounds and hands off to [`kmain`], which

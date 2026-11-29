@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Logging front-end for the Chiron kernel.
 //!
 //! This crate owns the parts of logging that are independent of the output

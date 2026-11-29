@@ -10,7 +10,7 @@
 //! The hard invariant is that the application sees the peer's byte stream with
 //! no loss, duplication, or reordering. Loss recovery, out-of-order reassembly,
 //! and cumulative acknowledgements all exist to preserve that invariant; the
-//! deterministic simulator in [`sim`] checks it on a faulting link.
+//! deterministic simulator in `sim` checks it on a faulting link.
 //!
 //! Not implemented (documented limitations): SACK, timestamps/PAWS, window
 //! scaling, PMTU discovery, SYN cookies, keepalive, and urgent data.

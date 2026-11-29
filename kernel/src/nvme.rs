@@ -5,7 +5,7 @@
 //! controller/namespace commands discover the maximum transfer size and the
 //! namespace geometry. One I/O submission/completion pair is then created; its
 //! MSI-X vector is delivered straight to the local APIC and wakes the thread
-//! waiting in [`submit`].
+//! waiting in `submit`.
 //!
 //! Admin commands are polled (the controller's MSI-X is not enabled yet). I/O
 //! commands use PRP1 for a page-aligned transfer and fall back to polling if no

@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Pure scheduling policy and timer wheel for the Chiron kernel.
 //!
 //! The kernel owns thread objects, stacks, and assembly. Everything that can be

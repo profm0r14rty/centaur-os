@@ -14,6 +14,9 @@
 # mdBook build output
 /docs/book/
 
+# Release artifacts
+/dist/
+
 # OVMF variable-store copies (QEMU mutates these at runtime; kept under iso_root/)
 
 # mdBook occasionally emits chapter output next to an included source

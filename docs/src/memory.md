@@ -152,13 +152,14 @@ handler. The trap dispatcher also executes `CLAC` before any Rust handler.
 
 ## Limitations
 
-* Single CPU; no TLB shootdown. A future SMP phase needs IPIs.
-* The frame bitmap covers 8 GiB; larger RAM is partly reserved.
+* The frame bitmap covers 8 GiB; larger RAM is partly reserved until the
+  bitmap can be placed in reclaimed memory.
 * Slab pages never shrink.
-* There is no swap, file-backed VMA, `mmap` syscall, or user process yet; the
-  address-space test runs from ring 0 by switching `CR3` and using the copy
-  helpers.
+* There is no swap, file-backed VMA, or `mmap` syscall. User mappings are
+  anonymous demand-zero ranges or VMO-backed ranges.
 * The HHDM maps physical memory RW+NX, with the kernel-image alias made R+NX.
+* Kernel code is not preemptible; a thread switches only at a scheduling
+  point, a blocking call, or an interrupt return.
 
 ## Self-tests
 

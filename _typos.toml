@@ -1,0 +1,31 @@
+# Repository-specific spell-check configuration for `typos`.
+#
+# The project vocabulary contains many architecture terms that a general
+# dictionary does not know. Keep this list narrow: anything that is not a real
+# symbol, instruction, register, or acronym belongs in the prose, not here.
+[files]
+extend-exclude = [
+    "docs/book",
+    "docs/mermaid.min.js",
+    "target",
+    "iso_root",
+    "dist",
+]
+
+[default.extend-words]
+# x86 terminology.
+IST = "IST"
+ist = "ist"
+RTO = "RTO"
+rto = "rto"
+THRE = "THRE"
+BA = "BA"
+ba = "ba"
+rela = "rela"
+
+[default]
+extend-ignore-re = [
+    # Hex literals, register names, and code identifiers in prose.
+    "0x[0-9A-Fa-f_]+",
+    "[A-Z][A-Z0-9_]{1,15}",
+]

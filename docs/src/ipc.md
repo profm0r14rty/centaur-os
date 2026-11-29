@@ -2,10 +2,9 @@
 
 CentaurOS has no ambient authority. Every IPC operation starts from a
 capability handle, and the kernel only performs the copy or the move that the
-handle's rights allow. This chapter covers the Phase 8.1 primitives: channels,
-signals, futexes, and virtual memory objects. The asynchronous submission and
-completion rings built on top are described in the next revision of this
-chapter.
+handle's rights allow. This chapter covers channels, signals, futexes, virtual
+memory objects, and the asynchronous submission/completion rings built on top
+of them.
 
 ## Channels
 

@@ -5,9 +5,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - Phase 13
+## [Unreleased] - Phases 13–14
 
-Hoofprint tracing, the panic flight recorder, and benchmarks.
+Hoofprint tracing, the panic flight recorder, benchmarks, and the
+documentation/branding/release work.
+
+### Documentation and release (Phase 14)
+
+- A complete mdBook: quickstart, architecture overview, a boot walkthrough
+  that links to source lines, one chapter per subsystem, a developer guide,
+  an ADR index, a FAQ, a glossary, and mermaid diagrams.
+- `cargo xtask gen-syscall-docs` generates the syscall reference from
+  `centaur-abi`; `cargo xtask docs` builds the book and publishes rustdoc
+  under `/api`.
+- `deny(missing_docs)` on the kernel and every library crate; rustdoc builds
+  with `RUSTDOCFLAGS=-D warnings`.
+- Docs CI runs the generated-reference check, `typos`, the mdBook build, the
+  local link checker, and deploys Pages on `main`.
+- `assets/logo.svg` and a 1280x640 social preview; the README now has a hero,
+  demo placeholders, a feature table, honest benchmark links, a repository
+  map, and acknowledgements.
+- `cargo xtask release X.Y.Z` builds a reproducible versioned hybrid ISO,
+  `SHA256SUMS`, and release notes from this file.
+- A tag-driven release workflow boots the artifact before publishing it.
+- `docs/INSTALL.md` covers QEMU, VirtualBox, VMware, real hardware, and `dd`.
 
 ### Added
 

@@ -407,7 +407,7 @@ pub fn proc_spawn(
     Ok(pid)
 }
 
-/// Copy a NUL-separated user string vector of at most [`SPAWN_MAX_BYTES`].
+/// Copy a NUL-separated user string vector of at most [`centaur_abi::SPAWN_MAX_BYTES`].
 fn copy_string_vector(pointer: u64, length: u64) -> Result<Vec<u8>, Error> {
     if length == 0 {
         return Ok(Vec::new());

@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Monotonic clock arithmetic for the Chiron kernel.
 //!
 //! All of this crate is pure integer math over counter values. The kernel reads

@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Pure x86-64 CPU support logic for the Chiron kernel.
 //!
 //! This crate contains everything about CPU bring-up that can be expressed as

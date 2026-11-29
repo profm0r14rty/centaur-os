@@ -20,7 +20,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 /// `VIRTIO_F_VERSION_1`: the device implements the modern (1.0+) transport.
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;

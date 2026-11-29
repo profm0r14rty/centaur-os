@@ -1,7 +1,7 @@
 //! Common interrupt dispatcher.
 //!
 //! The assembly stubs in `arch/isr_stubs.s` present every vector through the
-//! same [`TrapFrame`](centaur_cpu::TrapFrame). This module classifies the
+//! same [`TrapFrame`]. This module classifies the
 //! vector, handles the two recoverable test cases (breakpoint and the
 //! deliberately triggered divide error), services the timer and APIC vectors,
 //! and prints a full register dump before panicking on a fatal exception.

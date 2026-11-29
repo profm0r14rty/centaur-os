@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Application binary interface (ABI) shared between the Chiron kernel and
 //! userland.
 //!

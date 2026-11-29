@@ -1,0 +1,46 @@
+# ADR index
+
+Architecture Decision Records live in `docs/adr/`. Each record states the
+context, the decision, and its consequences. Decisions are not deleted when
+they change; a later ADR supersedes an earlier one.
+
+| # | Decision | Status |
+|---:|---|---|
+| 0001 | [Record architecture decisions](./../adr/0001-record-architecture-decisions.md) | accepted |
+| 0002 | [Bootloader: Limine](./../adr/0002-bootloader-limine.md) | accepted |
+| 0003 | [Language and target](./../adr/0003-language-and-target.md) | accepted |
+| 0004 | [Dependency policy](./../adr/0004-dependency-policy.md) | accepted |
+| 0005 | [Locking strategy](./../adr/0005-locking-strategy.md) | accepted |
+| 0006 | [Time sources](./../adr/0006-time-sources.md) | accepted |
+| 0007 | [W^X by construction](./../adr/0007-wx-by-construction.md) | accepted |
+| 0008 | [No recursive mapping](./../adr/0008-no-recursive-mapping.md) | accepted |
+| 0009 | [Slab allocator design](./../adr/0009-slab-design.md) | accepted |
+| 0010 | [Scheduler policy](./../adr/0010-scheduler-policy.md) | accepted |
+| 0011 | [Capabilities instead of POSIX ambient authority](./../adr/0011-capabilities.md) | accepted |
+| 0012 | [PCIe ECAM and message-signalled interrupts](./../adr/0012-pcie-ecam-and-msi.md) | accepted |
+| 0013 | [Driver registry, synchronous block devices, input capabilities](./../adr/0013-driver-model.md) | accepted |
+| 0014 | [Capability-relative VFS with no global root](./../adr/0014-capability-relative-vfs.md) | accepted |
+| 0015 | [CentaurFS: CoW B+tree with Merkle checksums and snapshots](./../adr/0015-centaurfs-cow-btree.md) | accepted |
+| 0016 | [Channels, futexes, and VMO-backed shared memory](./../adr/0016-ipc-channels-futex-vmo.md) | accepted |
+| 0017 | [Submission/completion ring design](./../adr/0017-async-ring-design.md) | accepted |
+| 0018 | [No-TOCTOU rule for submission entries](./../adr/0018-sqe-no-toctou.md) | accepted |
+| 0019 | [Userland size-class heap](./../adr/0019-userland-size-class-heap.md) | accepted |
+| 0020 | [Ring-driven async runtime](./../adr/0020-ring-async-runtime.md) | accepted |
+| 0021 | [Manifests, policy, and attenuation](./../adr/0021-manifest-policy.md) | accepted |
+| 0022 | [Typed shell pipelines](./../adr/0022-typed-shell-pipelines.md) | accepted |
+| 0023 | [ABI v9](./../adr/0023-abi-v9.md) | accepted |
+| 0024 | [SMP bring-up with Limine's MP request](./../adr/0024-smp-bringup.md) | accepted |
+| 0025 | [Own TCP rather than smoltcp](./../adr/0025-tcp-own-vs-smoltcp.md) | accepted |
+| 0026 | [Sockets are capabilities](./../adr/0026-socket-as-capability.md) | accepted |
+| 0027 | [Speculative-execution mitigations](./../adr/0027-speculative-execution.md) | accepted |
+| 0028 | [Hoofprint fixed-record overwrite rings](./../adr/0028-hoofprint-fixed-record-rings.md) | accepted |
+| 0029 | [Crash record in a reserved device tail](./../adr/0029-crash-record-tail.md) | accepted |
+| 0030 | [Benchmark methodology and statistical reporting](./../adr/0030-benchmark-methodology.md) | accepted |
+
+## Adding an ADR
+
+1. Pick the next free number.
+2. Copy the structure of [ADR-0001](./../adr/0001-record-architecture-decisions.md):
+   status, date, context, decision, consequences.
+3. Add it to this table and to the relevant chapter.
+4. Do not rewrite history: supersede instead.

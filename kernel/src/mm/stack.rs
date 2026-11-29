@@ -123,7 +123,7 @@ pub fn alloc(size: u64) -> Option<Stack> {
     Some(Stack { base, top, guard })
 }
 
-/// Free a stack allocated by [`alloc`].
+/// Free a stack allocated by [`alloc()`].
 ///
 /// Unmaps the body, invalidates every CPU's TLB once, returns the frames, and
 /// forgets the guard range. The bootstrap and IST stacks are never freed.

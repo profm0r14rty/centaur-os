@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Small spin locks used by the Chiron kernel.
 //!
 //! The crate is `no_std` and has no dependencies. The locking primitives are
