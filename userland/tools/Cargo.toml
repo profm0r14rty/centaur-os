@@ -131,3 +131,19 @@ path = "src/bin/bench.rs"
 [[bin]]
 name = "fsstress"
 path = "src/bin/fsstress.rs"
+
+[[bin]]
+name = "r4fpu"
+path = "src/bin/r4fpu.rs"
+
+[[bin]]
+name = "r4smp"
+path = "src/bin/r4smp.rs"
+
+[[bin]]
+name = "r4kill"
+path = "src/bin/r4kill.rs"
+
+[[bin]]
+name = "r4spin"
+path = "src/bin/r4spin.rs"

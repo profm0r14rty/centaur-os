@@ -70,6 +70,10 @@ const USER_BINS: &[&str] = &[
     "crashlog",
     "bench",
     "fsstress",
+    "r4fpu",
+    "r4smp",
+    "r4kill",
+    "r4spin",
 ];
 
 /// Include `/etc/interactive`, so init starts the shell service.
@@ -86,6 +90,14 @@ static TRACETEST_ISO: AtomicBool = AtomicBool::new(false);
 static BENCH_ISO: AtomicBool = AtomicBool::new(false);
 /// Make the snapshot-rollback entry the default Limine entry.
 static ROLLBACK_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/r4fpu`, so init runs the x87/SSE interleave test.
+static R4FPU_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/r4fpu-avx`, so init runs the AVX variant.
+static R4FPU_AVX_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/r4smp`, so init runs the four-thread/futex/TLB test.
+static R4SMP_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/r4kill`, so init runs the limit/kill/baseline suite.
+static R4KILL_ISO: AtomicBool = AtomicBool::new(false);
 /// CPU count for the next `qtest` case (`qtest --smp N`).
 static QTEST_SMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 /// Whether `--smp` was supplied explicitly (so a case default cannot override it).
@@ -1532,6 +1544,18 @@ expect 20\n";
     if BENCH_ISO.load(Ordering::Relaxed) {
         files.push(file("etc/bench", b"1\n", false));
     }
+    if R4FPU_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/r4fpu", b"1\n", false));
+    }
+    if R4FPU_AVX_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/r4fpu-avx", b"1\n", false));
+    }
+    if R4SMP_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/r4smp", b"1\n", false));
+    }
+    if R4KILL_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/r4kill", b"1\n", false));
+    }
 
     let entries: Vec<centaur_vfs::cpio::Entry<'_>> = files
         .iter()
@@ -1938,6 +1962,10 @@ fn case_function(case: &str) -> Option<CaseFn> {
         "power-init" => power_init_case,
         "smp" => smp_case,
         "smp-sched" => smp_sched_case,
+        "r4-fpu" => r4_fpu_case,
+        "r4-fpu-avx" => r4_fpu_avx_case,
+        "r4-smp" => r4_smp_case,
+        "r4-kill" => r4_kill_case,
         "stress" => stress_case,
         "soak" => soak_case,
         "trace" => trace_case,
@@ -2954,6 +2982,109 @@ fn smp_case() -> Result<(), String> {
         true,
         None,
         180,
+    )
+}
+
+/// R4.1: x87/SSE interleaving on four CPUs.
+fn r4_fpu_case() -> Result<(), String> {
+    if !QTEST_SMP_GIVEN.load(Ordering::Relaxed) {
+        QTEST_SMP.store(4, Ordering::Relaxed);
+    }
+    R4FPU_ISO.store(true, Ordering::Relaxed);
+    run_qtest_full(
+        "r4-fpu",
+        &[],
+        &[
+            "QTEST: fpu x87 ok",
+            "QTEST: fpu sse ok",
+            "QTEST: fpu interleaved ok",
+            "QTEST: fpu avx skipped",
+            "QTEST: r4 init etc/r4fpu status=0",
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        300,
+    )
+}
+
+/// R4.1: AVX state survives interleaved context switches (`-cpu max`).
+fn r4_fpu_avx_case() -> Result<(), String> {
+    if !QTEST_SMP_GIVEN.load(Ordering::Relaxed) {
+        QTEST_SMP.store(4, Ordering::Relaxed);
+    }
+    R4FPU_AVX_ISO.store(true, Ordering::Relaxed);
+    run_qtest_full(
+        "r4-fpu-avx",
+        &[],
+        &[
+            "QTEST: fpu x87 ok",
+            "QTEST: fpu sse ok",
+            "QTEST: fpu avx ok",
+            "QTEST: r4 init etc/r4fpu-avx status=0",
+            "QTEST: boot ok",
+        ],
+        33,
+        Some("max"),
+        &[],
+        true,
+        None,
+        300,
+    )
+}
+
+/// R4.2: four user threads, futex mutex, and targeted TLB shootdown.
+fn r4_smp_case() -> Result<(), String> {
+    if !QTEST_SMP_GIVEN.load(Ordering::Relaxed) {
+        QTEST_SMP.store(4, Ordering::Relaxed);
+    }
+    R4SMP_ISO.store(true, Ordering::Relaxed);
+    run_qtest_full(
+        "r4-smp",
+        &["qtest-r4"],
+        &[
+            "QTEST: r4smp counter ok",
+            "QTEST: r4smp tlb fault",
+            "QTEST: r4smp tlb ok",
+            "QTEST: r4smp remap ok",
+            "QTEST: r4 init etc/r4smp status=0",
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        420,
+    )
+}
+
+/// R4.3: thread limit, kill of spinning/blocked threads, 10k spawn/kill baseline.
+fn r4_kill_case() -> Result<(), String> {
+    if !QTEST_SMP_GIVEN.load(Ordering::Relaxed) {
+        QTEST_SMP.store(4, Ordering::Relaxed);
+    }
+    R4KILL_ISO.store(true, Ordering::Relaxed);
+    run_qtest_full(
+        "r4-kill",
+        &[],
+        &[
+            "QTEST: r4kill threads count=",
+            "QTEST: r4kill spin ok",
+            "QTEST: r4kill chan ok",
+            "QTEST: r4kill baseline cycles=10000",
+            "QTEST: r4 init etc/r4kill status=0",
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        900,
     )
 }
 

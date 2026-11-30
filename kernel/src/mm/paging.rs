@@ -386,6 +386,7 @@ pub fn unmap_pages(base: VirtAddr, pages: usize) -> Result<(), MapError> {
 /// never handed out again, so no other CPU can ever touch that address and a
 /// cross-CPU shootdown is unnecessary. The local flush is still required before
 /// the frames are returned to the allocator.
+#[allow(dead_code)] // only the deferred stack reclaimer calls this today
 pub fn unmap_pages_local(base: VirtAddr, pages: usize) -> Result<(), MapError> {
     unmap_pages_impl(base, pages, false)
 }

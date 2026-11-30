@@ -48,7 +48,7 @@ pub fn run() {
 fn page_fault_cycles() -> u64 {
     use crate::mm::address_space::AddressSpace;
 
-    let Some(mut space) = AddressSpace::new_user() else {
+    let Some(space) = AddressSpace::new_user() else {
         return 0;
     };
     let base = 0x2000_0000u64;

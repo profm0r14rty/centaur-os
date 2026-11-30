@@ -533,12 +533,25 @@ pub fn nop() -> i64 {
 }
 
 /// Create a thread in the current process at `entry`.
-pub fn thread_create(entry: extern "C" fn()) -> i64 {
+///
+/// `affinity_mask == 0` allows any online CPU.
+pub fn thread_create(entry: extern "C" fn(), affinity_mask: u64) -> i64 {
     // SAFETY: `entry` is a function in this process's address space.
     unsafe {
         syscall(
             Syscall::ThreadCreate.number(),
-            [entry as *const () as u64, 0, 0, 0, 0, 0],
+            [entry as *const () as u64, affinity_mask, 0, 0, 0, 0],
+        ) as i64
+    }
+}
+
+/// Register a test probe address (`qtest-r4` only).
+pub fn tlb_probe(address: u64) -> i64 {
+    // SAFETY: this is a no-copy info query; non-test kernels return EINVAL.
+    unsafe {
+        syscall(
+            Syscall::Info.number(),
+            [centaur_abi::INFO_TLB_PROBE, address, 0, 0, 0, 0],
         ) as i64
     }
 }

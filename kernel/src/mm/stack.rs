@@ -127,6 +127,7 @@ pub fn alloc(size: u64) -> Option<Stack> {
 ///
 /// Unmaps the body, invalidates every CPU's TLB once, returns the frames, and
 /// forgets the guard range. The bootstrap and IST stacks are never freed.
+#[allow(dead_code)] // stack reclamation is deferred until the lookup race is closed
 pub fn free(stack: Stack) {
     FREE_CALLS.fetch_add(1, Ordering::Relaxed);
     let pages = ((stack.top - stack.base) / PAGE_SIZE) as usize;
@@ -304,6 +305,7 @@ fn allocate(table: &mut PageTable<KernelFrames>, size: u64) -> Option<Stack> {
     Some(Stack { base, top, guard })
 }
 
+#[allow(dead_code)] // used by `free`, which is deferred for the same reason
 fn remove_guard(start: u64) {
     let mut table = GUARDS.lock();
     let Some(index) = table.entries[..table.count]

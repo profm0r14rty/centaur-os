@@ -14,6 +14,7 @@
 
 pub mod cpuid;
 pub mod descriptor;
+pub mod fpu;
 pub mod trap;
 
 pub use cpuid::{
@@ -24,6 +25,10 @@ pub use descriptor::{
     tss_descriptor, user_code_descriptor, user_data_descriptor, DescriptorTablePointer, IdtEntry,
     KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, TSS_SELECTOR, USER_CODE_SELECTOR,
     USER_DATA_SELECTOR,
+};
+pub use fpu::{
+    round_up_64, FpuMode, FpuSupport, FXSAVE_AREA_BYTES, MAX_AREA_BYTES, XCR0_AVX, XCR0_SSE,
+    XCR0_X87, XSAVE_AVX_BYTES, XSAVE_LEGACY_BYTES,
 };
 pub use trap::{
     page_fault_description, vector_has_error_code, vector_name, PageFaultError, TrapFrame,

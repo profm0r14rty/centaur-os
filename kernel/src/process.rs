@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use centaur_abi::{CapTransfer, Error, SpawnInfo};
 use centaur_cap::{Handle, HandleTable, Rights};
@@ -21,13 +21,15 @@ use centaur_lock::IrqSpinLock;
 use centaur_log::{info, warn};
 use centaur_mm::paging::Permissions;
 use centaur_mm::{PhysAddr, VirtAddr, PAGE_SIZE, USER_SPACE_END};
-use centaur_sched::Class;
+use centaur_sched::{Class, CpuSet};
 
 use crate::kobject::KernelObject;
+use crate::limits;
 use crate::mm::address_space::AddressSpace;
 use crate::mm::{frame, stack};
 use crate::sync::WaitQueue;
-use crate::{percpu, rand, sched, thread};
+use crate::thread::Thread;
+use crate::{percpu, rand, sched, smp, thread};
 
 /// Auxiliary vector tag: end of the vector.
 const AT_NULL: u64 = 0;
@@ -47,14 +49,12 @@ const STACK_RANDOM_WINDOW: u64 = 1 << 30;
 /// Exclusive upper bound for the randomized stack top.
 const STACK_TOP_MAX: u64 = USER_SPACE_END - 1;
 
-/// Lifecycle state of a process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProcessState {
-    /// Running or runnable.
-    Running,
-    /// Exited and awaiting reaping by its parent.
-    Zombie,
-}
+/// Encoded running state in the atomic state word.
+const STATE_RUNNING: u8 = 0;
+/// Encoded zombie state in the atomic state word.
+const STATE_ZOMBIE: u8 = 1;
+/// Sentinel in `exit_status` meaning "still running".
+const EXIT_NONE: i32 = i32::MIN;
 
 /// A running (or runnable) user process.
 pub struct Process {
@@ -64,18 +64,52 @@ pub struct Process {
     pub name: String,
     /// The process's user address space.
     pub address_space: AddressSpace,
-    /// Ids of the process's threads.
+    /// Ids of the process's threads, protected by `threads_lock`.
     pub threads: Vec<u64>,
-    /// Exit status once the process has exited, `None` while it runs.
-    pub exit_status: Option<i32>,
-    /// The process's capability handle table.
+    /// Exit status, or [`EXIT_NONE`] while the process runs.
+    pub exit_status: AtomicI32,
+    /// The process's capability handle table, protected by `handles_lock`.
     pub handles: HandleTable<KernelObject>,
+    /// Serialises handle-table access from threads on different CPUs.
+    pub handles_lock: IrqSpinLock<()>,
+    /// Serialises the thread-id list and the live-thread count transition.
+    pub threads_lock: IrqSpinLock<()>,
+    /// Number of threads that have not exited yet.
+    pub live_threads: AtomicU32,
+    /// Set by `kill`; checked before every return to ring 3.
+    pub kill_pending: AtomicBool,
     /// Parent process pid, or `None` for the root process.
     pub parent: Option<u64>,
     /// Lifecycle state.
-    pub state: ProcessState,
+    pub state: AtomicU8,
     /// Woken when the process exits, so a waiting parent can reap it.
     pub exited: WaitQueue,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // Close every socket exactly once while the handle table still owns the
+        // Arc; the global socket table otherwise keeps a killed process's
+        // connections alive forever.
+        for object in self.handles.values() {
+            if let KernelObject::Socket(entry) = object {
+                crate::socket::shutdown_entry(entry);
+            }
+        }
+        // Dropping the handle table releases VMOs, channels, files, and rings.
+        // The address space is torn down last: its VMO pins and page tables
+        // reference the same frames.
+        let mapped = self.address_space.mapped_bytes();
+        self.address_space.teardown();
+        info!(
+            target: "process",
+            "process {} torn down ({} handles, {} live threads, {} mapped bytes)",
+            self.pid,
+            self.handles.len(),
+            self.live_threads.load(Ordering::Acquire),
+            mapped,
+        );
+    }
 }
 
 // SAFETY: a `Process` is boxed (via `Arc`) in the registry with a stable
@@ -120,10 +154,10 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 /// stack. Used by the self-test and by [`spawn_from_elf`].
 pub fn load(bytes: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Option<LoadedImage> {
     let elf = Elf::parse(bytes).ok()?;
-    let mut space = AddressSpace::new_user()?;
-    map_segments(&mut space, bytes, &elf).ok()?;
+    let space = AddressSpace::new_user()?;
+    map_segments(&space, bytes, &elf).ok()?;
     let stack_top = random_stack_top();
-    let user_rsp = build_user_stack(&mut space, stack_top, args, env, elf.entry())?;
+    let user_rsp = build_user_stack(&space, stack_top, args, env, elf.entry())?;
     Some(LoadedImage {
         space,
         entry: elf.entry(),
@@ -153,6 +187,9 @@ pub fn spawn_from_elf_with_caps(
 
     let mut handles = HandleTable::new();
     for (object, rights) in caps {
+        if handles.len() >= limits::MAX_HANDLES_PER_PROCESS {
+            return None;
+        }
         handles.insert(object.clone(), *rights);
     }
 
@@ -162,10 +199,14 @@ pub fn spawn_from_elf_with_caps(
         name: String::from(name),
         address_space: image.space,
         threads: Vec::new(),
-        exit_status: None,
+        exit_status: AtomicI32::new(EXIT_NONE),
         handles,
+        handles_lock: IrqSpinLock::new(()),
+        threads_lock: IrqSpinLock::new(()),
+        live_threads: AtomicU32::new(1),
+        kill_pending: AtomicBool::new(false),
         parent: None,
-        state: ProcessState::Running,
+        state: AtomicU8::new(STATE_RUNNING),
         exited: WaitQueue::new(),
     });
     let pointer = Arc::as_ptr(&process).cast_mut();
@@ -185,7 +226,10 @@ pub fn spawn_from_elf_with_caps(
     let _guard = percpu::preempt_disable();
     let thread_id = sched::insert_thread(boxed)?;
     // SAFETY: `pointer` refers to the process box stored in `PROCESSES` above.
-    unsafe { (*pointer).threads.push(thread_id) };
+    unsafe {
+        let _guard = (*pointer).threads_lock.lock();
+        (*pointer).threads.push(thread_id);
+    }
 
     info!(
         target: "process",
@@ -209,22 +253,134 @@ pub fn exit_current(status: i32) -> ! {
         // SAFETY: `current` is a live thread owned by the scheduler.
         let process = unsafe { (*current).process };
         if !process.is_null() {
-            // SAFETY: `process` points at a live process in the registry.
-            let pid = unsafe {
-                (*process).exit_status = Some(status);
-                (*process).state = ProcessState::Zombie;
-                (*process).exited.wake_all();
-                (*process).pid
-            };
-            info!(target: "process", "process {pid} exited with status {status}");
-            reparent_children(pid);
+            // A process-wide exit terminates every thread, not just the caller.
+            terminate_process(process, status);
         }
     }
     sched::exit_current()
 }
 
+/// Signal number reported when a user process is force-killed.
+pub const SIGKILL: i32 = 9;
 /// Signal number reported when a user process hits an unrecoverable fault.
 pub const SIGSEGV: i32 = 11;
+
+/// Mark a process a zombie, wake its threads, and interrupt blocked waits.
+///
+/// Idempotent: the first caller wins the exit status. Every thread is left
+/// interrupted so a blocking syscall returns `EINTR` and the return-to-user
+/// check terminates it before it can run user code again.
+pub fn terminate_process(process: *mut Process, status: i32) {
+    if process.is_null() {
+        return;
+    }
+    // SAFETY: `process` is a live registry entry.
+    let process_ref = unsafe { &*process };
+    if process_ref
+        .state
+        .compare_exchange(
+            STATE_RUNNING,
+            STATE_ZOMBIE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        process_ref.exit_status.store(status, Ordering::Release);
+        reparent_children(process_ref.pid);
+        info!(
+            target: "process",
+            "process {} exited with status {status}",
+            process_ref.pid
+        );
+    }
+    process_ref.kill_pending.store(true, Ordering::Release);
+    process_ref.exited.wake_all();
+
+    let ids = {
+        let _guard = process_ref.threads_lock.lock();
+        process_ref.threads.clone()
+    };
+    for id in ids {
+        let Some(thread) = sched::lookup(id) else {
+            continue;
+        };
+        // SAFETY: the id table publishes live threads.
+        unsafe {
+            (*thread).interrupt();
+            if (*thread).state() == thread::ThreadState::Running {
+                // Wake every CPU: `last_cpu` can be stale after a migration and
+                // a spinner must take a trap to observe the kill flag.
+                for cpu in 0..percpu::MAX_CPUS as u32 {
+                    if smp::online_bit(cpu) {
+                        smp::resched_cpu(cpu);
+                    }
+                }
+            }
+        }
+        if sched::retire_off_cpu(id) {
+            continue;
+        }
+        sched::wake(id);
+        sched::force_wake(id);
+    }
+}
+
+/// Called by the scheduler after a dead thread's final switch.
+///
+/// The thread object can still be referenced by the registry at this point, but
+/// its kernel stack and address space are no longer in use. This is the only
+/// place the per-process live count is decremented, so `wait` cannot reap a
+/// process while a thread is still running on its `CR3`.
+pub fn on_thread_retired(thread: *mut Thread) {
+    if thread.is_null() {
+        return;
+    }
+    // SAFETY: the scheduler passes a live thread object.
+    let process = unsafe { (*thread).process };
+    // SAFETY: the scheduler passes a live thread object.
+    if process.is_null() || unsafe { (*thread).exit_accounted.swap(true, Ordering::AcqRel) } {
+        return;
+    }
+    // SAFETY: `process` is kept alive by the registry until every thread has
+    // retired and the parent reaps it.
+    let process_ref = unsafe { &*process };
+    // SAFETY: the scheduler passes a live thread object.
+    let id = unsafe { (*thread).id };
+    crate::futex::remove_thread(id);
+    {
+        let _guard = process_ref.threads_lock.lock();
+        // SAFETY: the lock serialises the list; the process is live.
+        unsafe { (*process).threads.retain(|queued| *queued != id) };
+    }
+    let remaining = process_ref.live_threads.fetch_sub(1, Ordering::AcqRel) - 1;
+    if remaining == 0 {
+        if process_ref
+            .state
+            .compare_exchange(
+                STATE_RUNNING,
+                STATE_ZOMBIE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            process_ref.exit_status.store(0, Ordering::Release);
+            reparent_children(process_ref.pid);
+        }
+        process_ref.exited.wake_all();
+    }
+}
+
+/// Whether the current process has a pending kill.
+pub fn kill_pending() -> bool {
+    let process = current_process();
+    if process.is_null() {
+        return false;
+    }
+    // SAFETY: `process` is the live process of the running thread.
+    unsafe { (*process).kill_pending.load(Ordering::Acquire) }
+}
 
 /// Return the exit status of a zombie process without reaping it.
 #[allow(dead_code)] // called by the qtest-negative kernel build
@@ -232,8 +388,12 @@ pub fn exit_status_of(pid: u64) -> Option<i32> {
     let registry = PROCESSES.lock();
     registry
         .iter()
-        .find(|process| process.pid == pid && process.state == ProcessState::Zombie)
-        .and_then(|process| process.exit_status)
+        .find(|process| {
+            process.state.load(Ordering::Acquire) == STATE_ZOMBIE
+                && process.exit_status.load(Ordering::Acquire) != EXIT_NONE
+        })
+        .filter(|process| process.pid == pid)
+        .map(|process| process.exit_status.load(Ordering::Acquire))
 }
 
 /// Reparent every child of `pid` to init (pid 1).
@@ -258,7 +418,7 @@ pub fn is_zombie(pid: u64) -> bool {
         return true;
     }
     // SAFETY: `find_process` returns a live registry entry.
-    unsafe { (*process).state == ProcessState::Zombie }
+    unsafe { (*process).state.load(Ordering::Acquire) == STATE_ZOMBIE }
 }
 
 /// Reserve PID 1 for the init process.
@@ -281,9 +441,10 @@ pub fn process_count() -> u64 {
 pub fn snapshot_entry(index: usize) -> Option<(u64, u32, String)> {
     let registry = PROCESSES.lock();
     let process = registry.get(index)?;
-    let state = match process.state {
-        ProcessState::Running => centaur_abi::PROCESS_STATE_RUNNING,
-        ProcessState::Zombie => centaur_abi::PROCESS_STATE_ZOMBIE,
+    let state = if process.state.load(Ordering::Acquire) == STATE_ZOMBIE {
+        centaur_abi::PROCESS_STATE_ZOMBIE
+    } else {
+        centaur_abi::PROCESS_STATE_RUNNING
     };
     Some((process.pid, state, process.name.clone()))
 }
@@ -296,6 +457,19 @@ pub fn current_process() -> *mut Process {
     }
     // SAFETY: `current` is a live thread owned by the scheduler.
     unsafe { (*current).process }
+}
+
+/// Resolve a user page fault in the current thread's process.
+///
+/// Returns `true` when the fault was a demand-zero page and has been mapped.
+pub fn handle_current_fault(address: u64, write: bool) -> bool {
+    let process = current_process();
+    if process.is_null() {
+        return false;
+    }
+    // SAFETY: `process` is the live process of the running thread. Its address
+    // space owns the lock that serialises this fault against other threads.
+    unsafe { (*process).address_space.handle_fault(address, write) }
 }
 
 /// Find a process by pid, or null.
@@ -322,16 +496,152 @@ fn resolve_handle(
     required: Rights,
 ) -> Result<KernelObject, Error> {
     let handle = Handle::from_raw(handle_raw);
-    // SAFETY: `process` is live; its table is only mutated by the owning thread.
-    let (object, rights) = unsafe {
-        let object = (*process).handles.get(handle).ok_or(Error::Ebadf)?.clone();
-        let rights = (*process).handles.rights(handle).ok_or(Error::Ebadf)?;
-        (object, rights)
-    };
+    // SAFETY: `process` is live and resolve_handle_locked serialises the table.
+    let (object, rights) = unsafe { resolve_handle_locked(process, handle) }?;
     if !rights.contains(required) {
         return Err(Error::Eperm);
     }
     Ok(object)
+}
+
+/// Insert a handle, enforcing the per-process limit and serialising the table.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn insert_handle(
+    process: *mut Process,
+    object: KernelObject,
+    rights: Rights,
+) -> Result<Handle, Error> {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &mut *process };
+    let _guard = process_ref.handles_lock.lock();
+    if process_ref.handles.len() >= limits::MAX_HANDLES_PER_PROCESS {
+        return Err(Error::Enomem);
+    }
+    Ok(process_ref.handles.insert(object, rights))
+}
+
+/// Duplicate a handle under the table lock, enforcing the handle limit.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn dup_handle(
+    process: *mut Process,
+    handle: Handle,
+    rights_mask: Rights,
+) -> Result<Handle, Error> {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &mut *process };
+    let _guard = process_ref.handles_lock.lock();
+    if process_ref.handles.len() >= limits::MAX_HANDLES_PER_PROCESS {
+        return Err(Error::Enomem);
+    }
+    process_ref
+        .handles
+        .dup(handle, rights_mask)
+        .map_err(|error| match error {
+            centaur_cap::CapError::BadHandle => Error::Ebadf,
+            centaur_cap::CapError::MissingRight => Error::Eperm,
+        })
+}
+
+/// Resolve a handle while holding the process handle-table lock.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn resolve_handle_locked(
+    process: *mut Process,
+    handle: Handle,
+) -> Result<(KernelObject, Rights), Error> {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &*process };
+    let _guard = process_ref.handles_lock.lock();
+    let object = process_ref.handles.get(handle).ok_or(Error::Ebadf)?.clone();
+    let rights = process_ref.handles.rights(handle).ok_or(Error::Ebadf)?;
+    Ok((object, rights))
+}
+
+/// Drop a handle while holding the process handle-table lock.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn drop_handle_locked(process: *mut Process, handle: Handle) -> bool {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &mut *process };
+    let _guard = process_ref.handles_lock.lock();
+    process_ref.handles.drop(handle)
+}
+
+/// Number of live handles.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn handle_count(process: *mut Process) -> usize {
+    // SAFETY: forwarded from the caller.
+    // SAFETY: forwarded from the caller; the guard is dropped at the end.
+    unsafe {
+        let process_ref = &*process;
+        let _guard = process_ref.handles_lock.lock();
+        process_ref.handles.len()
+    }
+}
+
+/// Number of handles of one kernel-object kind.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn count_handles_of_kind(process: *mut Process, kind: u32) -> usize {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &*process };
+    let _guard = process_ref.handles_lock.lock();
+    process_ref
+        .handles
+        .values()
+        .filter(|object| object.kind() == kind)
+        .count()
+}
+
+/// Bytes of VMO-backed storage referenced by the handle table.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn accounted_vmo_bytes(process: *mut Process) -> u64 {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &*process };
+    let _guard = process_ref.handles_lock.lock();
+    process_ref
+        .handles
+        .values()
+        .map(KernelObject::accounted_bytes)
+        .sum()
+}
+
+/// Reserve a thread slot and publish `id` in the process's thread list.
+///
+/// # Safety
+///
+/// `process` must be a live process and `id` must name a thread that has just
+/// been inserted into the scheduler.
+pub unsafe fn add_thread(process: *mut Process, id: u64) -> Result<(), Error> {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &*process };
+    let _guard = process_ref.threads_lock.lock();
+    if process_ref.live_threads.load(Ordering::Acquire) as usize >= limits::MAX_THREADS_PER_PROCESS
+    {
+        return Err(Error::Enomem);
+    }
+    // SAFETY: the lock serialises the Vec; the caller owns publication.
+    unsafe { (*process).threads.push(id) };
+    process_ref.live_threads.fetch_add(1, Ordering::AcqRel);
+    Ok(())
 }
 
 /// The process id of the current process (0 for a kernel thread).
@@ -460,10 +770,14 @@ fn create_child(
         name: String::from(name),
         address_space: image.space,
         threads: Vec::new(),
-        exit_status: None,
+        exit_status: AtomicI32::new(EXIT_NONE),
         handles: HandleTable::new(),
+        handles_lock: IrqSpinLock::new(()),
+        threads_lock: IrqSpinLock::new(()),
+        live_threads: AtomicU32::new(0),
+        kill_pending: AtomicBool::new(false),
         parent: parent_pid,
-        state: ProcessState::Running,
+        state: AtomicU8::new(STATE_RUNNING),
         exited: WaitQueue::new(),
     });
     let child_ptr = Arc::as_ptr(&child).cast_mut();
@@ -474,15 +788,16 @@ fn create_child(
         for transfer in initial_caps {
             let handle = Handle::from_raw(transfer.handle);
             let mask = Rights::from_bits_retain(transfer.rights as u32);
-            // SAFETY: `parent` is live; its table is only mutated by this thread.
-            let (object, rights) = unsafe {
-                let object = (*parent).handles.get(handle).ok_or(Error::Ebadf)?.clone();
-                let rights = (*parent).handles.rights(handle).ok_or(Error::Ebadf)?;
-                (object, rights)
-            };
+            // SAFETY: `parent` is live; the helper locks its table.
+            let (object, rights) = unsafe { resolve_handle_locked(parent, handle) }?;
             let attenuated = rights & mask;
             // SAFETY: `child_ptr` is the process being constructed.
-            unsafe { (*child_ptr).handles.insert(object, attenuated) };
+            unsafe {
+                if (*child_ptr).handles.len() >= limits::MAX_HANDLES_PER_PROCESS {
+                    return Err(Error::Enomem);
+                }
+                (*child_ptr).handles.insert(object, attenuated)
+            };
         }
     }
 
@@ -504,14 +819,27 @@ fn spawn_child(
 ) -> Result<(u64, Handle), Error> {
     let (child, entry, user_rsp) = create_child(parent, bytes, name, initial_caps, args, env)?;
     let pid = child.pid;
+    // Check the thread limit before allocating the kernel stack or publishing
+    // the thread. `add_thread` re-checks under the process lock.
+    // SAFETY: `child` is live.
+    if unsafe {
+        (*Arc::as_ptr(&child).cast_mut())
+            .live_threads
+            .load(Ordering::Acquire)
+    } as usize
+        >= limits::MAX_THREADS_PER_PROCESS
+    {
+        return Err(Error::Enomem);
+    }
     // Give the parent a handle to its child. This is how init waits for and
     // restarts services; the child does not inherit it.
-    // SAFETY: `parent` is live and its table is only mutated by this thread.
+    // SAFETY: `parent` is live and insert_handle serialises its table.
     let handle = unsafe {
-        (*parent).handles.insert(
+        insert_handle(
+            parent,
             KernelObject::Process(Arc::clone(&child)),
             Rights::WAIT | Rights::KILL,
-        )
+        )?
     };
     let child_ptr = Arc::as_ptr(&child).cast_mut();
     let kernel_stack = stack::alloc(sched::THREAD_STACK_SIZE).ok_or(Error::Enomem)?;
@@ -527,7 +855,7 @@ fn spawn_child(
     let _guard = percpu::preempt_disable();
     let thread_id = sched::insert_thread(new_thread).ok_or(Error::Enomem)?;
     // SAFETY: `child_ptr` is the registered child process.
-    unsafe { (*child_ptr).threads.push(thread_id) };
+    unsafe { add_thread(child_ptr, thread_id)? };
     info!(target: "process", "spawned child process {pid}");
     Ok((pid, handle))
 }
@@ -548,16 +876,29 @@ pub fn wait(parent: *mut Process, proc_handle: u64) -> Result<u64, Error> {
             return Err(Error::Echild);
         }
         // SAFETY: `child_ptr` is a live process in the registry.
-        let state = unsafe { (*child_ptr).state };
-        if state == ProcessState::Zombie {
+        let zombie = unsafe { (*child_ptr).state.load(Ordering::Acquire) == STATE_ZOMBIE };
+        // SAFETY: `child_ptr` is a live process in the registry.
+        let live = unsafe { (*child_ptr).live_threads.load(Ordering::Acquire) };
+        if zombie && live == 0 {
             break;
         }
-        // SAFETY: `child_ptr` is live.
-        unsafe { (*child_ptr).exited.wait() };
+        // Poll at 1 ms rather than queueing on `exited`: the child may retire
+        // between the check above and the queue insertion, and a plain
+        // `WaitQueue::wait` cannot recheck the process predicate. A short poll
+        // closes that lost-wakeup window on SMP.
+        sched::sleep_ns(1_000_000);
     }
 
     let child = reap(child_pid).ok_or(Error::Echild)?;
-    Ok(child.exit_status.unwrap_or(0) as u64)
+    let status = child.exit_status.load(Ordering::Acquire);
+    // The child is fully retired; the parent no longer needs its handle. Drop it
+    // before returning so the process Arc (and its address space) can be torn
+    // down even if the parent never calls cap_drop.
+    // SAFETY: `parent` is live.
+    unsafe { drop_handle_locked(parent, Handle::from_raw(proc_handle)) };
+    drop(object);
+    drop(child);
+    Ok(if status == EXIT_NONE { 0 } else { status } as u64)
 }
 
 /// `kill`: terminate the process referenced by `proc_handle`, requiring the
@@ -573,28 +914,33 @@ pub fn kill(parent: *mut Process, proc_handle: u64) -> Result<u64, Error> {
     if target.is_null() {
         return Err(Error::Echild);
     }
-    // Mark the target a zombie; its threads drain when they next exit. For a
-    // single-threaded target this is a full termination.
-    // SAFETY: `target` is a live process in the registry.
-    unsafe {
-        if (*target).state == ProcessState::Running {
-            (*target).state = ProcessState::Zombie;
-            (*target).exit_status = Some(-9); // SIGKILL-like
-            (*target).exited.wake_all();
-        }
-    }
+    terminate_process(target, -SIGKILL);
     info!(target: "process", "killed process {target_pid}");
     Ok(0)
 }
 
 /// `thread_create`: spawn a new thread in the current process at `entry_rip`.
-pub fn thread_create(parent: *mut Process, entry_rip: u64) -> Result<u64, Error> {
+///
+/// `affinity_mask == 0` allows every online CPU. A non-zero mask is intersected
+/// with the online set and rejected when the intersection is empty, so userland
+/// cannot create a thread that can never run.
+pub fn thread_create(
+    parent: *mut Process,
+    entry_rip: u64,
+    affinity_mask: u64,
+) -> Result<u64, Error> {
     let parent = non_null_process(parent)?;
+    // SAFETY: `parent` is live.
+    if unsafe { (*parent).live_threads.load(Ordering::Acquire) } as usize
+        >= limits::MAX_THREADS_PER_PROCESS
+    {
+        return Err(Error::Enomem);
+    }
     let stack_top = random_stack_top();
-    // SAFETY: `parent` is live and owns its address space; it is mutated only
-    // from the current thread's syscall on a single CPU.
+    // SAFETY: `parent` is live and owns its address space; the space has its
+    // own lock for concurrent threads.
     let user_rsp =
-        unsafe { build_user_stack(&mut (*parent).address_space, stack_top, &[], &[], entry_rip) }
+        unsafe { build_user_stack(&(*parent).address_space, stack_top, &[], &[], entry_rip) }
             .ok_or(Error::Enomem)?;
     let kernel_stack = stack::alloc(sched::THREAD_STACK_SIZE).ok_or(Error::Enomem)?;
     let new_thread = Arc::new(thread::Thread::new_user(
@@ -606,10 +952,23 @@ pub fn thread_create(parent: *mut Process, entry_rip: u64) -> Result<u64, Error>
         user_rsp,
         Class::Normal,
     ));
+    let online = CpuSet::from_mask(smp::online_mask());
+    let requested = if affinity_mask == 0 {
+        online
+    } else {
+        CpuSet::from_mask(affinity_mask).intersection(online)
+    };
+    if requested.is_empty() {
+        return Err(Error::Einval);
+    }
+    // Threads created by userland may run on any online CPU unless the caller
+    // asked for a specific mask. Process main threads stay on their spawning
+    // CPU until the address-space handoff is fully validated.
+    new_thread.set_affinity(requested);
     let _guard = percpu::preempt_disable();
     let thread_id = sched::insert_thread(new_thread).ok_or(Error::Enomem)?;
     // SAFETY: `parent` is live.
-    unsafe { (*parent).threads.push(thread_id) };
+    unsafe { add_thread(parent, thread_id)? };
     Ok(thread_id)
 }
 
@@ -623,7 +982,7 @@ fn non_null_process(process: *mut Process) -> Result<*mut Process, Error> {
 }
 
 /// Map every load segment with its exact permissions, copying file data in.
-fn map_segments(space: &mut AddressSpace, bytes: &[u8], elf: &Elf) -> Result<(), LoadError> {
+fn map_segments(space: &AddressSpace, bytes: &[u8], elf: &Elf) -> Result<(), LoadError> {
     for segment in elf.segments() {
         if segment.mem_size == 0 {
             continue;
@@ -709,7 +1068,7 @@ fn copy_page(bytes: &[u8], segment: &Segment, page: u64, physical: PhysAddr) {
 
 /// Build a guard-paged user stack at `stack_top`, returning the initial `RSP`.
 fn build_user_stack(
-    space: &mut AddressSpace,
+    space: &AddressSpace,
     stack_top: u64,
     args: &[&[u8]],
     env: &[&[u8]],
@@ -915,10 +1274,14 @@ pub fn lifecycle_self_test() -> bool {
         name: String::from("self-test"),
         address_space: parent_space,
         threads: Vec::new(),
-        exit_status: None,
+        exit_status: core::sync::atomic::AtomicI32::new(i32::MIN),
         handles: HandleTable::new(),
+        handles_lock: centaur_lock::IrqSpinLock::new(()),
+        threads_lock: centaur_lock::IrqSpinLock::new(()),
+        live_threads: core::sync::atomic::AtomicU32::new(1),
+        kill_pending: core::sync::atomic::AtomicBool::new(false),
         parent: None,
-        state: ProcessState::Running,
+        state: core::sync::atomic::AtomicU8::new(0),
         exited: WaitQueue::new(),
     };
     let parent_ptr: *mut Process = &mut parent;
@@ -963,8 +1326,12 @@ pub fn lifecycle_self_test() -> bool {
     let child_ptr = Arc::as_ptr(&child).cast_mut();
     // SAFETY: `child` is live and registered.
     unsafe {
-        (*child_ptr).state = ProcessState::Zombie;
-        (*child_ptr).exit_status = Some(42);
+        (*child_ptr)
+            .state
+            .store(STATE_ZOMBIE, core::sync::atomic::Ordering::Release);
+        (*child_ptr)
+            .exit_status
+            .store(42, core::sync::atomic::Ordering::Release);
     }
     let wait_handle = parent
         .handles

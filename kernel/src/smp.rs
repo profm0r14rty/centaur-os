@@ -377,6 +377,9 @@ unsafe extern "C" fn ap_entry(info: &MpInfo) -> ! {
     gdt::init(index, idle_top);
     idt::init(index);
     features::init_ap();
+    if !crate::syscall::init_ap() {
+        fail(index, "cannot program SYSCALL MSRs");
+    }
     if !apic::init_ap() {
         fail(index, "local APIC did not come up");
     }

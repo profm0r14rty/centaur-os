@@ -189,6 +189,9 @@ impl ChannelEnd {
             sched::block_current();
             let _ = peer.waiters.lock().remove(id);
             cpu::write_flags(flags);
+            if thread::interrupted() {
+                return Err(Error::Eintr);
+            }
         }
     }
 
@@ -251,6 +254,9 @@ impl ChannelEnd {
             sched::block_current();
             let _ = own.waiters.lock().remove(id);
             cpu::write_flags(flags);
+            if thread::interrupted() {
+                return Err(Error::Eintr);
+            }
         }
     }
 
@@ -363,7 +369,7 @@ pub unsafe fn send_from_process(
         }
         for transfer in transfers {
             // SAFETY: as above; the handle was just resolved.
-            let dropped = unsafe { (*process).handles.drop(transfer.handle) };
+            let dropped = unsafe { crate::process::drop_handle_locked(process, transfer.handle) };
             if !dropped {
                 return Err(Error::Ebadf);
             }
@@ -393,12 +399,20 @@ pub unsafe fn recv_into_process(
     let Some(message) = end.recv(data.len(), handles.len(), block)? else {
         return Ok(None);
     };
+    // The receive popped the message before the receiver's table is known to
+    // have room. Put it back instead of losing it when the handle limit is hit.
+    // SAFETY: `process` is live.
+    if unsafe { crate::process::handle_count(process) } + message.handles.len()
+        > crate::limits::MAX_HANDLES_PER_PROCESS
+    {
+        end.reinsert(message);
+        return Err(Error::Enomem);
+    }
     let length = message.data.len();
     data[..length].copy_from_slice(&message.data);
     for (index, (object, rights)) in message.handles.into_iter().enumerate() {
-        // SAFETY: this thread owns the handle table and does not block between
-        // the receive and the insertion.
-        let handle = unsafe { (*process).handles.insert(object, rights) };
+        // SAFETY: `process` is live and insert_handle serialises the table.
+        let handle = unsafe { crate::process::insert_handle(process, object, rights) }?;
         handles[index] = handle.to_raw();
     }
     Ok(Some(length))
@@ -426,10 +440,14 @@ pub fn self_test() -> bool {
         name: alloc::string::String::from("test"),
         address_space: space_a,
         threads: Vec::new(),
-        exit_status: None,
+        exit_status: core::sync::atomic::AtomicI32::new(i32::MIN),
         handles: centaur_cap::HandleTable::new(),
+        handles_lock: centaur_lock::IrqSpinLock::new(()),
+        threads_lock: centaur_lock::IrqSpinLock::new(()),
+        live_threads: core::sync::atomic::AtomicU32::new(1),
+        kill_pending: core::sync::atomic::AtomicBool::new(false),
         parent: None,
-        state: crate::process::ProcessState::Running,
+        state: core::sync::atomic::AtomicU8::new(0),
         exited: WaitQueue::new(),
     };
     let mut bob = Process {
@@ -437,10 +455,14 @@ pub fn self_test() -> bool {
         name: alloc::string::String::from("test"),
         address_space: space_b,
         threads: Vec::new(),
-        exit_status: None,
+        exit_status: core::sync::atomic::AtomicI32::new(i32::MIN),
         handles: centaur_cap::HandleTable::new(),
+        handles_lock: centaur_lock::IrqSpinLock::new(()),
+        threads_lock: centaur_lock::IrqSpinLock::new(()),
+        live_threads: core::sync::atomic::AtomicU32::new(1),
+        kill_pending: core::sync::atomic::AtomicBool::new(false),
         parent: None,
-        state: crate::process::ProcessState::Running,
+        state: core::sync::atomic::AtomicU8::new(0),
         exited: WaitQueue::new(),
     };
     let alice_ptr: *mut Process = &mut alice;

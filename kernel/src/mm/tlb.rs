@@ -31,12 +31,23 @@ use crate::{apic, cpu, percpu, smp};
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Last epoch each CPU has flushed.
 static SEEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Number of shootdown IPIs each CPU has handled, for timeout diagnostics.
+static HANDLED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// Invalidate every mapping on every online CPU.
 pub fn flush_all() {
-    let online = smp::online_mask();
+    flush_mask(smp::online_mask());
+}
+
+/// Invalidate translations on the CPUs in `mask` (plus the local CPU).
+///
+/// `mask` names the CPUs that may have the address space loaded. A caller that
+/// changes a user page table must pass the space's CPU mask; kernel mappings
+/// use [`flush_all`]. The local CPU is always flushed, even when it is not in
+/// the mask, because a migration may leave a stale local entry behind.
+pub fn flush_mask(mask: u64) {
     let self_bit = 1u64 << percpu::cpu_index();
-    let targets = online & !self_bit;
+    let targets = mask & !self_bit & smp::online_mask();
     if targets == 0 {
         cpu::flush_tlb();
         return;
@@ -91,9 +102,11 @@ pub fn flush_all() {
                 {
                     warn!(
                         target: "tlb",
-                        "shootdown timeout waiting for cpu {} epoch {}",
+                        "shootdown timeout waiting for cpu {} epoch {} seen={} handled={}",
                         cpu_index,
                         epoch,
+                        SEEN[cpu_index as usize].load(Ordering::Acquire),
+                        HANDLED[cpu_index as usize].load(Ordering::Acquire),
                     );
                     break;
                 }
@@ -123,7 +136,9 @@ fn retransmit(cpu_index: u32, epoch: u64) {
 
 /// Handle an `IPI_TLB` on the target CPU.
 pub fn handle_ipi() {
+    let cpu = percpu::cpu_index();
+    HANDLED[cpu as usize].fetch_add(1, Ordering::Relaxed);
     let epoch = EPOCH.load(Ordering::Acquire);
     cpu::flush_tlb();
-    SEEN[percpu::cpu_index() as usize].store(epoch, Ordering::Release);
+    SEEN[cpu as usize].store(epoch, Ordering::Release);
 }

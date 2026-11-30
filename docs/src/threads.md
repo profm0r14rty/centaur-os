@@ -139,3 +139,13 @@ is implemented with two `GS`-relative instructions.
 - Thread stacks are leaked on exit; a later phase will reap them after the
   switch.
 - The FPU/XSAVE area is reserved but not saved.
+
+## FPU, SSE, and AVX (R4.1)
+
+Each thread owns an `FpuSlot`. The save area is sized from CPUID leaf 0xD and
+allocated lazily on the first FPU instruction: a thread without an area runs
+with `CR0.TS` set, and the `#NM` handler allocates, initialises (x87 CW `0x037F`,
+MXCSR `0x1F80`), restores, and clears `TS`. State is switched eagerly on every
+context switch with `XSAVEC`, `XSAVEOPT`, `XSAVE`, or `FXSAVE`. The kernel stays
+soft-float; userland is built with SSE2. AVX is enabled only when CPUID advertises
+the YMM component and the area covers it. See ADR-0033.

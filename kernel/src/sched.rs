@@ -254,14 +254,6 @@ pub fn spawn_unbound(name: &str, entry: extern "C" fn() -> !, class: Class) -> O
 pub fn insert_thread(boxed: Arc<Thread>) -> Option<u64> {
     let pointer = Arc::as_ptr(&boxed).cast_mut();
     let class = boxed.class;
-    // User address spaces are still activated through one global `CURRENT`;
-    // pin user threads to the spawning CPU until that becomes per-CPU.
-    // SAFETY: the thread is not published yet, so no other CPU can observe it.
-    unsafe {
-        if !(*pointer).process.is_null() {
-            (*pointer).set_affinity(CpuSet::one(percpu::cpu_id()));
-        }
-    }
     let (id, stored_name) = {
         let mut guard = SCHED.lock();
         let scheduler = guard.as_mut()?;
@@ -282,14 +274,17 @@ pub fn insert_thread(boxed: Arc<Thread>) -> Option<u64> {
         (id, stored_name)
     };
 
-    // The spawning CPU is the hint. A thread whose affinity is still the
-    // "any CPU" sentinel is pinned here: deterministic kernel self-tests and
-    // user threads (until activation is per-CPU) must not migrate. Only
-    // `spawn_unbound` opts into migration.
+    // Kernel threads default to the spawning CPU so deterministic self-tests
+    // keep their ordering. User threads default to the online set: their
+    // address space is activated per CPU, so there is no reason to pin them.
+    // `spawn_unbound` and `thread_create` can still choose an explicit mask.
     // SAFETY: the thread is not published yet, so this CPU has exclusive
     // access to its affinity field.
     let mut affinity = unsafe { (*pointer).affinity() };
     if affinity.mask() == u64::MAX {
+        // SAFETY: the thread is not published yet.
+        // The initial thread of a spawned process stays on the spawning CPU;
+        // `thread_create` can place additional threads on any online CPU.
         affinity = CpuSet::one(percpu::cpu_id());
         // SAFETY: the thread is not published yet.
         unsafe { (*pointer).set_affinity(affinity) };
@@ -335,9 +330,6 @@ fn enqueue(thread: *mut Thread, cpu: u32) -> bool {
     if queue.push(id).is_err() {
         return false;
     }
-    // SAFETY: the thread is owned by an `Arc` in the registry; the queue lock
-    // serialises the flag with the matching pop.
-    unsafe { (*thread).on_queue.store(true, Ordering::Release) };
     LOAD[index].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -400,6 +392,75 @@ pub fn wake(id: u64) {
         // The thread has not blocked yet: the pending bit is already published.
         WakeResult::Pending | WakeResult::Dead => {}
     }
+}
+
+/// Force a Runnable thread that is not linked into a run queue back onto one.
+///
+/// Used by process teardown after a kill: a thread can be left Runnable but
+/// unqueued if a timer and a wake raced. Unlike a normal wake this also clears
+/// the pending bit, because the kill is the reason the thread must run.
+pub fn force_wake(id: u64) {
+    let Some(thread) = lookup(id) else {
+        return;
+    };
+    // SAFETY: the table publishes live threads.
+    let (state, on_queue, affinity, hint) = unsafe {
+        (
+            (*thread).state(),
+            (*thread).on_queue.load(Ordering::Acquire),
+            (*thread).affinity(),
+            (*thread).last_cpu.load(Ordering::Relaxed),
+        )
+    };
+    // SAFETY: the table publishes live threads.
+    if state != ThreadState::Runnable || unsafe { (*thread).on_cpu.load(Ordering::Acquire) } {
+        return;
+    }
+    // Kill is terminal: forget a stale queue flag and link the thread exactly
+    // once. A thread that is actually Running has state Running, not Runnable.
+    let _ = on_queue;
+    // SAFETY: as above.
+    unsafe {
+        (*thread)
+            .state
+            .fetch_and(!thread::WAKE_BIT, Ordering::AcqRel);
+        (*thread).on_queue.store(false, Ordering::Release);
+    }
+    let target = choose_cpu(affinity, online_set(), hint).unwrap_or(percpu::cpu_id());
+    if enqueue(thread, target) && target != percpu::cpu_id() {
+        smp::resched_cpu(target);
+    }
+}
+
+/// Retire a killed thread that is not currently executing on any CPU.
+///
+/// A blocked or queued thread cannot run the return-to-user kill check, so kill
+/// removes it from every run queue, marks it dead, and performs the normal
+/// retirement accounting. A thread with `on_cpu` set is still executing (or
+/// between selection and switch) and must be left to the IPI/return path.
+pub fn retire_off_cpu(id: u64) -> bool {
+    let Some(thread) = lookup(id) else {
+        return false;
+    };
+    // SAFETY: the table publishes live threads.
+    let (state, on_cpu) = unsafe { ((*thread).state(), (*thread).on_cpu.load(Ordering::Acquire)) };
+    if state == ThreadState::Running || on_cpu {
+        return false;
+    }
+    for (index, queue) in QUEUES.iter().enumerate() {
+        let mut queue = queue.lock();
+        if queue.remove(id) {
+            LOAD[index].fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    // SAFETY: the thread is published and was removed from every queue.
+    unsafe {
+        (*thread).on_queue.store(false, Ordering::Release);
+        (*thread).set_state(ThreadState::Dead);
+        (*thread).switched_out.store(true, Ordering::Release);
+    }
+    crate::process::on_thread_retired(thread);
+    true
 }
 
 /// Sleep until the absolute tick `deadline`.
@@ -504,8 +565,13 @@ fn note_previous() {
     // SAFETY: the previous pointer was installed by the scheduler on this CPU
     // and refers to a live (possibly dead) thread.
     unsafe {
+        (*previous).on_cpu.store(false, Ordering::Release);
         if (*previous).state() == ThreadState::Dead {
             (*previous).switched_out.store(true, Ordering::Release);
+            // The process's live-thread count drops only after the final
+            // switch, so `wait` can never reap an address space that is still
+            // loaded on this CPU.
+            crate::process::on_thread_retired(previous);
         }
     }
 }
@@ -566,14 +632,17 @@ pub fn reap(current: *mut Thread) {
                     break;
                 }
             }
-            drop(removed);
+            // Do not free the Thread object yet: another CPU may have loaded
+            // this pointer from THREAD_TABLE before the slot was cleared.
+            // SAFETY: `pointer` is still owned by `removed`; a dead thread is
+            // never selected, so its stack/FPU area is unreachable.
+            unsafe { (*pointer).fpu.free() };
+            core::mem::forget(removed);
         }
     }
-    for stack in stacks.iter().take(count) {
-        if stack.top != 0 {
-            stack::free(*stack);
-        }
-    }
+    // Kernel stacks are retained: a racing lookup can still hold a dead
+    // thread pointer. R4.2 keeps the thread object alive for the same reason.
+    let _ = &stacks[..count];
 }
 
 /// Called by the new-thread trampoline before the entry function.
@@ -581,6 +650,19 @@ pub fn reap(current: *mut Thread) {
 pub extern "C" fn centaur_thread_start() {
     note_previous();
     reap(percpu::current());
+}
+
+/// Consume the outgoing thread record on the first kernel entry of a new user
+/// thread.
+///
+/// A brand-new user thread reaches ring 3 without passing through
+/// `centaur_thread_start`; the first system call or interrupt performs the same
+/// bookkeeping without touching the initial `iretq` frame.
+pub fn consume_previous() {
+    if !is_ready() || !percpu::is_initialised() {
+        return;
+    }
+    note_previous();
 }
 
 /// Called from the timer interrupt after the APIC EOI.
@@ -596,7 +678,6 @@ pub fn on_tick() {
         advance_clock();
         balance_tick();
     }
-
     let mut resched = false;
     let current = percpu::current();
     if !current.is_null() && current != percpu::idle() {
@@ -708,6 +789,11 @@ fn schedule() {
     let current = percpu::current();
     let cpu = percpu::cpu_id();
     if !is_ready() || current.is_null() {
+        crate::kprintln!(
+            "QTEST: schedule early ready={} current={:#x}",
+            is_ready(),
+            current as usize
+        );
         cpu::write_flags(flags);
         return;
     }
@@ -732,12 +818,20 @@ fn schedule() {
         }
     }
 
-    let mut next: *mut Thread = pop_next(cpu);
+    let mut next: *mut Thread = pop_next(cpu, current);
     if next.is_null() {
         next = steal_one(cpu);
     }
     if next.is_null() {
         next = percpu::idle();
+    }
+    if !next.is_null() && next != current {
+        // SAFETY: `next` came from the published table or the per-CPU idle slot.
+        if unsafe {
+            (*next).on_cpu.load(Ordering::Acquire) || (*next).state() != ThreadState::Runnable
+        } {
+            next = percpu::idle();
+        }
     }
     if next.is_null() || next == current {
         // SAFETY: `next` is the current thread (or the idle fallback).
@@ -762,6 +856,20 @@ fn schedule() {
     };
     // SAFETY: `next` is a live thread selected from the queue or the idle slot.
     let next_id = unsafe { (*next).id };
+    // A saved stack pointer outside the incoming thread's own stack means the
+    // thread was freed or its stack was reused. Fail loudly instead of
+    // returning into whatever the stale memory contains.
+    // SAFETY: `next` is a live thread.
+    unsafe {
+        let stack = (*next).stack;
+        let rsp = (*next).saved_rsp;
+        if stack.top != 0 && !(rsp > stack.base && rsp <= stack.top) {
+            panic!(
+                "thread {} saved rsp {:#x} outside stack {:#x}..{:#x}",
+                next_id, rsp, stack.base, stack.top
+            );
+        }
+    }
     LAST_ID[cpu as usize].store(next_id, Ordering::Relaxed);
     // SAFETY: `current` and `next` are live threads; their ids and classes are
     // stable while the scheduler holds this CPU with interrupts disabled.
@@ -770,12 +878,33 @@ fn schedule() {
 
     let current_cr3 = cpu::read_cr3() & !0xFFF;
     if current_cr3 != next_cr3 {
-        cpu::write_cr3(next_cr3);
+        // SAFETY: `current` and `next` are live threads. Attach before the CR3
+        // write so a concurrent shootdown either sees this CPU or this CPU
+        // loads the root after the shooter's PTE update. Detach only after the
+        // switch away, when the old non-global translations are gone.
+        unsafe {
+            (*next).attach_space(cpu);
+            cpu::write_cr3(next_cr3);
+            (*current).detach_space(cpu);
+        }
+    }
+    // SAFETY: `next` is a live thread.
+    if unsafe { !(*next).process.is_null() } {
+        crate::syscall::ensure_msrs();
     }
     gdt::set_rsp0(next_top);
     // SAFETY: `next_top` is the incoming thread's kernel stack top, kept in
     // lockstep with `TSS.RSP0` so the syscall entry switches correctly.
     unsafe { percpu::set_kernel_stack(next_top) };
+    // Save the outgoing FPU state and restore the incoming state eagerly. This
+    // runs with interrupts disabled and before the stack switch, so no other
+    // thread can observe the live register file in between.
+    // SAFETY: both pointers name live threads selected under the scheduler's
+    // per-CPU ownership; the outgoing save happens before the switch.
+    unsafe {
+        crate::fpu::save(&*current);
+        crate::fpu::switch_to(&*next);
+    }
     // SAFETY: the outgoing field belongs to the live current thread, `next`
     // was prepared by `Thread::new` or saved by a previous switch, and
     // interrupts are disabled.
@@ -796,7 +925,7 @@ fn schedule() {
 }
 
 /// Pop the next thread from `cpu`'s queue using the class/aging policy.
-fn pop_next(cpu: u32) -> *mut Thread {
+fn pop_next(cpu: u32, current: *mut Thread) -> *mut Thread {
     let mut queue = QUEUES[cpu as usize].lock();
     let mut ids = [0u64; RUN_QUEUE_CAPACITY];
     let count = queue.snapshot(&mut ids);
@@ -812,6 +941,12 @@ fn pop_next(cpu: u32) -> *mut Thread {
         };
         // SAFETY: the table publishes live threads; this CPU owns the queue.
         let thread_ref = unsafe { &*thread };
+        if thread != current
+            && (thread_ref.on_cpu.load(Ordering::Acquire)
+                || thread_ref.state() != ThreadState::Runnable)
+        {
+            continue;
+        }
         candidates[used] = Candidate::new(id, thread_ref.class, thread_ref.waited);
         pointers[used] = thread;
         used += 1;
@@ -859,8 +994,13 @@ fn steal_one(cpu: u32) -> *mut Thread {
         };
         let count = victim_queue.steal_half(&mut stolen, |id| {
             lookup(id).is_some_and(|thread| {
-                // SAFETY: the table publishes live threads; affinity is atomic.
-                unsafe { (*thread).affinity().contains(cpu) }
+                // SAFETY: the table publishes live threads; affinity and on_cpu
+                // are atomic. Never steal a thread that is still running.
+                unsafe {
+                    (*thread).affinity().contains(cpu)
+                        && !(*thread).on_cpu.load(Ordering::Acquire)
+                        && (*thread).state() == ThreadState::Runnable
+                }
             })
         });
         // The victim's queue no longer holds these ids; account for them now.
@@ -880,6 +1020,11 @@ fn steal_one(cpu: u32) -> *mut Thread {
         let Some(thread) = lookup(id) else {
             continue;
         };
+        // The victim queue removed these ids but did not clear the flag; clear
+        // it so the guarded enqueue below can link the thread on its new CPU.
+        // SAFETY: the thread is live and the victim lock already released its
+        // queue entry.
+        unsafe { (*thread).on_queue.store(false, Ordering::Release) };
         if !enqueue(thread, cpu) && !enqueue(thread, victim) {
             // Both full: leave it running on its previous CPU. This cannot
             // happen under the global thread bound.
@@ -989,6 +1134,7 @@ impl Thread {
             state: core::sync::atomic::AtomicU8::new(ThreadState::Runnable as u8),
             on_queue: AtomicBool::new(false),
             switched_out: AtomicBool::new(false),
+            on_cpu: AtomicBool::new(true),
             affinity: AtomicU64::new(u64::MAX),
             last_cpu: core::sync::atomic::AtomicU32::new(0),
             name,
@@ -999,11 +1145,13 @@ impl Thread {
             },
             saved_rsp: 0,
             process: core::ptr::null_mut(),
-            fpu: thread::FpuArea::new(),
+            fpu: crate::fpu::FpuSlot::new(),
             class,
             slice: slice_for(class),
             waited: 0,
             run_ticks: 0,
+            interrupted: AtomicBool::new(false),
+            exit_accounted: AtomicBool::new(false),
         }
     }
 

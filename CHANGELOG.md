@@ -258,6 +258,19 @@ The first userland release: Phase 9.
 
 ## [Unreleased]
 
+### Added (Phase R4)
+
+- R4.1: CPUID 0xD sizing, OSXSAVE/XCR0, lazy per-thread FPU areas, eager
+  XSAVEC/XSAVEOPT/XSAVE/FXSAVE switching, SSE2 userland, and x87/SSE/AVX
+  interleave tests.
+- R4.2: per-address-space CPU masks, targeted TLB shootdown, address-space
+  locking, per-PML4 switching, explicit user-thread affinity, and a four-thread
+  futex/SMP test.
+- R4.3 (partial): per-process thread/VMO/mapped/handle/channel/socket limits,
+  kill pending flags, IPI/wakeup of target threads, and retire-off-CPU for
+  blocked threads. The 10k-process frame baseline remains open.
+- ADR-0033 (eager XSAVE) and ADR-0034 (address-space CPU mask).
+
 ### Added
 
 - Phase 0 foundation: pinned nightly toolchain, cargo workspace, custom

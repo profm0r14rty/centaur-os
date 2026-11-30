@@ -87,6 +87,9 @@ qtest-checkpoints = []
 # Enable Hoofprint for the whole boot, print the top event counts, and exit
 # (expected exit 63).
 qtest-bootprofile = []
+# R4.1/R4.2 userland FPU/SMP tests: retire only the faulting thread in the
+# multithreaded unmap-while-hammering probe.
+qtest-r4 = []
 
 [lints]
 workspace = true

@@ -25,6 +25,7 @@ they are listed separately and included in the total.
 | `centaur-cpu` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-cpu::cpuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-cpu::descriptor` | 7 | 7 | 0 | 0 | 0 | 7 |
+| `centaur-cpu::fpu` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-cpu::trap` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-elf` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-font` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -106,7 +107,7 @@ they are listed separately and included in the total.
 | `centaurlib::ring` | 3 | 3 | 0 | 0 | 0 | 3 |
 | `centaurlib::rt` | 0 | 0 | 1 | 1 | 0 | 1 |
 | `centaurlib::sync` | 2 | 2 | 2 | 2 | 0 | 4 |
-| `centaurlib::sys` | 74 | 74 | 0 | 0 | 2 | 76 |
+| `centaurlib::sys` | 75 | 75 | 0 | 0 | 2 | 77 |
 | `centaurlib::thread` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fuzz::cfs_mount` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fuzz::elf_parse` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -124,15 +125,16 @@ they are listed separately and included in the total.
 | `kernel::block` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::bootmark` | 3 | 3 | 0 | 0 | 0 | 3 |
 | `kernel::cap` | 4 | 4 | 0 | 0 | 0 | 4 |
-| `kernel::channel` | 9 | 9 | 0 | 0 | 3 | 12 |
+| `kernel::channel` | 10 | 10 | 0 | 0 | 3 | 13 |
 | `kernel::console` | 0 | 0 | 0 | 0 | 0 | 0 |
-| `kernel::cpu` | 35 | 35 | 0 | 0 | 2 | 37 |
+| `kernel::cpu` | 37 | 37 | 0 | 0 | 4 | 41 |
 | `kernel::crash` | 5 | 5 | 0 | 0 | 0 | 5 |
 | `kernel::dma` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::early_idt` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::extable` | 3 | 3 | 0 | 0 | 0 | 3 |
 | `kernel::fb` | 4 | 4 | 0 | 0 | 0 | 4 |
-| `kernel::features` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `kernel::features` | 4 | 4 | 0 | 0 | 0 | 4 |
+| `kernel::fpu` | 9 | 9 | 0 | 0 | 0 | 9 |
 | `kernel::fs` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::futex` | 1 | 1 | 0 | 0 | 0 | 1 |
 | `kernel::gdt` | 4 | 4 | 0 | 0 | 0 | 4 |
@@ -140,6 +142,7 @@ they are listed separately and included in the total.
 | `kernel::idt` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::input` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::kobject` | 0 | 0 | 2 | 2 | 0 | 2 |
+| `kernel::limits` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::lockdep` | 5 | 5 | 1 | 1 | 0 | 6 |
 | `kernel::log` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::mm::address_space` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -159,11 +162,12 @@ they are listed separately and included in the total.
 | `kernel::percpu` | 20 | 20 | 1 | 1 | 6 | 27 |
 | `kernel::phase4` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::power` | 1 | 1 | 0 | 0 | 0 | 1 |
-| `kernel::process` | 24 | 24 | 2 | 2 | 0 | 26 |
+| `kernel::process` | 43 | 43 | 2 | 2 | 8 | 53 |
+| `kernel::r4test` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::rand` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::ring` | 21 | 21 | 0 | 0 | 1 | 22 |
 | `kernel::rtc` | 0 | 0 | 0 | 0 | 0 | 0 |
-| `kernel::sched` | 40 | 40 | 1 | 1 | 0 | 41 |
+| `kernel::sched` | 50 | 50 | 1 | 1 | 0 | 51 |
 | `kernel::serial` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::signal` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::smp` | 5 | 5 | 0 | 0 | 1 | 6 |
@@ -171,8 +175,8 @@ they are listed separately and included in the total.
 | `kernel::stackprot` | 2 | 2 | 0 | 0 | 1 | 3 |
 | `kernel::stress` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::sync` | 4 | 4 | 5 | 5 | 0 | 9 |
-| `kernel::syscall` | 33 | 33 | 0 | 0 | 0 | 33 |
-| `kernel::thread` | 5 | 5 | 2 | 2 | 3 | 10 |
+| `kernel::syscall` | 39 | 39 | 0 | 0 | 0 | 39 |
+| `kernel::thread` | 8 | 8 | 2 | 2 | 3 | 13 |
 | `kernel::time` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::timer` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::trap` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -207,6 +211,10 @@ they are listed separately and included in the total.
 | `tools::bin::ncat` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::ping` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::ps` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::bin::r4fpu` | 8 | 8 | 0 | 0 | 2 | 10 |
+| `tools::bin::r4kill` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::bin::r4smp` | 5 | 5 | 0 | 0 | 0 | 5 |
+| `tools::bin::r4spin` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::reboot` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::rm` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::shell` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -224,4 +232,4 @@ they are listed separately and included in the total.
 | `tools::shell` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::trace_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::util` | 0 | 0 | 0 | 0 | 0 | 0 |
-| **total** | **459** | **459** | **37** | **37** | **46** | **542** |
+| **total** | **527** | **527** | **37** | **37** | **58** | **622** |

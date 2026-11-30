@@ -69,6 +69,7 @@ extern "C" fn user_main() {
     policy_once(root);
     crashlog_once(root);
     services_once(root);
+    r4_once(root);
     finish_boot(root);
 }
 
@@ -374,7 +375,7 @@ fn ring_once() {
     RING_SQ_OFFSET.store(setup.sq_offset as u64, Ordering::Release);
     RING_PRODUCER_DONE.store(false, Ordering::Release);
 
-    if sys::thread_create(ring_producer) < 0 {
+    if sys::thread_create(ring_producer, 0) < 0 {
         println!("QTEST: ring FAILED thread_create");
         return;
     }
@@ -752,6 +753,44 @@ fn read_text(root: u64, path: &str) -> Option<String> {
 /// Whether a path exists relative to `root`.
 fn exists(root: u64, path: &str) -> bool {
     File::open(root, path).is_ok()
+}
+
+/// Run the R4 FPU, SMP, and process-limit test programs selected by markers.
+fn r4_once(root: u64) {
+    for (marker, program, args) in [
+        ("etc/r4fpu", "bin/r4fpu", &["r4fpu"][..]),
+        ("etc/r4fpu-avx", "bin/r4fpu", &["r4fpu-avx"][..]),
+        ("etc/r4smp", "bin/r4smp", &["r4smp"][..]),
+        ("etc/r4kill", "bin/r4kill", &["r4kill"][..]),
+        (
+            "etc/r4kill-threads",
+            "bin/r4kill",
+            &["r4kill", "threads"][..],
+        ),
+        ("etc/r4kill-spin", "bin/r4kill", &["r4kill", "spin"][..]),
+        ("etc/r4kill-chan", "bin/r4kill", &["r4kill", "chan"][..]),
+        (
+            "etc/r4kill-baseline",
+            "bin/r4kill",
+            &["r4kill", "baseline"][..],
+        ),
+    ] {
+        if !exists(root, marker) {
+            continue;
+        }
+        let caps = [CapTransfer {
+            handle: root,
+            rights: centaur_abi::RIGHT_READ | centaur_abi::RIGHT_DUP,
+        }];
+        let env = [("CENTAUR_ROOT", "0")];
+        match proc::spawn(root, program, args, &env, &caps) {
+            Ok(child) => {
+                let status = child.wait().unwrap_or(-1);
+                println!("QTEST: r4 init {marker} status={status}");
+            }
+            Err(error) => println!("QTEST: r4 init {marker} failed: {error}"),
+        }
+    }
 }
 
 /// Apply `/etc/policy.toml` to three manifests and spawn the allowed apps.

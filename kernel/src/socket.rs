@@ -415,6 +415,14 @@ pub fn close(entry: &Arc<SocketEntry>) -> Result<(), Error> {
     result
 }
 
+/// Close a socket and remove it from the global table during process teardown.
+pub fn shutdown_entry(entry: &Arc<SocketEntry>) {
+    let _ = close(entry);
+    SOCKETS
+        .lock()
+        .retain(|candidate| !Arc::ptr_eq(candidate, entry));
+}
+
 /// Insert a socket capability into `process`.
 pub fn insert_socket(process: *mut Process, entry: Arc<SocketEntry>) -> Result<u64, Error> {
     if process.is_null() {
@@ -429,12 +437,10 @@ pub fn insert_socket(process: *mut Process, entry: Arc<SocketEntry>) -> Result<u
         | Rights::from_bits_retain(RIGHT_LISTEN as u32)
         | Rights::from_bits_retain(RIGHT_SEND as u32)
         | Rights::from_bits_retain(RIGHT_RECV as u32);
-    // SAFETY: the calling process owns this thread's syscall context.
-    let handle: Handle = unsafe {
-        (*process)
-            .handles
-            .insert(KernelObject::Socket(entry), rights)
-    };
+    // SAFETY: the calling process owns this thread's syscall context and the
+    // helper serialises the table.
+    let handle =
+        unsafe { crate::process::insert_handle(process, KernelObject::Socket(entry), rights)? };
     Ok(handle.to_raw())
 }
 
@@ -448,12 +454,9 @@ pub fn resolve_socket(
         return Err(Error::Eperm);
     }
     let handle = Handle::from_raw(raw);
-    // SAFETY: the calling process owns this syscall context.
-    let (object, rights) = unsafe {
-        let object = (*process).handles.get(handle).ok_or(Error::Ebadf)?.clone();
-        let rights = (*process).handles.rights(handle).ok_or(Error::Ebadf)?;
-        (object, rights)
-    };
+    // SAFETY: the calling process owns this syscall context; the helper locks
+    // the table.
+    let (object, rights) = unsafe { crate::process::resolve_handle_locked(process, handle) }?;
     if !rights.contains(Rights::from_bits_retain(right as u32)) {
         return Err(Error::Eperm);
     }
@@ -469,12 +472,9 @@ pub fn resolve_net(process: *mut Process, raw: u64, right: u64) -> Result<(), Er
         return Err(Error::Eperm);
     }
     let handle = Handle::from_raw(raw);
-    // SAFETY: the calling process owns this syscall context.
-    let (object, rights) = unsafe {
-        let object = (*process).handles.get(handle).ok_or(Error::Ebadf)?.clone();
-        let rights = (*process).handles.rights(handle).ok_or(Error::Ebadf)?;
-        (object, rights)
-    };
+    // SAFETY: the calling process owns this syscall context; the helper locks
+    // the table.
+    let (object, rights) = unsafe { crate::process::resolve_handle_locked(process, handle) }?;
     if !rights.contains(Rights::from_bits_retain(right as u32)) {
         return Err(Error::Eperm);
     }

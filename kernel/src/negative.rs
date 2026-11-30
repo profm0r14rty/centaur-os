@@ -148,7 +148,7 @@ fn check_write_rodata() -> bool {
 }
 
 fn check_smap_read() -> bool {
-    let Some(mut space) = mm::address_space::AddressSpace::new_user() else {
+    let Some(space) = mm::address_space::AddressSpace::new_user() else {
         return false;
     };
     let Some(frame) = mm::frame::alloc_frame() else {
@@ -193,7 +193,7 @@ fn check_smap_read() -> bool {
 }
 
 fn check_smep_execute() -> bool {
-    let Some(mut space) = mm::address_space::AddressSpace::new_user() else {
+    let Some(space) = mm::address_space::AddressSpace::new_user() else {
         return false;
     };
     let Some(frame) = mm::frame::alloc_frame() else {

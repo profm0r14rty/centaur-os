@@ -88,6 +88,15 @@ unsafe impl Send for KernelObject {}
 unsafe impl Sync for KernelObject {}
 
 impl KernelObject {
+    /// Bytes of VMO-backed storage this object keeps alive.
+    pub fn accounted_bytes(&self) -> u64 {
+        match self {
+            KernelObject::Vmo(vmo) => vmo.size(),
+            KernelObject::Ring(ring) => ring.vmo().size(),
+            _ => 0,
+        }
+    }
+
     /// The object kind (for `cap_info`).
     pub const fn kind(&self) -> u32 {
         match self {

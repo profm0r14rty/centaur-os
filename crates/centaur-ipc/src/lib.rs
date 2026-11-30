@@ -174,6 +174,27 @@ impl FutexTable {
         true
     }
 
+    /// Remove `id` from every bucket, returning the number of queues it was in.
+    ///
+    /// Used when a thread is retired: a killed thread may still be linked in a
+    /// bucket if it never resumed to run its own removal.
+    pub fn remove_thread(&mut self, id: u64) -> usize {
+        let mut removed = 0;
+        let keys: Vec<u64> = self.buckets.keys().copied().collect();
+        for key in keys {
+            if let Some(bucket) = self.buckets.get_mut(&key) {
+                while let Some(index) = bucket.iter().position(|queued| *queued == id) {
+                    bucket.remove(index);
+                    removed += 1;
+                }
+                if bucket.is_empty() {
+                    self.buckets.remove(&key);
+                }
+            }
+        }
+        removed
+    }
+
     /// Number of waiters queued for `key`.
     pub fn waiter_count(&self, key: u64) -> usize {
         self.buckets.get(&key).map_or(0, VecDeque::len)

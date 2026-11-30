@@ -46,7 +46,9 @@
 .global syscall_entry
 
 syscall_entry:
-    swapgs
+    // GS already points at the kernel PerCpu record in ring 3 (userland has no
+    // GS TLS and supervisor pages are not user-accessible). Keeping one GS base
+    // removes the swapgs/iret window in which an NMI would see the wrong base.
     mov qword ptr gs:[USER_RSP_OFF], rsp        // stash the user RSP
     mov rsp, qword ptr gs:[KERNEL_STACK_OFF]    // switch to the kernel stack
 
@@ -105,7 +107,6 @@ syscall_return:
     mov r15, [rbp + FRAME_R15]
     mov rsp, [rbp + FRAME_RSP]      // restore the user RSP
     mov rbp, [rbp + FRAME_RBP]
-    swapgs
     sysretq
 
 .Lsyscall_iretq:
@@ -126,7 +127,6 @@ syscall_return:
     pop rbx
     pop rax
     add rsp, 16                     // skip vector + error
-    swapgs
     iretq
 
 .section .note.GNU-stack,"",@progbits

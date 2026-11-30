@@ -253,16 +253,6 @@ impl WaitQueue {
         }
     }
 
-    /// Block the current thread until the queue is woken.
-    pub fn wait(&self) {
-        let id = thread::current_id();
-        let flags = cpu::read_flags();
-        cpu::disable_interrupts();
-        self.state.lock().push(id);
-        sched::block_current();
-        cpu::write_flags(flags);
-    }
-
     /// Block for at most until `deadline`, returning `true` on timeout.
     pub fn wait_timeout(&self, deadline: u64) -> bool {
         let id = thread::current_id();

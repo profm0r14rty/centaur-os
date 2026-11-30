@@ -315,6 +315,62 @@ pub fn write_cr4(value: u64) {
     }
 }
 
+/// Read the extended control register `XCR0`.
+///
+/// # Safety
+///
+/// `XGETBV` is only legal when `CR4.OSXSAVE` is set. The caller must have
+/// checked `CPUID.1:ECX[27]` and enabled the bit.
+pub unsafe fn xgetbv0() -> u64 {
+    let low: u32;
+    let high: u32;
+    // SAFETY: the caller guarantees OSXSAVE is enabled.
+    unsafe {
+        core::arch::asm!(
+            "xgetbv",
+            in("ecx") 0u32,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    (high as u64) << 32 | low as u64
+}
+
+/// Write the extended control register `XCR0`.
+///
+/// # Safety
+///
+/// `XSETBV` is only legal when `CR4.OSXSAVE` is set, and `value` may only
+/// contain state components the CPU advertises and that the kernel has enabled
+/// in its per-thread save area.
+pub unsafe fn xsetbv0(value: u64) {
+    let low = value as u32;
+    let high = (value >> 32) as u32;
+    // SAFETY: the caller guarantees OSXSAVE and a supported component mask.
+    unsafe {
+        core::arch::asm!(
+            "xsetbv",
+            in("ecx") 0u32,
+            in("eax") low,
+            in("edx") high,
+            options(nostack),
+        );
+    }
+}
+
+/// Set `CR0.TS`, making the next FPU instruction raise `#NM`.
+pub fn set_ts() {
+    let cr0 = read_cr0();
+    write_cr0(cr0 | (1 << 3));
+}
+
+/// Clear `CR0.TS`.
+pub fn clear_ts() {
+    let cr0 = read_cr0();
+    write_cr0(cr0 & !(1 << 3));
+}
+
 /// Read `CR3` (the paging-structure base, including any PCID bits).
 pub fn read_cr3() -> u64 {
     let value: u64;

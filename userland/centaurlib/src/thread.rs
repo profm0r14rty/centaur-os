@@ -22,7 +22,14 @@ impl Thread {
 /// process address space and capability table, so handles are usable from both
 /// threads (the kernel serialises handle-table access per syscall).
 pub fn spawn(entry: extern "C" fn()) -> Result<Thread> {
-    let id = check(sys::thread_create(entry))?;
+    spawn_on(entry, 0)
+}
+
+/// Create a thread restricted to the CPUs in `affinity_mask`.
+///
+/// A zero mask allows every online CPU.
+pub fn spawn_on(entry: extern "C" fn(), affinity_mask: u64) -> Result<Thread> {
+    let id = check(sys::thread_create(entry, affinity_mask))?;
     Ok(Thread { id: id as u64 })
 }
 

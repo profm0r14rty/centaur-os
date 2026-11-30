@@ -68,6 +68,9 @@ pub fn wait_many(
             }
         }
         sched::sleep_ns(POLL_NS);
+        if crate::thread::interrupted() {
+            return Err(Error::Eintr);
+        }
     }
 }
 
@@ -88,17 +91,9 @@ fn deadline_for(timeout_ns: u64) -> Option<u64> {
 /// `process` must be the live process whose thread is waiting.
 unsafe fn resolve(process: *mut Process, raw: u64) -> Result<(KernelObject, Rights), Error> {
     let handle = Handle::from_raw(raw);
-    // SAFETY: the caller guarantees `process` is live and owned by this thread;
-    // the clone ends before the poll sleeps.
-    unsafe {
-        let object = (*process)
-            .handles
-            .get(handle)
-            .cloned()
-            .ok_or(Error::Ebadf)?;
-        let rights = (*process).handles.rights(handle).ok_or(Error::Ebadf)?;
-        Ok((object, rights))
-    }
+    // SAFETY: the caller guarantees `process` is live; the helper locks the
+    // table and the clone ends before the poll sleeps.
+    unsafe { crate::process::resolve_handle_locked(process, handle) }
 }
 
 /// Run a small wait-many self-test with a synthetic process.
@@ -107,7 +102,6 @@ pub fn self_test() -> bool {
     use alloc::vec::Vec;
 
     use crate::mm::address_space::AddressSpace;
-    use crate::process::ProcessState;
     use crate::signal::Signal;
     use crate::sync::WaitQueue;
 
@@ -119,10 +113,14 @@ pub fn self_test() -> bool {
         name: alloc::string::String::from("test"),
         address_space: space,
         threads: Vec::new(),
-        exit_status: None,
+        exit_status: core::sync::atomic::AtomicI32::new(i32::MIN),
         handles: centaur_cap::HandleTable::new(),
+        handles_lock: centaur_lock::IrqSpinLock::new(()),
+        threads_lock: centaur_lock::IrqSpinLock::new(()),
+        live_threads: core::sync::atomic::AtomicU32::new(1),
+        kill_pending: core::sync::atomic::AtomicBool::new(false),
         parent: None,
-        state: ProcessState::Running,
+        state: core::sync::atomic::AtomicU8::new(0),
         exited: WaitQueue::new(),
     };
     let signal = Arc::new(Signal::new());

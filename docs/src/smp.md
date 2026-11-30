@@ -103,3 +103,13 @@ without printing.
 contention, per-CPU allocator stress, a multi-producer channel test, and the
 unmap-while-hammering TLB test. `cargo xtask soak --smp 4` repeats that suite for
 five minutes and requires `QTEST: soak ok seconds=300`.
+
+## User threads and targeted TLB shootdown (R4.2)
+
+An `AddressSpace` records the CPUs that may have its root in `CR3`. The
+scheduler attaches the incoming space before writing `CR3` and detaches the
+outgoing space after switching away. `tlb::flush_mask` targets only that mask;
+kernel mappings still use the broadcast `flush_all`. User threads created with
+`thread_create` may run on any online CPU; the initial thread of a spawned
+process remains on its spawning CPU until the per-space handoff is fully
+validated. See ADR-0034.

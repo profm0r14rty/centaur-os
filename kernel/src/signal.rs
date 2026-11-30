@@ -91,6 +91,9 @@ impl Signal {
             let still_queued = self.waiters.lock().remove(id);
             let signaled = self.signaled.load(Ordering::Acquire);
             cpu::write_flags(flags);
+            if thread::interrupted() {
+                return Err(Error::Eintr);
+            }
             if still_queued {
                 if signaled {
                     return Ok(());

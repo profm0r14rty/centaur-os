@@ -3,7 +3,7 @@
 // Common interrupt entry for all 256 vectors. Each stub pushes a dummy
 // error code when the CPU does not supply one, then the vector number,
 // then jumps to one common routine that saves all GPRs into a TrapFrame.
-// The Rust dispatcher receives the frame in RDI. `swapgs` is executed only
+// The Rust dispatcher receives the frame in RDI. GS is the kernel PerCpu
 // when the interrupted CS has RPL 3, and the same test drives the reverse
 // swap before `iretq`.
 //
@@ -296,18 +296,11 @@ isr_common:
     push r14
     push r15
     mov rdi, rsp
-    test byte ptr [rsp + 144], 3
-    jz 1f
-    swapgs
-1:
+    // GS is the kernel PerCpu record in every privilege level; no swap here.
     mov rbp, rsp
     and rsp, -16
     call trap_dispatch
     mov rsp, rbp
-    test byte ptr [rsp + 144], 3
-    jz 2f
-    swapgs
-2:
     pop r15
     pop r14
     pop r13

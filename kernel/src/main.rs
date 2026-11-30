@@ -37,6 +37,7 @@ mod early_idt;
 mod extable;
 mod fb;
 mod features;
+mod fpu;
 mod fs;
 mod futex;
 mod gdt;
@@ -44,6 +45,7 @@ mod hoofprint;
 mod idt;
 mod input;
 mod kobject;
+mod limits;
 // The checker's entry points are used by different feature combinations
 // (`lockdep` alone builds the table; `qtest-lockdep` exercises it).
 #[cfg(feature = "lockdep")]
@@ -65,6 +67,8 @@ mod percpu;
 mod phase4;
 mod power;
 mod process;
+#[cfg(feature = "qtest-r4")]
+mod r4test;
 mod rand;
 mod ring;
 mod rtc;
@@ -974,7 +978,7 @@ fn user_memory_self_test() -> bool {
     use centaur_mm::paging::Permissions;
     use centaur_mm::VirtAddr;
 
-    let Some(mut space) = mm::address_space::AddressSpace::new_user() else {
+    let Some(space) = mm::address_space::AddressSpace::new_user() else {
         return false;
     };
     let base = 0x1000_0000u64;
@@ -1011,7 +1015,7 @@ fn user_memory_self_test() -> bool {
     {
         return false;
     }
-    if !space.vmas().iter().any(|vma| vma.start == ro_page) {
+    if !space.with_vmas(|vmas| vmas.iter().any(|vma| vma.start == ro_page)) {
         return false;
     }
     if !mm::address_space::install(space) {

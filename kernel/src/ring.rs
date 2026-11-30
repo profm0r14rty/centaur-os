@@ -239,7 +239,7 @@ impl Ring {
                 let space = &(*process).address_space;
                 (0..buffer.len / PAGE_SIZE).all(|page| {
                     let page_address = buffer.addr + page * PAGE_SIZE;
-                    space.vmas().find(page_address).is_some()
+                    space.contains_mapping(page_address)
                         && space
                             .translate(VirtAddr::new_unchecked(page_address))
                             .is_some()
@@ -251,7 +251,7 @@ impl Ring {
         }
         // SAFETY: `process` is live; no other thread mutates its address space.
         unsafe {
-            let space = &mut (*process).address_space;
+            let space = &(*process).address_space;
             let mut pinned = 0usize;
             for buffer in buffers {
                 match space.pin_range(VirtAddr::new_unchecked(buffer.addr), buffer.len) {
@@ -606,22 +606,14 @@ unsafe fn resolve(process: *mut Process, handle_raw: u64) -> Result<(KernelObjec
         return Err(Error::Eperm);
     }
     let handle = Handle::from_raw(handle_raw);
-    // SAFETY: the caller guarantees `process` is live and owned by this thread.
-    unsafe {
-        let object = (*process)
-            .handles
-            .get(handle)
-            .cloned()
-            .ok_or(Error::Ebadf)?;
-        let rights = (*process).handles.rights(handle).ok_or(Error::Ebadf)?;
-        Ok((object, rights))
-    }
+    // SAFETY: the caller guarantees `process` is live; the helper locks the
+    // table.
+    unsafe { crate::process::resolve_handle_locked(process, handle) }
 }
 
 /// Run the ring self-tests. Returns `true` when every check passes.
 pub fn self_test() -> bool {
     use crate::mm::address_space::AddressSpace;
-    use crate::process::ProcessState;
     use crate::sync::WaitQueue;
 
     let Some(space) = AddressSpace::new_user() else {
@@ -632,10 +624,14 @@ pub fn self_test() -> bool {
         name: alloc::string::String::from("test"),
         address_space: space,
         threads: Vec::new(),
-        exit_status: None,
+        exit_status: core::sync::atomic::AtomicI32::new(i32::MIN),
         handles: centaur_cap::HandleTable::new(),
+        handles_lock: centaur_lock::IrqSpinLock::new(()),
+        threads_lock: centaur_lock::IrqSpinLock::new(()),
+        live_threads: core::sync::atomic::AtomicU32::new(1),
+        kill_pending: core::sync::atomic::AtomicBool::new(false),
         parent: None,
-        state: ProcessState::Running,
+        state: core::sync::atomic::AtomicU8::new(0),
         exited: WaitQueue::new(),
     };
     let process_ptr: *mut Process = &mut process;

@@ -6,7 +6,7 @@
 //! kernel self-test (with a synthetic process).
 
 use centaur_abi::Error;
-use centaur_cap::{CapError, Handle, Rights};
+use centaur_cap::{Handle, Rights};
 
 use crate::process::Process;
 use crate::thread;
@@ -26,9 +26,8 @@ pub fn dup(process: *mut Process, handle_raw: u64, rights_mask: u64) -> Result<u
     let process = non_null(process)?;
     let handle = Handle::from_raw(handle_raw);
     let rights = Rights::from_bits_retain(rights_mask as u32);
-    // SAFETY: `process` is a live process; its handle table is mutated only from
-    // the owning thread's syscall or the single-threaded self-test.
-    let new_handle = unsafe { (*process).handles.dup(handle, rights) }.map_err(map_error)?;
+    // SAFETY: `process` is a live process and `dup_handle` locks its table.
+    let new_handle = unsafe { crate::process::dup_handle(process, handle, rights) }?;
     Ok(new_handle.to_raw())
 }
 
@@ -36,8 +35,8 @@ pub fn dup(process: *mut Process, handle_raw: u64, rights_mask: u64) -> Result<u
 pub fn drop_handle(process: *mut Process, handle_raw: u64) -> Result<u64, Error> {
     let process = non_null(process)?;
     let handle = Handle::from_raw(handle_raw);
-    // SAFETY: as in `dup`.
-    if unsafe { (*process).handles.drop(handle) } {
+    // SAFETY: as in `dup`; the helper locks the table.
+    if unsafe { crate::process::drop_handle_locked(process, handle) } {
         Ok(0)
     } else {
         Err(Error::Ebadf)
@@ -51,18 +50,9 @@ pub fn drop_handle(process: *mut Process, handle_raw: u64) -> Result<u64, Error>
 pub fn info(process: *mut Process, handle_raw: u64) -> Result<u64, Error> {
     let process = non_null(process)?;
     let handle = Handle::from_raw(handle_raw);
-    // SAFETY: `process` is a live process; its handle table is only mutated by
-    // the owning thread, and both accesses here are read-only.
-    let (kind, rights) = unsafe {
-        let object = (*process).handles.get(handle).ok_or(Error::Ebadf)?;
-        let rights = (*process)
-            .handles
-            .rights(handle)
-            .map(|rights| rights.bits())
-            .unwrap_or(0);
-        (object.kind(), rights)
-    };
-    Ok((kind as u64) | ((rights as u64) << 32))
+    // SAFETY: `process` is a live process; the helper holds the table lock.
+    let (object, rights) = unsafe { crate::process::resolve_handle_locked(process, handle) }?;
+    Ok((object.kind() as u64) | ((rights.bits() as u64) << 32))
 }
 
 /// Reject a null process (a kernel thread has no capability table).
@@ -71,14 +61,6 @@ fn non_null(process: *mut Process) -> Result<*mut Process, Error> {
         Err(Error::Eperm)
     } else {
         Ok(process)
-    }
-}
-
-/// Map a [`CapError`] to its ABI [`Error`].
-fn map_error(error: CapError) -> Error {
-    match error {
-        CapError::BadHandle => Error::Ebadf,
-        CapError::MissingRight => Error::Eperm,
     }
 }
 
@@ -100,10 +82,14 @@ pub fn self_test() -> bool {
         name: alloc::string::String::from("test"),
         address_space,
         threads: Vec::new(),
-        exit_status: None,
+        exit_status: core::sync::atomic::AtomicI32::new(i32::MIN),
         handles: HandleTable::new(),
+        handles_lock: centaur_lock::IrqSpinLock::new(()),
+        threads_lock: centaur_lock::IrqSpinLock::new(()),
+        live_threads: core::sync::atomic::AtomicU32::new(1),
+        kill_pending: core::sync::atomic::AtomicBool::new(false),
         parent: None,
-        state: crate::process::ProcessState::Running,
+        state: core::sync::atomic::AtomicU8::new(0),
         exited: crate::sync::WaitQueue::new(),
     };
     let process_ptr: *mut Process = &mut process;

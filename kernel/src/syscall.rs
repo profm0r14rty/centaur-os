@@ -64,13 +64,7 @@ core::arch::global_asm!(include_str!("arch/syscall.s"));
 ///
 /// Returns `true` when every programmed value reads back correctly.
 pub fn init() -> bool {
-    let efer = cpu::rdmsr(EFER);
-    cpu::wrmsr(EFER, efer | EFER_SCE);
-    cpu::wrmsr(STAR, STAR_VALUE);
-    cpu::wrmsr(LSTAR, syscall_entry as *const () as usize as u64);
-    cpu::wrmsr(SFMASK, SFMASK_VALUE);
-
-    let sce = cpu::rdmsr(EFER) & EFER_SCE != 0;
+    let sce = program_syscall_msrs();
     let star = cpu::rdmsr(STAR) == STAR_VALUE;
     let lstar = cpu::rdmsr(LSTAR) == syscall_entry as *const () as usize as u64;
     let sfmask = cpu::rdmsr(SFMASK) == SFMASK_VALUE;
@@ -85,12 +79,61 @@ pub fn init() -> bool {
     sce && star && lstar && sfmask
 }
 
+/// Program the per-CPU system-call MSRs on an application processor.
+///
+/// `EFER.SCE`, `STAR`, `LSTAR`, and `SFMASK` are per logical processor. A user
+/// thread may be scheduled on any CPU, so every AP must enter ring 3 through
+/// the same `syscall` gate as the BSP.
+pub fn init_ap() -> bool {
+    let ok = program_syscall_msrs();
+    info!(
+        target: "syscall",
+        "cpu {} SYSCALL MSRs: SCE={} LSTAR={:#x}",
+        crate::percpu::cpu_id(),
+        ok,
+        cpu::rdmsr(LSTAR),
+    );
+    ok
+}
+
+/// Re-program the per-CPU system-call MSRs if they do not hold the expected
+/// values. Called before entering a user thread so a CPU that missed bring-up
+/// (or whose MSRs were reset) can never execute a `SYSCALL` into address zero.
+pub fn ensure_msrs() {
+    let expected = syscall_entry as *const () as usize as u64;
+    if cpu::rdmsr(LSTAR) != expected
+        || cpu::rdmsr(STAR) != STAR_VALUE
+        || cpu::rdmsr(SFMASK) != SFMASK_VALUE
+        || cpu::rdmsr(EFER) & EFER_SCE == 0
+    {
+        let _ = program_syscall_msrs();
+    }
+}
+
+/// Program the system-call MSRs and return whether `EFER.SCE` is set.
+fn program_syscall_msrs() -> bool {
+    let efer = cpu::rdmsr(EFER);
+    cpu::wrmsr(EFER, efer | EFER_SCE);
+    cpu::wrmsr(STAR, STAR_VALUE);
+    cpu::wrmsr(LSTAR, syscall_entry as *const () as usize as u64);
+    cpu::wrmsr(SFMASK, SFMASK_VALUE);
+    cpu::rdmsr(EFER) & EFER_SCE != 0
+}
+
 /// The Rust side of the assembly entry.
 ///
 /// Reads the syscall number and arguments from `frame`, dispatches, and stores
 /// the result in `frame.rax` (the signed `i64` convention from `centaur-abi`).
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
+    crate::sched::consume_previous();
+    if frame.rip == 0 {
+        crate::kprintln!(
+            "QTEST: syscall rip0 tid={} num={}",
+            crate::thread::current_id(),
+            frame.rax
+        );
+    }
     let number = frame.rax;
     trace!(events::SYSCALL_ENTER, number, frame.rdi, frame.rsi);
     let result = match Syscall::from_u64(frame.rax) {
@@ -111,7 +154,7 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         Some(Syscall::Wait) => process::wait(process::current_process(), frame.rdi),
         Some(Syscall::Kill) => process::kill(process::current_process(), frame.rdi),
         Some(Syscall::ThreadCreate) => {
-            process::thread_create(process::current_process(), frame.rdi)
+            process::thread_create(process::current_process(), frame.rdi, frame.rsi)
         }
         Some(Syscall::InputRead) => {
             input_read(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
@@ -294,6 +337,12 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         (encoded >> 32) as u32
     );
     frame.rax = encoded;
+    // Every return to ring 3 checks the pending-kill flag. A thread that was
+    // woken with EINTR from a blocked syscall reaches this point and exits
+    // instead of running another user instruction.
+    if process::kill_pending() {
+        sched::exit_current();
+    }
 }
 
 /// Encode a syscall result into the signed `i64` return convention.
@@ -347,6 +396,11 @@ fn info(kind: u64, argument: u64, buffer: u64, length: u64) -> Result<u64, Error
         }
         INFO_VERSION => write_value(buffer, length, centaur_abi::VERSION_STRING.as_bytes()),
         INFO_PROCESS_COUNT => Ok(process::process_count()),
+        #[cfg(feature = "qtest-r4")]
+        centaur_abi::INFO_TLB_PROBE => {
+            crate::r4test::set_probe(argument);
+            Ok(0)
+        }
         _ => Err(Error::Einval),
     }
 }
@@ -399,13 +453,10 @@ fn input_read(
         return Err(Error::Eperm);
     }
     let handle = Handle::from_raw(handle_raw);
-    // SAFETY: the calling thread owns the process handle table; this clone
-    // releases the borrow before any user memory is touched.
-    let object = unsafe { (*process).handles.get(handle) }
-        .cloned()
-        .ok_or(Error::Ebadf)?;
-    // SAFETY: as above; `rights` only reads the table entry.
-    let rights = unsafe { (*process).handles.rights(handle) }.ok_or(Error::Ebadf)?;
+    // SAFETY: the calling thread owns the process handle table; the helper
+    // clones the object before any user memory is touched.
+    // SAFETY: `process` is the live process of the calling thread.
+    let (object, rights) = unsafe { process::resolve_handle_locked(process, handle) }?;
     if !rights.contains(Rights::READ) {
         return Err(Error::Eperm);
     }
@@ -448,13 +499,10 @@ fn resolve_file(
         return Err(Error::Eperm);
     }
     let handle = Handle::from_raw(handle_raw);
-    // SAFETY: the calling thread owns the process handle table; this clone
-    // releases the borrow before any user memory is touched.
-    let object = unsafe { (*process).handles.get(handle) }
-        .cloned()
-        .ok_or(Error::Ebadf)?;
-    // SAFETY: as above; `rights` only reads the table entry.
-    let rights = unsafe { (*process).handles.rights(handle) }.ok_or(Error::Ebadf)?;
+    // SAFETY: the calling thread owns the process handle table; the helper
+    // clones the object before any user memory is touched.
+    // SAFETY: `process` is the live process of the calling thread.
+    let (object, rights) = unsafe { process::resolve_handle_locked(process, handle) }?;
     let crate::kobject::KernelObject::File(file) = object else {
         return Err(Error::Einval);
     };
@@ -508,12 +556,13 @@ fn open_at(
     let handle = if process.is_null() {
         return Err(Error::Eperm);
     } else {
-        // SAFETY: `process` is live; the syscall runs on its owning thread.
+        // SAFETY: `process` is live and insert_handle serialises the table.
         unsafe {
-            (*process).handles.insert(
+            process::insert_handle(
+                process,
                 crate::kobject::KernelObject::File(alloc::sync::Arc::new(file)),
                 rights,
-            )
+            )?
         }
     };
     Ok(handle.to_raw())
@@ -823,14 +872,10 @@ fn resolve_object(
 ) -> Result<(crate::kobject::KernelObject, Rights), Error> {
     let process = ensure_process(process)?;
     let handle = Handle::from_raw(handle_raw);
-    // SAFETY: the calling thread owns the process handle table; the clone ends
-    // before any user memory is touched.
-    let object = unsafe { (*process).handles.get(handle) }
-        .cloned()
-        .ok_or(Error::Ebadf)?;
-    // SAFETY: as above; `rights` only reads the table entry.
-    let rights = unsafe { (*process).handles.rights(handle) }.ok_or(Error::Ebadf)?;
-    Ok((object, rights))
+    // SAFETY: the calling thread owns the process handle table; the helper
+    // clones the object before any user memory is touched.
+    // SAFETY: `process` is the live process of the calling thread.
+    unsafe { process::resolve_handle_locked(process, handle) }
 }
 
 /// Resolve a channel-end handle.
@@ -872,19 +917,32 @@ fn resolve_vmo(
 /// `channel_create(out_ptr)`: create a channel and write both endpoint handles.
 fn channel_create(process: *mut process::Process, out_pointer: u64) -> Result<u64, Error> {
     let process = ensure_process(process)?;
+    // SAFETY: `process` is live.
+    // SAFETY: `process` is the live process of the calling thread.
+    let used = unsafe { process::count_handles_of_kind(process, crate::kobject::KIND_CHANNEL) };
+    if used + 2 > crate::limits::MAX_CHANNELS_PER_PROCESS
+        // SAFETY: `process` is the live process of the calling thread.
+        || unsafe { process::handle_count(process) } + 2 > crate::limits::MAX_HANDLES_PER_PROCESS
+    {
+        return Err(Error::Enomem);
+    }
     let (first, second) = channel::Channel::create();
     let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER | Rights::DUP | Rights::WAIT;
-    // SAFETY: `process` is live and this is the owning thread.
+    // SAFETY: `process` is live and insert_handle serialises the table.
     let first_handle = unsafe {
-        (*process)
-            .handles
-            .insert(crate::kobject::KernelObject::Channel(first), rights)
+        process::insert_handle(
+            process,
+            crate::kobject::KernelObject::Channel(first),
+            rights,
+        )?
     };
     // SAFETY: as above.
     let second_handle = unsafe {
-        (*process)
-            .handles
-            .insert(crate::kobject::KernelObject::Channel(second), rights)
+        process::insert_handle(
+            process,
+            crate::kobject::KernelObject::Channel(second),
+            rights,
+        )?
     };
     let mut bytes = [0u8; 16];
     bytes[0..8].copy_from_slice(&first_handle.to_raw().to_le_bytes());
@@ -892,8 +950,8 @@ fn channel_create(process: *mut process::Process, out_pointer: u64) -> Result<u6
     if mm::usercopy::copy_to_user(out_pointer, &bytes).is_err() {
         // SAFETY: neither handle has escaped to userland; drop both.
         unsafe {
-            (*process).handles.drop(first_handle);
-            (*process).handles.drop(second_handle);
+            process::drop_handle_locked(process, first_handle);
+            process::drop_handle_locked(process, second_handle);
         }
         return Err(Error::Efault);
     }
@@ -990,7 +1048,8 @@ fn channel_recv(
     let mut raw = alloc::vec::Vec::with_capacity(handles.len());
     for (object, rights) in handles {
         // SAFETY: this thread owns the handle table and does not block here.
-        let handle = unsafe { (*process).handles.insert(object.clone(), *rights) };
+        // SAFETY: `process` is the live process of the calling thread.
+        let handle = unsafe { process::insert_handle(process, object.clone(), *rights) }?;
         raw.push(handle.to_raw());
     }
     if !raw.is_empty() {
@@ -1004,7 +1063,7 @@ fn channel_recv(
             for handle in raw {
                 // SAFETY: the handles were inserted above in this table.
                 unsafe {
-                    (*process).handles.drop(Handle::from_raw(handle));
+                    process::drop_handle_locked(process, Handle::from_raw(handle));
                 }
             }
             return Err(Error::Efault);
@@ -1023,8 +1082,9 @@ fn signal_create(process: *mut process::Process) -> Result<u64, Error> {
         | Rights::SIGNAL
         | Rights::DUP
         | Rights::TRANSFER;
-    // SAFETY: this thread owns the handle table.
-    let handle = unsafe { (*process).handles.insert(object, rights) };
+    // SAFETY: this thread owns the handle table and insert_handle serialises it.
+    // SAFETY: `process` is the live process of the calling thread.
+    let handle = unsafe { process::insert_handle(process, object, rights)? };
     Ok(handle.to_raw())
 }
 
@@ -1092,14 +1152,24 @@ fn vmo_create(process: *mut process::Process, size: u64, flags: u64) -> Result<u
     if size == 0 || size > vmo::MAX_VMO_BYTES {
         return Err(Error::Einval);
     }
+    // SAFETY: `process` is live.
+    // SAFETY: `process` is the live process of the calling thread.
+    let used = unsafe { process::accounted_vmo_bytes(process) };
+    if used.saturating_add(size) > crate::limits::MAX_VMO_BYTES_PER_PROCESS
+        // SAFETY: `process` is the live process of the calling thread.
+        || unsafe { process::handle_count(process) } >= crate::limits::MAX_HANDLES_PER_PROCESS
+    {
+        return Err(Error::Enomem);
+    }
     let object = vmo::Vmo::create(size).ok_or(Error::Enomem)?;
     let rights = Rights::READ | Rights::WRITE | Rights::MAP | Rights::DUP | Rights::TRANSFER;
-    // SAFETY: this thread owns the handle table.
+    // SAFETY: `process` is live and insert_handle serialises the table.
     let handle = unsafe {
-        (*process).handles.insert(
+        process::insert_handle(
+            process,
             crate::kobject::KernelObject::Vmo(alloc::sync::Arc::new(object)),
             rights,
-        )
+        )?
     };
     Ok(handle.to_raw())
 }
@@ -1199,14 +1269,14 @@ fn vmo_unmap(
     };
     // SAFETY: `process` is live and owns the address space being changed.
     let unmapped = unsafe {
-        let space = &mut (*process).address_space;
+        let space = &(*process).address_space;
         // Only unmap pages that this VMO actually backs; a VMO handle must not
         // become authority over unrelated anonymous memory.
         for page in 0..length / PAGE_SIZE {
             let Some(page_address) = address.checked_add(page * PAGE_SIZE) else {
                 return Err(Error::Eperm);
             };
-            let Some(vma) = space.vmas().find(page_address) else {
+            let Some(vma) = space.vma_at(page_address) else {
                 return Err(Error::Eperm);
             };
             let Some(physical) = vma.physical_at(page_address) else {
@@ -1334,6 +1404,15 @@ fn ring_setup(
     let sq_entries = u32::try_from(sq_entries).map_err(|_| Error::Einval)?;
     let cq_entries = u32::try_from(cq_entries).map_err(|_| Error::Einval)?;
     let layout = RingLayout::new(sq_entries, cq_entries).map_err(|_| Error::Einval)?;
+    // SAFETY: `process` is live.
+    // SAFETY: `process` is the live process of the calling thread.
+    if unsafe { process::accounted_vmo_bytes(process) }.saturating_add(layout.size)
+        > crate::limits::MAX_VMO_BYTES_PER_PROCESS
+        // SAFETY: `process` is the live process of the calling thread.
+        || unsafe { process::handle_count(process) } >= crate::limits::MAX_HANDLES_PER_PROCESS
+    {
+        return Err(Error::Enomem);
+    }
     let object = ring::Ring::create(sq_entries, cq_entries)?;
 
     let mut base = None;
@@ -1398,7 +1477,7 @@ fn ring_setup(
         // SAFETY: the handle never escaped and the mapping is owned by this
         // process; drop both.
         unsafe {
-            (*process).handles.drop(handle);
+            process::drop_handle_locked(process, handle);
             if let Some(address) = VirtAddr::try_new(base) {
                 let _ = (*process).address_space.unmap(address, layout.size);
             }
@@ -1515,7 +1594,6 @@ fn net_acquire(process: *mut process::Process) -> Result<u64, Error> {
 /// `trace_acquire`: create the tracing capability for PID 1.
 fn trace_acquire(process: *mut process::Process) -> Result<u64, Error> {
     use alloc::sync::Arc;
-    use centaur_cap::Handle;
 
     use crate::kobject::{KernelObject, TraceCap};
 
@@ -1526,12 +1604,13 @@ fn trace_acquire(process: *mut process::Process) -> Result<u64, Error> {
     if unsafe { (*process).pid } != 1 {
         return Err(Error::Eperm);
     }
-    // SAFETY: PID 1 owns the handle table being mutated.
-    let handle: Handle = unsafe {
-        (*process).handles.insert(
+    // SAFETY: PID 1 owns the handle table and insert_handle serialises it.
+    let handle = unsafe {
+        process::insert_handle(
+            process,
             KernelObject::Trace(Arc::new(TraceCap)),
             Rights::TRACE | Rights::DUP | Rights::TRANSFER,
-        )
+        )?
     };
     Ok(handle.to_raw())
 }
@@ -1642,6 +1721,15 @@ fn socket_create(process: *mut process::Process, net: u64, kind: u64) -> Result<
         return Err(Error::Einval);
     }
     socket::resolve_net(process, net, centaur_abi::RIGHT_READ)?;
+    // SAFETY: `process` is live.
+    // SAFETY: `process` is the live process of the calling thread.
+    if unsafe { process::count_handles_of_kind(process, crate::kobject::KIND_SOCKET) }
+        >= crate::limits::MAX_SOCKETS_PER_PROCESS
+        // SAFETY: `process` is the live process of the calling thread.
+        || unsafe { process::handle_count(process) } >= crate::limits::MAX_HANDLES_PER_PROCESS
+    {
+        return Err(Error::Enomem);
+    }
     let entry = socket::create().ok_or(Error::Enfile)?;
     socket::insert_socket(process, entry)
 }
@@ -1673,6 +1761,12 @@ fn socket_listen(process: *mut process::Process, handle: u64) -> Result<u64, Err
 
 fn socket_accept(process: *mut process::Process, handle: u64) -> Result<u64, Error> {
     let entry = socket::resolve_socket(process, handle, centaur_abi::RIGHT_ACCEPT)?;
+    // SAFETY: `process` is the live process of the calling thread.
+    if unsafe { process::count_handles_of_kind(process, crate::kobject::KIND_SOCKET) }
+        >= crate::limits::MAX_SOCKETS_PER_PROCESS
+    {
+        return Err(Error::Enomem);
+    }
     let child = socket::accept(&entry)?;
     socket::insert_socket(process, child)
 }
@@ -1815,6 +1909,9 @@ fn nanosleep(pointer: u64) -> Result<u64, Error> {
         .saturating_mul(1_000_000_000)
         .saturating_add(timespec.nsec);
     sched::sleep_ns(nanos);
+    if crate::thread::interrupted() {
+        return Err(Error::Eintr);
+    }
     Ok(0)
 }
 

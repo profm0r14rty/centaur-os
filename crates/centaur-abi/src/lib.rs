@@ -679,6 +679,10 @@ pub const INFO_PROCESS: u64 = 3;
 pub const INFO_VERSION: u64 = 4;
 /// `Info` query: number of live processes, returned as the syscall result.
 pub const INFO_PROCESS_COUNT: u64 = 5;
+/// `Info` test hook: register a user address whose `#PF` exits only the
+/// faulting thread. Compiled only into `qtest-r4` kernels; every other kernel
+/// returns `EINVAL`.
+pub const INFO_TLB_PROBE: u64 = 100;
 
 /// Process state reported by [`INFO_PROCESS`].
 pub const PROCESS_STATE_RUNNING: u32 = 0;

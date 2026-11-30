@@ -37,10 +37,10 @@
 //!
 //! ## FPU/XSAVE
 //!
-//! Every thread reserves a 4 KiB, 64-byte-aligned [`FpuArea`]. Phase 4 does not
-//! save or restore it: kernel threads use no floating point, and the compiler
-//! does not emit SSE for the kernel target. The area exists so that the later
-//! `XSAVE`/`XRSTOR` work does not have to re-lay-out [`Thread`].
+//! Every thread owns an [`FpuSlot`](crate::fpu::FpuSlot). The save area is
+//! allocated the first time the thread executes an FPU instruction (the `#NM`
+//! handler) and is switched eagerly on every context switch. Kernel threads are
+//! compiled soft-float and normally never allocate one.
 
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -62,15 +62,6 @@ const USER_CODE_SELECTOR: u64 = 0x23;
 const USER_DATA_SELECTOR: u64 = 0x1B;
 /// Initial user RFLAGS: the reserved bit plus `IF`.
 const USER_RFLAGS: u64 = 0x202;
-/// Size of the reserved FXSAVE/XSAVE area per thread.
-///
-/// The area is unused until the FPU context-switch work lands. Keeping it at a
-/// few hundred bytes means a `Thread` still fits a small slab class, so the
-/// 10k-thread stress does not churn 4 KiB large allocations and fragment the
-/// heap. The future XSAVE implementation must grow this, ideally by allocating
-/// the save area separately.
-pub const FPU_AREA_SIZE: usize = 512;
-
 /// Lifecycle state of a thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadState {
@@ -112,28 +103,6 @@ impl ThreadState {
     }
 }
 
-/// Reserved, 64-byte-aligned FPU/XSAVE storage.
-#[repr(C, align(64))]
-pub struct FpuArea {
-    /// Raw save area. Unused in Phase 4.
-    pub bytes: [u8; FPU_AREA_SIZE],
-}
-
-impl FpuArea {
-    /// An all-zero area.
-    pub const fn new() -> Self {
-        Self {
-            bytes: [0; FPU_AREA_SIZE],
-        }
-    }
-}
-
-impl Default for FpuArea {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// One kernel thread.
 pub struct Thread {
     /// Stable identifier, unique for the lifetime of the kernel.
@@ -150,6 +119,11 @@ pub struct Thread {
     ///
     /// Only then may its kernel stack be unmapped and its object dropped.
     pub switched_out: AtomicBool,
+    /// True from selection until the incoming thread observes the switch.
+    ///
+    /// A thread may set `Blocked` and be enqueued by a waker before it has
+    /// finished switching away; it must not run on a second CPU in that window.
+    pub on_cpu: AtomicBool,
     /// CPU affinity mask. Only written while the thread is not running.
     pub affinity: AtomicU64,
     /// CPU that ran the thread most recently, for wake placement.
@@ -163,10 +137,8 @@ pub struct Thread {
     /// Owning process, or null for a kernel thread. The process owns the user
     /// address space this thread runs in.
     pub process: *mut Process,
-    /// Reserved FPU/XSAVE state. Not touched until the XSAVE work lands.
-    // The field is deliberately kept in the object so the layout is stable.
-    #[allow(dead_code)]
-    pub fpu: FpuArea,
+    /// Lazily allocated FPU/XSAVE state.
+    pub fpu: crate::fpu::FpuSlot,
     /// Scheduling class.
     pub class: Class,
     /// Ticks left in the current time slice.
@@ -175,6 +147,10 @@ pub struct Thread {
     pub waited: u32,
     /// Total ticks this thread has run.
     pub run_ticks: u64,
+    /// Set when `kill` interrupts a blocking wait.
+    pub interrupted: AtomicBool,
+    /// Guards the one-time process thread-count decrement.
+    pub exit_accounted: AtomicBool,
 }
 
 // SAFETY: a `Thread` is only ever touched through the scheduler's interrupt-safe
@@ -198,17 +174,20 @@ impl Thread {
             state: AtomicU8::new(ThreadState::Runnable as u8),
             on_queue: AtomicBool::new(false),
             switched_out: AtomicBool::new(false),
+            on_cpu: AtomicBool::new(false),
             affinity: AtomicU64::new(u64::MAX),
             last_cpu: AtomicU32::new(0),
             name,
             stack,
             saved_rsp: 0,
             process: core::ptr::null_mut(),
-            fpu: FpuArea::new(),
+            fpu: crate::fpu::FpuSlot::new(),
             class,
             slice: centaur_sched::slice_for(class),
             waited: 0,
             run_ticks: 0,
+            interrupted: AtomicBool::new(false),
+            exit_accounted: AtomicBool::new(false),
         };
         thread.saved_rsp = prepare_initial_stack(&thread.stack, entry);
         thread
@@ -232,17 +211,20 @@ impl Thread {
             state: AtomicU8::new(ThreadState::Runnable as u8),
             on_queue: AtomicBool::new(false),
             switched_out: AtomicBool::new(false),
+            on_cpu: AtomicBool::new(false),
             affinity: AtomicU64::new(u64::MAX),
             last_cpu: AtomicU32::new(0),
             name,
             stack,
             saved_rsp: 0,
             process,
-            fpu: FpuArea::new(),
+            fpu: crate::fpu::FpuSlot::new(),
             class,
             slice: centaur_sched::slice_for(class),
             waited: 0,
             run_ticks: 0,
+            interrupted: AtomicBool::new(false),
+            exit_accounted: AtomicBool::new(false),
         };
         thread.saved_rsp = prepare_user_stack(&thread.stack, entry_rip, user_rsp);
         thread
@@ -258,6 +240,24 @@ impl Thread {
             // it (a thread is always reparented or reaped before its process is
             // dropped).
             unsafe { (*self.process).address_space.root().get() }
+        }
+    }
+
+    /// Record that `cpu` is about to load this thread's address space.
+    pub fn attach_space(&self, cpu: u32) {
+        if !self.process.is_null() {
+            // SAFETY: `process` is live for as long as any thread references it
+            // (the process registry outlives every thread).
+            unsafe { (*self.process).address_space.attach_cpu(cpu) };
+        }
+    }
+
+    /// Record that `cpu` has switched away from this thread's address space.
+    pub fn detach_space(&self, cpu: u32) {
+        if !self.process.is_null() {
+            // SAFETY: as in `attach_space`; the CPU has already loaded another
+            // root, so the old translations are gone.
+            unsafe { (*self.process).address_space.detach_cpu(cpu) };
         }
     }
 
@@ -288,6 +288,7 @@ impl Thread {
 
     /// Mark the thread as running and drop any stale pending wake.
     pub fn begin_run(&self) {
+        self.on_cpu.store(true, Ordering::Release);
         self.state
             .store(ThreadState::Running as u8, Ordering::Release);
     }
@@ -381,6 +382,34 @@ impl Thread {
     pub fn set_affinity(&self, mask: CpuSet) {
         self.affinity.store(mask.mask(), Ordering::Release);
     }
+
+    /// Mark the thread as interrupted by a kill request.
+    pub fn interrupt(&self) {
+        self.interrupted.store(true, Ordering::Release);
+    }
+
+    /// Consume an interrupt request.
+    pub fn take_interrupted(&self) -> bool {
+        self.interrupted.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Whether the current thread was interrupted by a kill request.
+pub fn interrupted() -> bool {
+    let current = current();
+    if current.is_null() {
+        return false;
+    }
+    // SAFETY: the per-CPU current pointer names a live thread.
+    unsafe { (*current).take_interrupted() }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // The scheduler drops the thread only after its final switch, so no CPU
+        // can still be using the area.
+        self.fpu.free();
+    }
 }
 
 /// The currently running thread, or null before the scheduler starts.
@@ -436,7 +465,7 @@ fn prepare_initial_stack(stack: &Stack, entry: extern "C" fn() -> !) -> u64 {
 /// Build the initial kernel stack frame that enters ring 3 on the first run.
 ///
 /// `switch_to` pops six callee-saved registers and `ret`s into [`user_entry`],
-/// which `swapgs` and `iretq`s. The frame therefore holds six dummy slots, the
+/// which `iretq`s. The frame therefore holds six dummy slots, the
 /// `user_entry` address, then the `iretq` frame (RIP, CS, RFLAGS, RSP, SS).
 fn prepare_user_stack(stack: &Stack, entry_rip: u64, user_rsp: u64) -> u64 {
     let frame = stack.top - USER_FRAME_SLOTS * 8;
@@ -464,7 +493,7 @@ fn prepare_user_stack(stack: &Stack, entry_rip: u64, user_rsp: u64) -> u64 {
 extern "C" {
     /// Assembly trampoline entered on a thread's first run.
     fn thread_start();
-    /// Assembly trampoline that `swapgs` and `iretq`s into ring 3.
+    /// Assembly trampoline that `iretq`s into ring 3.
     fn user_entry();
 }
 
@@ -485,7 +514,7 @@ core::arch::global_asm!(
     // `prepare_user_stack`. Swap GS back to the user base and drop into ring 3.
     ".global user_entry",
     "user_entry:",
-    "    swapgs",
+    // GS already selects the kernel PerCpu record; userland has no GS TLS.
     "    iretq",
 );
 

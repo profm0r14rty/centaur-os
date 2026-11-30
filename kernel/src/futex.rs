@@ -65,10 +65,27 @@ pub fn wait_key(key: u64, timeout_ns: u64) -> Result<(), Error> {
     }
     let still_queued = FUTEX.lock().remove(key, id);
     cpu::write_flags(flags);
+    if thread::interrupted() {
+        return Err(Error::Eintr);
+    }
     if still_queued && deadline.is_some() {
         return Err(Error::Etimeout);
     }
     Ok(())
+}
+
+/// Remove a retired thread from every futex bucket.
+///
+/// A killed thread is woken so it can remove itself, but the process may be torn
+/// down before it runs; purging here makes the bucket state exact regardless.
+pub fn remove_thread(id: u64) {
+    let flags = cpu::read_flags();
+    cpu::disable_interrupts();
+    let removed = FUTEX.lock().remove_thread(id);
+    cpu::write_flags(flags);
+    if removed > 0 {
+        centaur_log::debug!(target: "futex", "purged {} wait(s) for thread {}", removed, id);
+    }
 }
 
 /// Wake up to `count` waiters on `key` in FIFO order. Returns the number woken.

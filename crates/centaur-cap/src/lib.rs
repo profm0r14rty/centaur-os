@@ -235,6 +235,11 @@ impl<T: Clone> HandleTable<T> {
         true
     }
 
+    /// Iterate over the live objects in slot order.
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.slots.iter().filter_map(|slot| slot.object.as_ref())
+    }
+
     /// Number of live handles.
     pub fn len(&self) -> usize {
         self.slots

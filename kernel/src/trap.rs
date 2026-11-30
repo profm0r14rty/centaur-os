@@ -54,6 +54,12 @@ pub fn self_test() -> bool {
 /// The Rust side of the common assembly entry.
 #[no_mangle]
 pub extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
+    crate::sched::consume_previous();
+    // A killed process must not resume user code. The check runs for every
+    // trap that interrupted ring 3, before the vector handler can return.
+    if frame.is_user() && crate::process::kill_pending() {
+        sched::exit_current();
+    }
     let vector = frame.vector as u8;
     crate::hoofprint::trace_trap(vector, frame);
     // A usercopy may fault with SMAP's AC flag set. Clear it before any Rust
@@ -72,6 +78,14 @@ pub extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         }
         3 => {
             BREAKPOINTS.fetch_add(1, Ordering::Release);
+        }
+        7 => {
+            // First use of the FPU by a user thread: allocate and initialise its
+            // save area, then retry the instruction. A ring-0 #NM is a kernel
+            // bug because the kernel target is soft-float.
+            if !frame.is_user() || !crate::fpu::handle_nm() {
+                fatal(frame, "device-not-available (#NM)");
+            }
         }
         2 => {
             if smp::panic_stop_requested() {
@@ -156,6 +170,11 @@ fn page_fault(frame: &mut TrapFrame) {
     );
     // Demand-zero must run before the exception-table lookup: a first write to
     // an anonymous VMA is also a faulting instruction inside `copy_to_user`.
+    // A real user thread resolves the fault in its own process's address space;
+    // the global `CURRENT` space is only for the kernel self-test.
+    if crate::process::handle_current_fault(cr2, frame.error & 2 != 0) {
+        return;
+    }
     if mm::address_space::handle_page_fault(cr2, frame.error & 2 != 0) {
         return;
     }
@@ -171,6 +190,10 @@ fn page_fault(frame: &mut TrapFrame) {
     #[cfg(feature = "qtest-negative")]
     if crate::negative::handle_page_fault(frame) {
         return;
+    }
+    #[cfg(feature = "qtest-r4")]
+    if frame.is_user() && crate::r4test::is_probe(cr2) {
+        crate::r4test::fault();
     }
     if frame.cs & 3 == 3 {
         user_fault(frame, cr2);

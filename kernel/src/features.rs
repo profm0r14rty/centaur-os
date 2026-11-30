@@ -6,7 +6,7 @@
 //! SMAP, and UMIP. XSAVE/AVX support is recorded for the Phase 4 context-switch
 //! work but OSXSAVE is deliberately left alone in Phase 2.
 
-use centaur_cpu::{CpuFeatures, CpuIdentity, CpuidResult};
+use centaur_cpu::{CpuFeatures, CpuIdentity, CpuidResult, FpuMode, FpuSupport, XCR0_SSE, XCR0_X87};
 use centaur_lock::SpinLock;
 use centaur_log::info;
 
@@ -24,13 +24,26 @@ const CR4_UMIP: u64 = 1 << 11;
 const CR4_SMEP: u64 = 1 << 20;
 /// `CR4.SMAP` (supervisor-mode access prevention).
 const CR4_SMAP: u64 = 1 << 21;
+/// `CR4.OSFXSR` (FXSAVE/FXRSTOR and SSE support).
+const CR4_OSFXSR: u64 = 1 << 9;
+/// `CR4.OSXMMEXCPT` (unmasked SIMD floating-point exceptions).
+const CR4_OSXMMEXCPT: u64 = 1 << 10;
+/// `CR4.OSXSAVE` (XSAVE/XRSTOR support).
+const CR4_OSXSAVE: u64 = 1 << 18;
 
 /// The decoded feature set, published after [`init`].
 static FEATURES: SpinLock<CpuFeatures> = SpinLock::new(CpuFeatures::none());
+/// The selected FPU/XSAVE mode, published after [`init`].
+static FPU: SpinLock<Option<FpuSupport>> = SpinLock::new(None);
 
 /// Return the feature set detected at boot.
 pub fn features() -> CpuFeatures {
     *FEATURES.lock()
+}
+
+/// Return the FPU/XSAVE support selected at boot, or `None` before [`init`].
+pub fn fpu() -> Option<FpuSupport> {
+    *FPU.lock()
 }
 
 /// Detect CPU features, enable protection bits, and log a boot summary.
@@ -89,11 +102,32 @@ pub fn init() -> CpuFeatures {
         enabled.smap,
         enabled.umip,
     );
+    // The FPU state is a per-thread resource. Decode the supported components,
+    // program XCR0, and size the area from the resulting CPUID answer.
+    let leafd0 = if max_basic >= 0xD {
+        cpu::cpuid(0xD, 0)
+    } else {
+        CpuidResult::default()
+    };
+    let leafd1 = if max_basic >= 0xD {
+        cpu::cpuid(0xD, 1)
+    } else {
+        CpuidResult::default()
+    };
+    let leafd3 = if max_basic >= 0xD {
+        cpu::cpuid(0xD, 3)
+    } else {
+        CpuidResult::default()
+    };
+    let support = enable_fpu(leaf1, leafd0, leafd1, leafd3);
+    *FPU.lock() = Some(support);
     info!(
         target: "cpu",
-        "xsave={} avx={} recorded for phase 4 (OSXSAVE untouched)",
-        features.xsave,
-        features.avx,
+        "fpu: mode={:?} xcr0={:#x} area={} bytes avx={}",
+        support.mode,
+        support.xcr0,
+        support.area_size,
+        support.avx,
     );
 
     features
@@ -118,6 +152,68 @@ pub fn monitor_mwait() -> bool {
 pub fn init_ap() {
     let features = *FEATURES.lock();
     let _ = enable_protections(&features);
+    // XCR0 is per logical processor. Re-program it from the BSP's decoded
+    // support record; the CPUID answers are the same on every CPU in this
+    // kernel.
+    if let Some(support) = *FPU.lock() {
+        apply_fpu(support);
+    }
+}
+
+/// Enable SSE plus the selected XSAVE components and return the final record.
+///
+/// The area size can only be read from `CPUID.0xD:0` *after* XCR0 contains the
+/// components the kernel will enable, so this function programs XCR0, re-reads
+/// the leaf, and falls back to FXSAVE if the answer is inconsistent.
+fn enable_fpu(leaf1: CpuidResult, d0: CpuidResult, d1: CpuidResult, d3: CpuidResult) -> FpuSupport {
+    let mut support = FpuSupport::detect(leaf1, d0, d1, d3);
+    let mut cr4 = cpu::read_cr4();
+    // SSE is mandatory in long mode, but the OS must still set these bits.
+    cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
+    if support.mode != FpuMode::Fxsave {
+        cr4 |= CR4_OSXSAVE;
+        cpu::write_cr4(cr4);
+        // SAFETY: CPUID.1:ECX[26] advertised XSAVE and OSXSAVE is now set; the
+        // mask contains only x87, SSE, and (when CPUID advertised it) AVX.
+        unsafe { cpu::xsetbv0(support.xcr0) };
+        // SAFETY: OSXSAVE is set above, so XGETBV is legal.
+        let actual = unsafe { cpu::xgetbv0() };
+        let enabled = cpu::cpuid(0xD, 0);
+        match support.with_area(enabled) {
+            Some(sized) if actual == support.xcr0 => support = sized,
+            _ => {
+                // Keep the legacy components only. AVX must not stay enabled in
+                // XCR0 if its area is not part of the per-thread save area.
+                support = FpuSupport {
+                    mode: FpuMode::Fxsave,
+                    xcr0: XCR0_X87 | XCR0_SSE,
+                    area_size: centaur_cpu::FXSAVE_AREA_BYTES,
+                    mxcsr_mask: support.mxcsr_mask,
+                    avx: false,
+                };
+                // SAFETY: x87 and SSE are always supported in long mode and
+                // OSXSAVE is set.
+                unsafe { cpu::xsetbv0(support.xcr0) };
+            }
+        }
+    } else {
+        cpu::write_cr4(cr4);
+    }
+    support
+}
+
+/// Apply an already-decoded FPU record to the current CPU.
+fn apply_fpu(support: FpuSupport) {
+    let mut cr4 = cpu::read_cr4();
+    cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
+    if support.mode != FpuMode::Fxsave {
+        cr4 |= CR4_OSXSAVE;
+    }
+    cpu::write_cr4(cr4);
+    if support.xcr0 != 0 {
+        // SAFETY: the BSP validated this mask against CPUID and set OSXSAVE.
+        unsafe { cpu::xsetbv0(support.xcr0) };
+    }
 }
 
 /// Which protection bits were actually enabled.
