@@ -29,6 +29,7 @@ they are listed separately and included in the total.
 | `centaur-elf` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-font` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-fs` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-fs::btree` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-fs::crc` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-fs::mem` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-fs::tree` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -196,6 +197,7 @@ they are listed separately and included in the total.
 | `tools::bin::ed` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::fetch` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::free` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::bin::fsstress` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::hexdump` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::ifconfig` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::logd` | 0 | 0 | 0 | 0 | 0 | 0 |

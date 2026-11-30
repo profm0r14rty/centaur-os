@@ -16,5 +16,13 @@ path = "src/mkfs.rs"
 name = "cfsck"
 path = "src/cfsck.rs"
 
+[[bin]]
+name = "cfs-bench"
+path = "src/fsbench.rs"
+
+[[bin]]
+name = "cfs-space-cycle"
+path = "src/spacecycle.rs"
+
 [lints]
 workspace = true

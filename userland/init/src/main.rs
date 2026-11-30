@@ -51,9 +51,14 @@ extern "C" fn user_main() {
     // on the tmpfs boot instead.
     if exists(root, "etc/persist.txt") {
         println!("QTEST: cfs init done");
-        run_bench(root, 0, true);
-        crashlog_once(root);
-        finish_boot(root);
+        // A normal disk root is the persistence/rollback regression only. The
+        // `cfsfull` marker asks the same image to run the complete userland
+        // suite on CentaurFS instead of tmpfs.
+        if !exists(root, "etc/cfsfull") {
+            run_bench(root, 0, true);
+            crashlog_once(root);
+            finish_boot(root);
+        }
     }
     ipc_once();
     ring_once();
@@ -636,7 +641,7 @@ fn async_once(root: u64) {
     // pages plus the writeback path are not yet stress-tested together, so the
     // async demo runs on the tmpfs boot where the gate requires it. Phase 8's
     // ring ordering test still runs on both roots.
-    if exists(root, "etc/persist.txt") {
+    if exists(root, "etc/persist.txt") && !exists(root, "etc/cfsfull") {
         println!("QTEST: async skipped (disk root)");
         return;
     }
@@ -924,6 +929,7 @@ fn services_once(root: u64) {
     let _ = sys::cap_drop(log_child);
 
     run_utility_script(root, log_keep);
+    run_fsstress(root, log_keep);
     run_trace_tests(root, log_keep);
     run_bench(root, log_keep, false);
     run_services(root, log_keep);
@@ -1051,6 +1057,30 @@ fn run_utility_script(root: u64, log: u64) {
     }
 }
 
+/// Run the eight-thread fsstress tool when `/etc/fsstress` is present.
+fn run_fsstress(root: u64, log: u64) {
+    let Some(text) = read_text(root, "etc/fsstress") else {
+        return;
+    };
+    let seconds = text.trim();
+    let seconds = if seconds.is_empty() { "300" } else { seconds };
+    match spawn_service(
+        root,
+        log,
+        "bin/fsstress",
+        &["fsstress", "--seconds", seconds],
+        &[],
+        &[],
+    ) {
+        Some(child) => {
+            // fsstress reports its own verdict; the thread exit path can make
+            // the parent's wait status unhelpful, so do not rewrite it here.
+            let _ = child.wait();
+        }
+        None => println!("QTEST: fsstress FAILED spawn"),
+    }
+}
+
 /// Start every entry in `/etc/services`.
 fn run_services(root: u64, log: u64) {
     let Some(text) = read_text(root, "etc/services") else {
@@ -1153,7 +1183,18 @@ fn start_shell(root: u64, log: u64) {
     ];
     match spawn_service(root, log, "bin/shell", &["shell"], &caps, &env) {
         Some(child) => {
-            let waited = sys::signal_wait(signal, 60_000_000_000);
+            // Tolerate a spurious early wake: the shell may still be waiting
+            // for injected keys, so keep waiting until the real deadline.
+            let deadline = centaurlib::rt::now_ns().saturating_add(60_000_000_000);
+            let mut waited = -110i64;
+            while centaurlib::rt::now_ns() < deadline {
+                let remaining = deadline.saturating_sub(centaurlib::rt::now_ns());
+                waited = sys::signal_wait(signal, remaining);
+                if waited == 0 {
+                    break;
+                }
+                sys::sleep_ns(10_000_000);
+            }
             println!("QTEST: shell service done waited={waited}");
             let _ = sys::kill(child.handle);
             let _ = sys::cap_drop(child.handle);

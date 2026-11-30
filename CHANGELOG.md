@@ -5,6 +5,34 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - Phase R3
+
+### CentaurFS v2 under load
+
+- The writer is now an incremental copy-on-write B+tree: a mutation copies the
+  root-to-leaf path, splits on overflow, merges/rebalances on underflow, and a
+  commit writes only dirty nodes. A one-key commit after 100k files writes 10
+  blocks instead of rebuilding every leaf.
+- Transaction groups (`begin`/`commit`/`fsync`) batch many operations into one
+  commit. `fsync` on an empty group is exactly one device flush.
+- Free space is tracked by extent records with birth and death generations.
+  A block is reused only when no snapshot, registered reader, or crash-fallback
+  superblock can reach it. Normal allocation no longer runs mark-and-sweep.
+- On-disk format version 2: node headers and data extents carry a birth
+  generation; free-tree values carry birth/death/state. Version 1 images are
+  refused with `Unsupported` and require an offline migration.
+- cfsck now proves reachability, reports leaked and orphan extents, and can
+  rebuild the free map with `--repair` after a crash.
+- New host tools: `cfs-bench` (1k/10k/100k one-commit table) and
+  `cfs-space-cycle` (10k snapshot cycles plus a cfsck image).
+- Kernel CentaurFS now uses per-inode sleeping locks, a four-shard page cache
+  that never holds a spinlock across block I/O, throttled writeback, and
+  sequential readahead. Shutdown and snapshot paths flush the cache.
+- New userland `fsstress` (8 threads) and qtest cases `cfs-full`,
+  `cfs-rollback` (Limine rollback entry is the default), and the five-minute
+  `fsstress` soak. `xtask crash-loop` SIGKILLs QEMU under fsstress, repairs the
+  image, and requires cfsck to be clean.
+
 ## [Unreleased] - Phases 13–14
 
 Hoofprint tracing, the panic flight recorder, benchmarks, and the

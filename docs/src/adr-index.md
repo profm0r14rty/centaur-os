@@ -37,6 +37,7 @@ they change; a later ADR supersedes an earlier one.
 | 0029 | [Crash record in a reserved device tail](./../adr/0029-crash-record-tail.md) | accepted |
 | 0030 | [Benchmark methodology and statistical reporting](./../adr/0030-benchmark-methodology.md) | accepted |
 | 0031 | [Hermetic network tests and repeatable flake evidence](./../adr/0031-hermetic-network-tests.md) | accepted |
+| 0032 | [CentaurFS v2: incremental COW, transaction groups, generation reclamation](./../adr/0032-centaurfs-v2-incremental.md) | accepted |
 
 ## Adding an ADR
 

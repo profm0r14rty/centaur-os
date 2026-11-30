@@ -41,6 +41,22 @@ unavailable: compare trends only between runs with the same accelerator.
 | tsc_hz | 3030777242.500 | 3039093047.000 | Hz |
 | vmo_touch_ns | 687.000 | 877.000 | ns |
 
+## CentaurFS commit cost
+
+`cargo run -p centaur-tools --release --bin cfs-bench -- --size-mb 256`
+creates files through transaction groups, then times a single `create` (its own
+group and commit) and counts 4 KiB device writes. On the R3 host (Intel
+i3-1115G4, QEMU not involved for this host-only benchmark) the table was:
+
+| files | commit time | blocks written | tree depth |
+| --- | --- | --- | --- |
+| 1k | 58 µs | 5 | 2 |
+| 10k | 130 µs | 10 | 3 |
+| 100k | 348 µs | 10 | 3 |
+
+The invariant is the block count: a one-key change stays within the tree depth
+and does not grow with the number of files. Times are host-dependent.
+
 ## Notes
 
 - `page_fault_ns` is the demand-zero path in a throwaway user address space.

@@ -1,7 +1,7 @@
 # CentaurFS (CFS) design
 
-Status: **implemented** (MG 7.2/7.3). This document covers the core and the
-snapshot/integrity layer.
+Status: **superseded** by [`centaurfs-v2.md`](./centaurfs-v2.md) in Phase R3.
+This document describes the v1 writer and is kept for history.
 
 CentaurFS is a copy-on-write filesystem for CentaurOS. It targets a single
 writer, 4 KiB blocks, crash consistency, cheap snapshots, and verifiable

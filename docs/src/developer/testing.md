@@ -152,6 +152,11 @@ cargo xtask qtest --case sysfuzz
 | `sysfuzz` | 33 | five minutes of random hostile syscalls |
 | `shutdown` | 0 | ACPI power-off |
 | `cfs` | 33 | CentaurFS persistence and snapshot rollback across two boots |
+| `cfs-full` | 33 | async, utilities, and 8-thread fsstress on a CentaurFS root |
+| `cfs-rollback` | 33 | boots the Limine rollback entry as the default entry |
+| `cfs-shell` | 33 | interactive shell pipeline on a CentaurFS root |
+| `cfs-net` | 33 | ifconfig, ping, and fetch on a CentaurFS root |
+| `fsstress` | 33 | five-minute, 8-thread fsstress soak at `-smp 4` |
 | `shell` | 33 | the shell and core utilities |
 | `power-init` | 0 | PID 1 powers the machine off |
 | `smp` | 33 | every requested CPU comes online |
@@ -163,6 +168,10 @@ cargo xtask qtest --case sysfuzz
 | `bootprofile` | 63 | boot-time Hoofprint event profile |
 | `cpu-max` | 33 | normal boot on `-cpu max` (SMEP/SMAP present) |
 | `pat` | 65 | IA32_PAT programming and readback |
+
+`cargo xtask crash-loop --iterations N` SIGKILLs QEMU while `fsstress` is
+running, runs `cfsck --repair` on the same image, and then requires a second
+`cfsck` pass to be clean. The image is reused across iterations.
 
 The negative cases are the important ones for a capability system: they prove
 that a process cannot read kernel memory, write read-only data, execute a heap

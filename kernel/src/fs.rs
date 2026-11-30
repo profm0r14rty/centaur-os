@@ -4,9 +4,20 @@
 //! module) and a global mount table. It does **not** own a global root path:
 //! the root node is handed to PID 1 as a directory capability, and children
 //! receive their own root capability from their parent.
+//!
+//! CentaurFS locking, in order:
+//!
+//! 1. a per-inode sleeping lock serialises compound operations on one inode;
+//! 2. the page cache is sharded and each shard's spinlock protects only the
+//!    shard map/LRU, never block I/O;
+//! 3. one sleeping filesystem mutex serialises the `&mut` core and the
+//!    synchronous block device.
+//!
+//! No spinlock is held across `read_blocks`/`write_blocks`/`flush`.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -18,6 +29,8 @@ use centaur_lock::{IrqSpinLock, SpinLock};
 use centaur_vfs::tmpfs::TmpFs;
 use centaur_vfs::{DirEntry, FileHandle, FileType, FsError, Metadata, MountTable, Node};
 
+use crate::sync::Mutex;
+
 /// The bootstrap filesystem root, if the initramfs or CentaurFS mounted.
 static ROOT: IrqSpinLock<Option<Arc<dyn Node>>> = IrqSpinLock::new(None);
 /// Filesystems mounted below nodes.
@@ -25,35 +38,53 @@ static MOUNTS: MountTable = MountTable::new();
 /// The CentaurFS instance when the root came from a block device.
 static CFS: IrqSpinLock<Option<Arc<CfsFs>>> = IrqSpinLock::new(None);
 
+const PAGE_SIZE: usize = 4096;
+const SHARDS: usize = 4;
+const PAGES_PER_SHARD: usize = 16;
+const WRITEBACK_HIGH_WATER: usize = 32;
+const READAHEAD_PAGES: u64 = 8;
+
 /// A shared CentaurFS instance mounted from a block device.
 pub struct CfsFs {
-    state: SpinLock<CfsState>,
+    /// Serialises the `&mut` filesystem core and its synchronous device I/O.
+    fs: Mutex<FsState>,
+    /// Sharded page cache. Each shard's spinlock is held only for map work.
+    cache: Vec<SpinLock<PageShard>>,
+    /// File sizes including not-yet-written dirty pages.
+    sizes: SpinLock<BTreeMap<u64, u64>>,
+    /// One sleeping lock per inode, created on first use.
+    inode_locks: SpinLock<BTreeMap<u64, Arc<Mutex<()>>>>,
+    /// Sequential-read detector per inode.
+    readahead: SpinLock<BTreeMap<u64, ReadAhead>>,
+}
+
+struct FsState {
+    fs: CentaurFs<&'static dyn BlockDevice>,
 }
 
 /// One cached 4 KiB page.
 struct CachePage {
     data: Vec<u8>,
     dirty: bool,
+    /// Incremented on every write so writeback can tell whether the page
+    /// changed while its previous contents were being written.
+    sequence: u64,
 }
 
-/// The filesystem plus its write-back page cache.
-struct CfsState {
-    fs: CentaurFs<&'static dyn BlockDevice>,
+/// One page-cache shard.
+struct PageShard {
     pages: BTreeMap<(u64, u64), CachePage>,
     lru: Vec<(u64, u64)>,
-    sizes: BTreeMap<u64, u64>,
 }
 
-const PAGE_SIZE: usize = 4096;
-const CACHE_PAGES: usize = 64;
-
-impl fmt::Debug for CfsFs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CfsFs")
+impl PageShard {
+    fn new() -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            lru: Vec::new(),
+        }
     }
-}
 
-impl CfsState {
     fn touch(&mut self, key: (u64, u64)) {
         if let Some(index) = self.lru.iter().position(|candidate| *candidate == key) {
             self.lru.remove(index);
@@ -61,87 +92,161 @@ impl CfsState {
         self.lru.push(key);
     }
 
-    fn size(&mut self, ino: u64) -> Result<u64, CfsError> {
-        if let Some(size) = self.sizes.get(&ino) {
-            return Ok(*size);
+    fn evict_clean(&mut self) -> bool {
+        let candidate = self
+            .lru
+            .iter()
+            .copied()
+            .find(|key| self.pages.get(key).is_some_and(|page| !page.dirty));
+        if let Some(key) = candidate {
+            self.pages.remove(&key);
+            self.lru.retain(|candidate| *candidate != key);
+            true
+        } else {
+            false
         }
-        let size = self.fs.stat(ino)?.size;
-        self.sizes.insert(ino, size);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReadAhead {
+    last: u64,
+    run: u32,
+}
+
+impl fmt::Debug for CfsFs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CfsFs")
+    }
+}
+
+impl CfsFs {
+    fn new(device: &'static dyn BlockDevice) -> Result<Arc<Self>, CfsError> {
+        let fs = CentaurFs::mount(device)?;
+        let mut cache = Vec::with_capacity(SHARDS);
+        for _ in 0..SHARDS {
+            cache.push(SpinLock::new(PageShard::new()));
+        }
+        Ok(Arc::new(Self {
+            fs: Mutex::new(FsState { fs }),
+            cache,
+            sizes: SpinLock::new(BTreeMap::new()),
+            inode_locks: SpinLock::new(BTreeMap::new()),
+            readahead: SpinLock::new(BTreeMap::new()),
+        }))
+    }
+
+    fn node(self: &Arc<Self>, ino: u64) -> Arc<dyn Node> {
+        Arc::new(CfsNode {
+            fs: Arc::clone(self),
+            ino,
+        })
+    }
+
+    fn shard_index(ino: u64, index: u64) -> usize {
+        ((ino.wrapping_mul(31).wrapping_add(index.wrapping_mul(17))) as usize) % SHARDS
+    }
+
+    fn inode_lock(&self, ino: u64) -> Arc<Mutex<()>> {
+        let mut locks = self.inode_locks.lock();
+        if let Some(lock) = locks.get(&ino) {
+            return Arc::clone(lock);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(ino, Arc::clone(&lock));
+        lock
+    }
+
+    fn block_count(&self) -> u64 {
+        self.fs.lock().fs.block_count()
+    }
+
+    fn size(&self, ino: u64) -> Result<u64, CfsError> {
+        {
+            let sizes = self.sizes.lock();
+            if let Some(size) = sizes.get(&ino) {
+                return Ok(*size);
+            }
+        }
+        let size = {
+            let mut state = self.fs.lock();
+            state.fs.stat(ino)?.size
+        };
+        self.sizes.lock().insert(ino, size);
         Ok(size)
     }
 
-    fn load_page(&mut self, ino: u64, index: u64) -> Result<(), CfsError> {
+    fn note_size(&self, ino: u64, size: u64) {
+        let mut sizes = self.sizes.lock();
+        let current = sizes.get(&ino).copied().unwrap_or(0);
+        if size > current {
+            sizes.insert(ino, size);
+        }
+    }
+
+    fn cached_page(&self, ino: u64, index: u64) -> Option<Vec<u8>> {
+        let shard = &self.cache[Self::shard_index(ino, index)];
+        let mut shard = shard.lock();
         let key = (ino, index);
-        if self.pages.contains_key(&key) {
-            self.touch(key);
-            return Ok(());
-        }
-        if self.pages.len() >= CACHE_PAGES {
-            self.evict()?;
-        }
+        let data = shard.pages.get(&key).map(|page| page.data.clone())?;
+        shard.touch(key);
+        Some(data)
+    }
+
+    fn page_is_cached(&self, ino: u64, index: u64) -> bool {
+        let shard = &self.cache[Self::shard_index(ino, index)];
+        let shard = shard.lock();
+        shard.pages.contains_key(&(ino, index))
+    }
+
+    /// Read one page through the filesystem mutex. No shard lock is held.
+    fn read_page(&self, ino: u64, index: u64) -> Result<Vec<u8>, CfsError> {
         let size = self.size(ino)?;
         let offset = index.saturating_mul(PAGE_SIZE as u64);
-        let mut data = alloc::vec![0u8; PAGE_SIZE];
+        let mut data = vec![0u8; PAGE_SIZE];
         if offset < size {
             let want = usize::try_from(size - offset)
                 .unwrap_or(PAGE_SIZE)
                 .min(PAGE_SIZE);
-            let read = self.fs.read(ino, offset, &mut data[..want])?;
-            if read < want {
-                for byte in &mut data[read..want] {
-                    *byte = 0;
-                }
+            let mut state = self.fs.lock();
+            let read = state.fs.read(ino, offset, &mut data[..want])?;
+            for byte in &mut data[read..want] {
+                *byte = 0;
             }
         }
-        self.pages.insert(key, CachePage { data, dirty: false });
-        self.lru.push(key);
-        Ok(())
+        Ok(data)
     }
 
-    fn evict(&mut self) -> Result<(), CfsError> {
-        let key = self.lru.remove(0);
-        if let Some(page) = self.pages.remove(&key) {
-            if page.dirty {
-                self.write_page(key, &page.data)?;
-            }
+    /// Try to install a page in its shard. Returns false when the shard is
+    /// full of dirty pages; the caller then serves the operation uncached.
+    fn try_install(&self, ino: u64, index: u64, data: Vec<u8>) -> bool {
+        let shard = &self.cache[Self::shard_index(ino, index)];
+        let mut shard = shard.lock();
+        let key = (ino, index);
+        if shard.pages.contains_key(&key) {
+            shard.touch(key);
+            return true;
         }
-        Ok(())
-    }
-
-    fn write_page(&mut self, key: (u64, u64), data: &[u8]) -> Result<(), CfsError> {
-        let (ino, index) = key;
-        let offset = index.saturating_mul(PAGE_SIZE as u64);
-        let size = self.size(ino)?;
-        let valid = usize::try_from(size.saturating_sub(offset))
-            .unwrap_or(PAGE_SIZE)
-            .min(PAGE_SIZE);
-        if valid == 0 {
-            return Ok(());
+        if shard.pages.len() >= PAGES_PER_SHARD && !shard.evict_clean() {
+            return false;
         }
-        self.fs.write(ino, offset, &data[..valid])?;
-        Ok(())
+        shard.pages.insert(
+            key,
+            CachePage {
+                data,
+                dirty: false,
+                sequence: 0,
+            },
+        );
+        shard.lru.push(key);
+        true
     }
 
-    fn flush(&mut self) -> Result<(), CfsError> {
-        let dirty: Vec<(u64, u64)> = self
-            .pages
-            .iter()
-            .filter(|(_, page)| page.dirty)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in dirty {
-            if let Some(page) = self.pages.get(&key) {
-                let data = page.data.clone();
-                self.write_page(key, &data)?;
-            }
-            if let Some(page) = self.pages.get_mut(&key) {
-                page.dirty = false;
-            }
-        }
-        self.fs.fsync()
+    fn install_clean(&self, ino: u64, index: u64, data: Vec<u8>) {
+        let _ = self.try_install(ino, index, data);
     }
 
-    fn read_at(&mut self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, CfsError> {
+    fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, CfsError> {
         let size = self.size(ino)?;
         if offset >= size {
             return Ok(0);
@@ -153,102 +258,264 @@ impl CfsState {
                 break;
             }
             let index = absolute / PAGE_SIZE as u64;
-            self.load_page(ino, index)?;
-            let key = (ino, index);
-            let page = self.pages.get(&key).ok_or(CfsError::Io)?;
             let within = (absolute % PAGE_SIZE as u64) as usize;
             let count = (PAGE_SIZE - within)
                 .min(buf.len() - done)
                 .min(usize::try_from(size - absolute).unwrap_or(usize::MAX));
-            buf[done..done + count].copy_from_slice(&page.data[within..within + count]);
+            let page = match self.cached_page(ino, index) {
+                Some(page) => page,
+                None => {
+                    let data = self.read_page(ino, index)?;
+                    self.install_clean(ino, index, data.clone());
+                    data
+                }
+            };
+            buf[done..done + count].copy_from_slice(&page[within..within + count]);
             done += count;
+            self.note_read(ino, index)?;
         }
         Ok(done)
     }
 
-    fn write_at(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, CfsError> {
+    fn readahead_after(&self, ino: u64, index: u64) -> Result<(), CfsError> {
+        for ahead in 1..=READAHEAD_PAGES {
+            let next = index.saturating_add(ahead);
+            if self.page_is_cached(ino, next) {
+                continue;
+            }
+            let data = self.read_page(ino, next)?;
+            self.install_clean(ino, next, data);
+        }
+        Ok(())
+    }
+
+    fn note_read(&self, ino: u64, index: u64) -> Result<(), CfsError> {
+        let trigger = {
+            let mut readahead = self.readahead.lock();
+            let entry = readahead.entry(ino).or_insert(ReadAhead {
+                last: u64::MAX,
+                run: 0,
+            });
+            if entry.last == index.saturating_sub(1) {
+                entry.run = entry.run.saturating_add(1);
+            } else {
+                entry.run = 1;
+            }
+            entry.last = index;
+            entry.run >= 2
+        };
+        if trigger {
+            self.readahead_after(ino, index)?;
+        }
+        Ok(())
+    }
+
+    /// Write into a cached page. Returns false if the shard cannot hold it and
+    /// the caller must fall back to a direct filesystem write.
+    fn write_cached(
+        &self,
+        ino: u64,
+        index: u64,
+        within: usize,
+        data: &[u8],
+    ) -> Result<bool, CfsError> {
+        let shard = &self.cache[Self::shard_index(ino, index)];
+        let mut shard = shard.lock();
+        let key = (ino, index);
+        if let Some(page) = shard.pages.get_mut(&key) {
+            page.data[within..within + data.len()].copy_from_slice(data);
+            page.dirty = true;
+            page.sequence = page.sequence.saturating_add(1);
+            shard.touch(key);
+            return Ok(true);
+        }
+        if shard.pages.len() >= PAGES_PER_SHARD && !shard.evict_clean() {
+            return Ok(false);
+        }
+        drop(shard);
+        // A partial page needs its existing bytes; read them without any shard
+        // lock held.
+        let mut page = vec![0u8; PAGE_SIZE];
+        let disk_size = {
+            let mut state = self.fs.lock();
+            state.fs.stat(ino)?.size
+        };
+        let offset = index.saturating_mul(PAGE_SIZE as u64);
+        if offset < disk_size {
+            let want = usize::try_from(disk_size - offset)
+                .unwrap_or(PAGE_SIZE)
+                .min(PAGE_SIZE);
+            let mut state = self.fs.lock();
+            let read = state.fs.read(ino, offset, &mut page[..want])?;
+            for byte in &mut page[read..want] {
+                *byte = 0;
+            }
+        }
+        page[within..within + data.len()].copy_from_slice(data);
+        let shard = &self.cache[Self::shard_index(ino, index)];
+        let mut shard = shard.lock();
+        if let Some(existing) = shard.pages.get_mut(&key) {
+            existing.data[within..within + data.len()].copy_from_slice(data);
+            existing.dirty = true;
+            existing.sequence = existing.sequence.saturating_add(1);
+        } else {
+            if shard.pages.len() >= PAGES_PER_SHARD && !shard.evict_clean() {
+                return Ok(false);
+            }
+            shard.pages.insert(
+                key,
+                CachePage {
+                    data: page,
+                    dirty: true,
+                    sequence: 1,
+                },
+            );
+        }
+        shard.touch(key);
+        Ok(true)
+    }
+
+    fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, CfsError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
         let mut done = 0usize;
         while done < data.len() {
             let absolute = offset.saturating_add(done as u64);
             let index = absolute / PAGE_SIZE as u64;
-            self.load_page(ino, index)?;
-            let key = (ino, index);
             let within = (absolute % PAGE_SIZE as u64) as usize;
             let count = (PAGE_SIZE - within).min(data.len() - done);
-            let page = self.pages.get_mut(&key).ok_or(CfsError::Io)?;
-            page.data[within..within + count].copy_from_slice(&data[done..done + count]);
-            page.dirty = true;
+            let chunk = &data[done..done + count];
+            if !self.write_cached(ino, index, within, chunk)? {
+                // Shard full of dirty pages: write through the filesystem so
+                // the operation still succeeds. This is the slow path.
+                let mut page = vec![0u8; PAGE_SIZE];
+                let disk_size = {
+                    let mut state = self.fs.lock();
+                    state.fs.stat(ino)?.size
+                };
+                let page_offset = index.saturating_mul(PAGE_SIZE as u64);
+                if page_offset < disk_size {
+                    let want = usize::try_from(disk_size - page_offset)
+                        .unwrap_or(PAGE_SIZE)
+                        .min(PAGE_SIZE);
+                    let mut state = self.fs.lock();
+                    let read = state.fs.read(ino, page_offset, &mut page[..want])?;
+                    for byte in &mut page[read..want] {
+                        *byte = 0;
+                    }
+                }
+                page[within..within + count].copy_from_slice(chunk);
+                let mut state = self.fs.lock();
+                state.fs.write(ino, page_offset, &page)?;
+            }
             done += count;
         }
-        let size = self.size(ino)?;
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(CfsError::InvalidArgument)?;
-        if end > size {
-            self.sizes.insert(ino, end);
-        }
+        self.note_size(ino, end);
         Ok(done)
     }
 
-    fn drop_inode(&mut self, ino: u64) {
-        self.pages.retain(|(candidate, _), _| *candidate != ino);
-        self.lru.retain(|(candidate, _)| *candidate != ino);
-        self.sizes.remove(&ino);
+    /// Write every dirty page and commit the filesystem.
+    fn flush(&self) -> Result<(), CfsError> {
+        let sizes: BTreeMap<u64, u64> = self.sizes.lock().clone();
+        let mut dirty: Vec<((u64, u64), Vec<u8>, u64)> = Vec::new();
+        for shard in &self.cache {
+            let mut shard = shard.lock();
+            for (key, page) in shard.pages.iter_mut() {
+                if page.dirty {
+                    dirty.push((*key, page.data.clone(), page.sequence));
+                    page.dirty = false;
+                }
+            }
+        }
+        let mut state = self.fs.lock();
+        state.fs.begin();
+        let mut failure = None;
+        for ((ino, index), data, sequence) in dirty {
+            let size = sizes
+                .get(&ino)
+                .copied()
+                .or_else(|| state.fs.stat(ino).ok().map(|inode| inode.size))
+                .unwrap_or(0);
+            let offset = index.saturating_mul(PAGE_SIZE as u64);
+            let valid = usize::try_from(size.saturating_sub(offset))
+                .unwrap_or(PAGE_SIZE)
+                .min(PAGE_SIZE);
+            let mut written = true;
+            if valid > 0 {
+                if let Err(error) = state.fs.write(ino, offset, &data[..valid]) {
+                    failure = Some(error);
+                    written = false;
+                }
+            }
+            let shard = &self.cache[Self::shard_index(ino, index)];
+            let mut shard = shard.lock();
+            if let Some(page) = shard.pages.get_mut(&(ino, index)) {
+                page.dirty = !written || page.sequence != sequence;
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        state.fs.fsync()
     }
-}
 
-impl CfsFs {
-    fn new(device: &'static dyn BlockDevice) -> Result<Arc<Self>, CfsError> {
-        let fs = CentaurFs::mount(device)?;
-        Ok(Arc::new(Self {
-            state: SpinLock::new(CfsState {
-                fs,
-                pages: BTreeMap::new(),
-                lru: Vec::new(),
-                sizes: BTreeMap::new(),
-            }),
-        }))
+    fn dirty_pages(&self) -> usize {
+        let mut dirty = 0usize;
+        for shard in &self.cache {
+            let shard = shard.lock();
+            dirty += shard.pages.values().filter(|page| page.dirty).count();
+        }
+        dirty
     }
 
-    fn node(self: &Arc<Self>, ino: u64) -> Arc<dyn Node> {
-        Arc::new(CfsNode {
-            fs: Arc::clone(self),
-            ino,
-        })
+    fn drop_inode(&self, ino: u64) {
+        for shard in &self.cache {
+            let mut shard = shard.lock();
+            shard.pages.retain(|(candidate, _), _| *candidate != ino);
+            shard.lru.retain(|(candidate, _)| *candidate != ino);
+        }
+        self.sizes.lock().remove(&ino);
+        self.readahead.lock().remove(&ino);
+        self.inode_locks.lock().remove(&ino);
     }
 
-    /// Number of 4 KiB blocks owned by the filesystem.
-    fn block_count(&self) -> u64 {
-        self.state.lock().fs.block_count()
+    fn clear_cache(&self) {
+        for shard in &self.cache {
+            let mut shard = shard.lock();
+            shard.pages.clear();
+            shard.lru.clear();
+        }
+        self.sizes.lock().clear();
+        self.readahead.lock().clear();
     }
 
     fn snapshot_create(&self, name: &str) -> Result<u64, CfsError> {
-        let mut state = self.state.lock();
-        state.flush()?;
+        self.flush()?;
+        let mut state = self.fs.lock();
         state.fs.snapshot_create(name)
     }
 
     fn snapshot_list(&self) -> Vec<centaur_fs::SnapshotInfo> {
-        self.state.lock().fs.snapshot_list()
+        self.fs.lock().fs.snapshot_list()
     }
 
     fn snapshot_rollback(&self, name: &str) -> Result<(), CfsError> {
-        let mut state = self.state.lock();
+        self.flush()?;
+        let mut state = self.fs.lock();
         state.fs.snapshot_rollback(name)?;
-        state.pages.clear();
-        state.lru.clear();
-        state.sizes.clear();
+        drop(state);
+        self.clear_cache();
         Ok(())
     }
 
     fn snapshot_delete(&self, name: &str) -> Result<(), CfsError> {
-        let mut state = self.state.lock();
-        state.flush()?;
+        self.flush()?;
+        let mut state = self.fs.lock();
         state.fs.snapshot_delete(name)
-    }
-
-    fn flush(&self) -> Result<(), CfsError> {
-        self.state.lock().flush()
     }
 }
 
@@ -261,7 +528,9 @@ pub struct CfsNode {
 
 impl Node for CfsNode {
     fn lookup(&self, name: &str) -> Result<Arc<dyn Node>, FsError> {
-        let mut state = self.fs.state.lock();
+        let lock = self.fs.inode_lock(self.ino);
+        let _guard = lock.lock();
+        let mut state = self.fs.fs.lock();
         let mut cursor = 0;
         loop {
             match state.fs.readdir(self.ino, cursor).map_err(map_cfs_error)? {
@@ -275,25 +544,27 @@ impl Node for CfsNode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let lock = self.fs.inode_lock(self.ino);
+        let _guard = lock.lock();
         self.fs
-            .state
-            .lock()
             .read_at(self.ino, offset, buf)
             .map_err(map_cfs_error)
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let lock = self.fs.inode_lock(self.ino);
+        let _guard = lock.lock();
         self.fs
-            .state
-            .lock()
             .write_at(self.ino, offset, data)
             .map_err(map_cfs_error)
     }
 
     fn readdir(&self, cursor: u64) -> Result<Option<DirEntry>, FsError> {
+        let lock = self.fs.inode_lock(self.ino);
+        let _guard = lock.lock();
         let entry = self
             .fs
-            .state
+            .fs
             .lock()
             .fs
             .readdir(self.ino, cursor)
@@ -306,9 +577,12 @@ impl Node for CfsNode {
     }
 
     fn stat(&self) -> Metadata {
-        let mut state = self.fs.state.lock();
-        let size = state.size(self.ino).unwrap_or(0);
-        match state.fs.stat(self.ino) {
+        let size = self.fs.size(self.ino).unwrap_or(0);
+        let inode = {
+            let mut state = self.fs.fs.lock();
+            state.fs.stat(self.ino)
+        };
+        match inode {
             Ok(mut inode) => {
                 inode.size = size;
                 metadata(&inode, self.ino)
@@ -323,18 +597,23 @@ impl Node for CfsNode {
     }
 
     fn create(&self, name: &str, kind: FileType, _mode: u32) -> Result<Arc<dyn Node>, FsError> {
-        let ino = self
-            .fs
-            .state
-            .lock()
-            .fs
-            .create(self.ino, name, map_vfs_kind(kind))
-            .map_err(map_cfs_error)?;
+        let lock = self.fs.inode_lock(self.ino);
+        let _guard = lock.lock();
+        let ino = {
+            let mut state = self.fs.fs.lock();
+            state
+                .fs
+                .create(self.ino, name, map_vfs_kind(kind))
+                .map_err(map_cfs_error)?
+        };
+        self.fs.note_size(ino, 0);
         Ok(self.fs.node(ino))
     }
 
     fn unlink(&self, name: &str) -> Result<(), FsError> {
-        let mut state = self.fs.state.lock();
+        let lock = self.fs.inode_lock(self.ino);
+        let _guard = lock.lock();
+        let mut state = self.fs.fs.lock();
         let mut cursor = 0;
         let mut target = None;
         while let Some(entry) = state.fs.readdir(self.ino, cursor).map_err(map_cfs_error)? {
@@ -344,10 +623,14 @@ impl Node for CfsNode {
             }
             cursor += 1;
         }
-        state.flush().map_err(map_cfs_error)?;
-        state.fs.unlink(self.ino, name).map_err(map_cfs_error)?;
+        drop(state);
+        self.fs.flush().map_err(map_cfs_error)?;
+        {
+            let mut state = self.fs.fs.lock();
+            state.fs.unlink(self.ino, name).map_err(map_cfs_error)?;
+        }
         if let Some(ino) = target {
-            state.drop_inode(ino);
+            self.fs.drop_inode(ino);
         }
         Ok(())
     }
@@ -437,8 +720,16 @@ pub fn flush() -> bool {
 extern "C" fn writeback_loop() -> ! {
     loop {
         crate::sched::sleep_ns(1_000_000_000);
-        if cfs().is_some() {
-            let _ = flush();
+        if let Some(fs) = cfs() {
+            // Throttle: a large dirty set is written in bounded bursts with a
+            // sleep between them so a writer cannot monopolise the device.
+            while fs.dirty_pages() > WRITEBACK_HIGH_WATER {
+                if fs.flush().is_err() {
+                    break;
+                }
+                crate::sched::sleep_ns(50_000_000);
+            }
+            let _ = fs.flush();
         }
     }
 }

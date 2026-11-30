@@ -69,6 +69,7 @@ const USER_BINS: &[&str] = &[
     "trace",
     "crashlog",
     "bench",
+    "fsstress",
 ];
 
 /// Include `/etc/interactive`, so init starts the shell service.
@@ -83,6 +84,8 @@ static SYSFUZZ_ISO: AtomicBool = AtomicBool::new(false);
 static TRACETEST_ISO: AtomicBool = AtomicBool::new(false);
 /// Include `/etc/bench`, so init runs the userland benchmark suite.
 static BENCH_ISO: AtomicBool = AtomicBool::new(false);
+/// Make the snapshot-rollback entry the default Limine entry.
+static ROLLBACK_ISO: AtomicBool = AtomicBool::new(false);
 /// CPU count for the next `qtest` case (`qtest --smp N`).
 static QTEST_SMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 /// Whether `--smp` was supplied explicitly (so a case default cannot override it).
@@ -309,6 +312,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("run") => run_qemu(&args[1..]),
         Some("qtest") => qtest(&args[1..]),
         Some("soak") => soak(&args[1..]),
+        Some("crash-loop") => crash_loop(&args[1..]),
         Some("loom") => loom(),
         Some("audit-unsafe") => audit_unsafe(),
         Some("disk") => disk(&args[1..]),
@@ -322,7 +326,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("release") => release(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|fmt|clippy|test|check|ci-check|ci-qtest|ci-miri|ci-supply-chain|ci-docs|ci-fuzz-smoke|ci-bench|ci-release-dry-run|iso|run|qtest|loom|disk|mkdisk|bench|symbolize|gen-syscall-docs|docs|linkcheck|brand-check|release>"
+                "usage: cargo xtask <build|fmt|clippy|test|check|ci-check|ci-qtest|ci-miri|ci-supply-chain|ci-docs|ci-fuzz-smoke|ci-bench|ci-release-dry-run|iso|run|qtest|loom|disk|mkdisk|bench|crash-loop|symbolize|gen-syscall-docs|docs|linkcheck|brand-check|release>"
             );
             Err("unknown or missing subcommand".to_string())
         }
@@ -1546,11 +1550,32 @@ expect 20\n";
         entries.len()
     );
 
-    fs::copy(
-        root.join("boot/limine.conf"),
-        iso_root.join("boot/limine.conf"),
-    )
-    .map_err(|e| format!("copy limine.conf: {e}"))?;
+    if ROLLBACK_ISO.load(Ordering::Relaxed) {
+        // The rollback entry becomes entry 0, which Limine boots by default.
+        let config = "timeout: 0\n\
+\n\
+/CentaurOS (snapshot rollback)\n\
+    protocol: limine\n\
+    kaslr: yes\n\
+    kernel_path: boot():/boot/chiron\n\
+    module_path: boot():/boot/initramfs.cpio\n\
+    cmdline: root=virtio snapshot=base\n\
+\n\
+/CentaurOS (Chiron)\n\
+    protocol: limine\n\
+    kaslr: yes\n\
+    kernel_path: boot():/boot/chiron\n\
+    module_path: boot():/boot/initramfs.cpio\n\
+    cmdline: root=virtio\n";
+        fs::write(iso_root.join("boot/limine.conf"), config)
+            .map_err(|e| format!("write rollback limine.conf: {e}"))?;
+    } else {
+        fs::copy(
+            root.join("boot/limine.conf"),
+            iso_root.join("boot/limine.conf"),
+        )
+        .map_err(|e| format!("copy limine.conf: {e}"))?;
+    }
 
     for f in [
         "limine-bios.sys",
@@ -1868,6 +1893,10 @@ const DEFAULT_CASES: &[&str] = &[
     "sysfuzz",
     "shutdown",
     "cfs",
+    "cfs-full",
+    "cfs-rollback",
+    "cfs-shell",
+    "cfs-net",
     "shell",
     "power-init",
     "smp",
@@ -1900,6 +1929,11 @@ fn case_function(case: &str) -> Option<CaseFn> {
         "sysfuzz" => sysfuzz_case,
         "shutdown" => shutdown_case,
         "cfs" => cfs_case,
+        "cfs-full" => cfs_full_case,
+        "cfs-rollback" => cfs_rollback_case,
+        "fsstress" => fsstress_case,
+        "cfs-shell" => cfs_shell_case,
+        "cfs-net" => cfs_net_case,
         "shell" => shell_case,
         "power-init" => power_init_case,
         "smp" => smp_case,
@@ -2311,6 +2345,8 @@ const MATRIX_CASES: &[&str] = &[
     "negative",
     "shutdown",
     "cfs",
+    "cfs-shell",
+    "cfs-net",
     "shell",
     "power-init",
     "smp",
@@ -2649,6 +2685,228 @@ fn cfs_case() -> Result<(), String> {
         180,
     )?;
     Ok(())
+}
+
+/// Run the shell/utilities/async/fsstress suite on a CentaurFS root.
+fn cfs_full_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-cfs-full.img");
+    let _ = fs::remove_file(&disk);
+    mkdisk(&[
+        "--path".to_string(),
+        disk.display().to_string(),
+        "--size-mb".to_string(),
+        "48".to_string(),
+        "--full".to_string(),
+    ])?;
+    let extra = vec![
+        "-drive".to_string(),
+        format!("if=none,id=cfsfull0,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "virtio-blk-pci,drive=cfsfull0".to_string(),
+    ];
+    run_qtest_full(
+        "cfs-full",
+        &[],
+        &[
+            "QTEST: centaurfs mounted",
+            "QTEST: cfs init done",
+            "QTEST: utilities ok checks=",
+            "QTEST: async ok timers=3",
+            "QTEST: fsstress ok threads=8",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &extra,
+        true,
+        None,
+        300,
+    )
+}
+
+/// Boot the rollback Limine entry by default and require the restored state.
+fn cfs_rollback_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-cfs-rollback.img");
+    let _ = fs::remove_file(&disk);
+    mkdisk(&[
+        "--path".to_string(),
+        disk.display().to_string(),
+        "--size-mb".to_string(),
+        "16".to_string(),
+    ])?;
+    let extra = vec![
+        "-drive".to_string(),
+        format!("if=none,id=cfsroll0,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "virtio-blk-pci,drive=cfsroll0".to_string(),
+    ];
+    run_qtest_full(
+        "cfs-rollback-boot1",
+        &[],
+        &[
+            "QTEST: centaurfs mounted",
+            "QTEST: snapshot base created",
+            "QTEST: persist wrote modified",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &extra,
+        true,
+        None,
+        180,
+    )?;
+    ROLLBACK_ISO.store(true, Ordering::Relaxed);
+    let result = run_qtest_full(
+        "cfs-rollback-boot2",
+        &[],
+        &[
+            "QTEST: centaurfs mounted",
+            "QTEST: cfs rollback base",
+            "QTEST: persist data=original",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &extra,
+        true,
+        None,
+        180,
+    );
+    ROLLBACK_ISO.store(false, Ordering::Relaxed);
+    result
+}
+
+/// Interactive shell pipeline on a CentaurFS root.
+fn cfs_shell_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-cfs-shell.img");
+    let _ = fs::remove_file(&disk);
+    mkdisk(&[
+        "--path".to_string(),
+        disk.display().to_string(),
+        "--size-mb".to_string(),
+        "32".to_string(),
+        "--full".to_string(),
+        "--interactive".to_string(),
+    ])?;
+    let extra = vec![
+        "-drive".to_string(),
+        format!("if=none,id=cfsshell0,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "virtio-blk-pci,drive=cfsshell0".to_string(),
+    ];
+    let commands = sendkeys("ls | where size > 1kb | sort-by name\n");
+    run_qtest_full(
+        "cfs-shell",
+        &[],
+        &[
+            "QTEST: centaurfs mounted",
+            "QTEST: shell ready",
+            "QTEST: shell pipeline ok rows=",
+            "big.log",
+            "wide.dat",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &extra,
+        true,
+        Some(("QTEST: shell ready", commands.as_slice())),
+        300,
+    )
+}
+
+/// Network tools (ifconfig/ping/fetch) on a CentaurFS root.
+fn cfs_net_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-cfs-net.img");
+    let _ = fs::remove_file(&disk);
+    mkdisk(&[
+        "--path".to_string(),
+        disk.display().to_string(),
+        "--size-mb".to_string(),
+        "32".to_string(),
+        "--full".to_string(),
+        "--net".to_string(),
+    ])?;
+    let host_server =
+        TcpListener::bind("127.0.0.1:8090").map_err(|e| format!("bind cfs-net server: {e}"))?;
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = host_server.accept() {
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let body = b"cfs-net-hello\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+    let extra = vec![
+        "-drive".to_string(),
+        format!("if=none,id=cfsnet1,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "virtio-blk-pci,drive=cfsnet1".to_string(),
+        "-netdev".to_string(),
+        "user,id=cfsnet0,hostfwd=tcp::8080-:80".to_string(),
+        "-device".to_string(),
+        "virtio-net-pci,netdev=cfsnet0".to_string(),
+    ];
+    run_qtest_full(
+        "cfs-net",
+        &[],
+        &[
+            "QTEST: centaurfs mounted",
+            "QTEST: nettest tool=ifconfig status=0",
+            "QTEST: nettest tool=ping status=0",
+            "QTEST: nettest tool=fetch status=0",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &extra,
+        true,
+        None,
+        300,
+    )
+}
+
+/// Five-minute, eight-thread fsstress soak on a CentaurFS root.
+fn fsstress_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-fsstress.img");
+    let _ = fs::remove_file(&disk);
+    mkdisk(&[
+        "--path".to_string(),
+        disk.display().to_string(),
+        "--size-mb".to_string(),
+        "64".to_string(),
+        "--full".to_string(),
+        "--fsstress-seconds".to_string(),
+        "300".to_string(),
+    ])?;
+    let extra = vec![
+        "-drive".to_string(),
+        format!("if=none,id=fsstress0,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "virtio-blk-pci,drive=fsstress0".to_string(),
+    ];
+    run_qtest_full(
+        "fsstress",
+        &[],
+        &[
+            "QTEST: centaurfs mounted",
+            "QTEST: fsstress ok threads=8",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &extra,
+        true,
+        None,
+        420,
+    )
 }
 
 /// Drive the interactive shell with injected keys.
@@ -3751,6 +4009,138 @@ fn connect_monitor(socket: &Path, deadline: Instant, name: &str) -> Result<UnixS
     }
 }
 
+/// `crash-loop [--iterations N]` — boot fsstress, SIGKILL QEMU, repair, verify.
+///
+/// The image is reused across iterations. After each kill cfsck rebuilds the
+/// free map from the retained roots, then a second cfsck run must be clean.
+fn crash_loop(args: &[String]) -> Result<(), String> {
+    let mut iterations = 100usize;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--iterations" => {
+                index += 1;
+                iterations = args
+                    .get(index)
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(|| "--iterations requires a number".to_string())?;
+            }
+            other => return Err(format!("unknown `crash-loop` flag: {other}")),
+        }
+        index += 1;
+    }
+    step("build userland (release)");
+    userland("build", &["--release"])?;
+    userland_package("centaur-utils", "build", &["--release"])?;
+    cargo(&["build", "-p", "centaur-tools", "--release"])?;
+    let cfsck = root().join("target/release/cfsck");
+    if !cfsck.exists() {
+        return Err(format!("cfsck binary missing at {}", cfsck.display()));
+    }
+    let disk = root().join("target/crash-loop.img");
+    let _ = fs::remove_file(&disk);
+    mkdisk(&[
+        "--path".to_string(),
+        disk.display().to_string(),
+        "--size-mb".to_string(),
+        "64".to_string(),
+        "--full".to_string(),
+        "--fsstress-seconds".to_string(),
+        "300".to_string(),
+    ])?;
+    step("build crash-loop ISO");
+    iso(&[])?;
+
+    let accel = default_accel();
+    let mut passed = 0usize;
+    for iteration in 1..=iterations {
+        let log = root().join(format!("target/crash-loop-{iteration}.log"));
+        let log_file = fs::File::create(&log).map_err(|e| format!("create log: {e}"))?;
+        let config = RunConfig {
+            bios: false,
+            headless: true,
+            gdb: false,
+            smp: 4,
+            accel,
+            cpu: None,
+        };
+        let mut cmd = qemu_command(&config, None)?;
+        cmd.arg("-device")
+            .arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
+            .arg("-drive")
+            .arg(format!(
+                "if=none,id=crash0,format=raw,file={}",
+                disk.display()
+            ))
+            .arg("-device")
+            .arg("virtio-blk-pci,drive=crash0")
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::inherit())
+            .stdin(Stdio::null());
+        let mut child = cmd.spawn().map_err(|e| format!("spawn QEMU: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut started = false;
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&log) {
+                if text.contains("QTEST: fsstress start") {
+                    started = true;
+                    break;
+                }
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !started {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "iteration {iteration}: fsstress did not start; log {}",
+                log.display()
+            ));
+        }
+        let jitter = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.subsec_nanos() as u64 % 1_400 + 100)
+            .unwrap_or(500);
+        thread::sleep(Duration::from_millis(jitter));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let repair = Command::new(&cfsck)
+            .arg("--repair")
+            .arg(&disk)
+            .output()
+            .map_err(|e| format!("run cfsck --repair: {e}"))?;
+        if !repair.status.success() {
+            return Err(format!(
+                "iteration {iteration}: repair failed: {}",
+                String::from_utf8_lossy(&repair.stderr)
+            ));
+        }
+        let clean = Command::new(&cfsck)
+            .arg(&disk)
+            .output()
+            .map_err(|e| format!("run cfsck: {e}"))?;
+        if !clean.status.success() {
+            return Err(format!(
+                "iteration {iteration}: cfsck not clean: {}",
+                String::from_utf8_lossy(&clean.stderr)
+            ));
+        }
+        passed += 1;
+        if iteration % 10 == 0 || iteration == iterations {
+            println!(
+                "crash-loop: {iteration}/{iterations} passed (accelerator={}, smp=4)",
+                accel.label()
+            );
+        }
+    }
+    println!("crash-loop: {passed}/{iterations} iterations clean");
+    Ok(())
+}
+
 /// `disk [--path PATH] [--size-mb N]` — create a raw disk image for qtest.
 fn disk(args: &[String]) -> Result<(), String> {
     let mut path = root().join("target/qtest-disk.img");
@@ -3781,13 +4171,52 @@ fn disk(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Create or replace a file in a CentaurFS image.
+fn put_image_file(
+    filesystem: &mut centaur_fs::FileSystem<centaur_fs::mem::MemDevice>,
+    directory: u64,
+    name: &str,
+    data: &[u8],
+) -> Result<u64, String> {
+    let inode = match filesystem.create(directory, name, centaur_fs::FileType::File) {
+        Ok(inode) => inode,
+        Err(centaur_fs::FsError::Exists) => {
+            filesystem
+                .unlink(directory, name)
+                .map_err(|e| format!("replace {name}: {e}"))?;
+            filesystem
+                .create(directory, name, centaur_fs::FileType::File)
+                .map_err(|e| format!("recreate {name}: {e}"))?
+        }
+        Err(error) => return Err(format!("create {name}: {error}")),
+    };
+    filesystem
+        .write(inode, 0, data)
+        .map_err(|e| format!("write {name}: {e}"))?;
+    Ok(inode)
+}
+
 /// `mkdisk [--path PATH] [--size-mb N]` — build a populated CentaurFS image.
 fn mkdisk(args: &[String]) -> Result<(), String> {
     let mut path = root().join("target/centaur-root.img");
     let mut megabytes = 16u64;
+    let mut full = false;
+    let mut interactive = false;
+    let mut nettest = false;
+    let mut fsstress_seconds = 20u64;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
+            "--full" => full = true,
+            "--interactive" => interactive = true,
+            "--net" => nettest = true,
+            "--fsstress-seconds" => {
+                index += 1;
+                fsstress_seconds = args
+                    .get(index)
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(|| "--fsstress-seconds requires a number".to_string())?;
+            }
             "--path" => {
                 index += 1;
                 path = PathBuf::from(
@@ -3879,6 +4308,84 @@ fn mkdisk(args: &[String]) -> Result<(), String> {
     filesystem
         .write(bench_marker, 0, b"1\n")
         .map_err(|e| format!("write bench marker: {e}"))?;
+    if full {
+        // Populate the same userland tree the initramfs ISO carries, so the
+        // CFS-root shell/utility/async/fsstress tests exercise the disk path.
+        let release = root().join("target/x86_64-centaur-user/release");
+        for binary in USER_BINS {
+            let bytes =
+                fs::read(release.join(binary)).map_err(|e| format!("read {binary}: {e}"))?;
+            put_image_file(&mut filesystem, bin, binary, &bytes)?;
+        }
+        let manifests = filesystem
+            .create(etc, "manifests", centaur_fs::FileType::Directory)
+            .map_err(|e| format!("mkdir manifests: {e}"))?;
+        let services = b"# CentaurOS services\n\
+crasher /bin/crasher\n\
+shell /bin/shell\n";
+        let policy = b"default_read = []\n\
+default_write = []\n\
+default_net = false\n\
+default_spawn = false\n\
+default_trace = false\n\
+\n\
+[role.user]\n\
+read = [\"/etc\", \"/bin\"]\n\
+write = []\n\
+net = false\n\
+spawn = false\n\
+trace = false\n";
+        let script = b"uname\n\
+expect CentaurOS\n\
+echo hello\n\
+expect hello\n\
+/bin/ls / | where size > 1kb\n\
+expect big.log\n\
+expect wide.dat\n\
+stat etc/hello.txt\n\
+expect size\n\
+cat etc/hello.txt\n\
+expect hello from userland\n\
+ps\n\
+expect init\n\
+free\n\
+expect total\n";
+        let extra: [(&str, &[u8]); 5] = [
+            ("services", services),
+            ("policy.toml", policy),
+            ("utiltest.script", script),
+            ("hello.txt", b"hello from userland\n"),
+            ("cfsfull", b"1\n"),
+        ];
+        for (name, data) in extra {
+            put_image_file(&mut filesystem, etc, name, data)?;
+        }
+        let stress_seconds = format!("{fsstress_seconds}\n");
+        put_image_file(&mut filesystem, etc, "fsstress", stress_seconds.as_bytes())?;
+        if interactive {
+            put_image_file(&mut filesystem, etc, "interactive", b"1\n")?;
+        }
+        if nettest {
+            put_image_file(&mut filesystem, etc, "nettest", b"10.0.2.2:8090\n")?;
+        }
+        for (name, data) in [
+            ("big.log", vec![b'X'; 2048]),
+            ("wide.dat", vec![b'W'; 4096]),
+            ("small.txt", b"small file\n\n".to_vec()),
+        ] {
+            put_image_file(&mut filesystem, centaur_fs::ROOT_INO, name, &data)?;
+        }
+        let manifest = b"name = \"hello\"\n\
+version = \"1.0.0\"\n\
+role = \"user\"\n\
+optional = false\n\
+fs_read = [\"/etc\"]\n\
+fs_write = []\n\
+net = false\n\
+spawn = false\n\
+trace = false\n";
+        put_image_file(&mut filesystem, manifests, "hello.toml", manifest)?;
+    }
     filesystem.fsync().map_err(|e| format!("fsync: {e}"))?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create disk dir: {e}"))?;

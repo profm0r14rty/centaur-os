@@ -2,8 +2,13 @@
 //!
 //! The crate is `no_std` + `alloc` and generic over
 //! [`centaur_block::BlockDevice`]. The on-disk format is described in
-//! `docs/design/centaurfs.md`; the kernel and host tools are thin adapters
+//! `docs/design/centaurfs-v2.md`; the kernel and host tools are thin adapters
 //! around this core.
+//!
+//! The writer is incremental: a mutation makes the nodes on the root-to-leaf
+//! path private, splits/merges as needed, and a commit writes only those dirty
+//! nodes. Free space is tracked with birth/death generations so a block is
+//! never reused while a snapshot or a registered reader can still reach it.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -11,12 +16,13 @@
 
 extern crate alloc;
 
+mod btree;
 mod crc;
 mod tree;
 
 pub mod mem;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -24,17 +30,18 @@ use core::fmt;
 
 use centaur_block::{BlockDevice, BlockError};
 
+use btree::BTree;
 pub use crc::crc32c;
 pub use tree::Key;
 pub use tree::KeyKind;
-use tree::{build_tree, collect_entries, mark_tree, NodePtr};
+use tree::{collect_entries, mark_tree, read_block_verified, NodePtr};
 
 /// Filesystem block size in bytes.
 pub const BLOCK_SIZE: usize = 4096;
 /// Superblock magic.
 pub const MAGIC: &[u8; 8] = b"CENTAUFS";
 /// On-disk format version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Maximum number of snapshots held in the superblock table.
 pub const MAX_SNAPSHOTS: usize = 24;
 /// Size of a snapshot name in bytes (including the NUL).
@@ -42,6 +49,9 @@ pub const SNAPSHOT_NAME_MAX: usize = 32;
 
 /// Root directory inode.
 pub const ROOT_INO: u64 = 1;
+
+/// Maximum number of space/free-tree synchronisation passes per commit.
+const SPACE_SYNC_LIMIT: usize = 64;
 
 /// Why a filesystem operation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +76,7 @@ pub enum FsError {
     InvalidArgument,
     /// The name is too long.
     NameTooLong,
-    /// The operation is unsupported.
+    /// The operation is unsupported (including a v1 on-disk image).
     Unsupported,
     /// The snapshot name is already in use or the table is full.
     SnapshotLimit,
@@ -95,7 +105,7 @@ impl fmt::Display for FsError {
             FsError::Io => "I/O error",
             FsError::InvalidArgument => "invalid argument",
             FsError::NameTooLong => "name too long",
-            FsError::Unsupported => "unsupported operation",
+            FsError::Unsupported => "unsupported operation or on-disk version",
             FsError::SnapshotLimit => "snapshot table full or name in use",
         };
         f.write_str(text)
@@ -205,6 +215,25 @@ pub struct ScrubReport {
     pub free_blocks: u64,
 }
 
+/// Result of a reachability/space audit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditReport {
+    /// Blocks reachable from a retained root (including snapshot free trees).
+    pub reachable_blocks: u64,
+    /// Blocks in FREE extents.
+    pub free_blocks: u64,
+    /// Blocks in PENDING (not yet reusable) extents.
+    pub pending_blocks: u64,
+    /// Contiguous block ranges that are neither reachable nor tracked.
+    pub leaked: Vec<(u64, u64)>,
+    /// Contiguous block ranges that are reachable but listed FREE.
+    pub reachable_but_free: Vec<(u64, u64)>,
+    /// Number of data extents that overlap a FREE extent.
+    pub orphan_extents: u64,
+    /// Whether the superblock free count matches the free tree.
+    pub accounting_ok: bool,
+}
+
 /// A parsed superblock.
 #[derive(Clone, Debug)]
 pub struct Superblock {
@@ -218,7 +247,7 @@ pub struct Superblock {
     pub free_root: NodePtr,
     /// Next inode to allocate.
     pub next_ino: u64,
-    /// Number of free blocks accounted by the free tree.
+    /// Blocks not owned by any live tree (FREE plus PENDING).
     pub free_blocks: u64,
     /// Snapshot descriptors.
     pub snapshots: Vec<Snapshot>,
@@ -302,9 +331,13 @@ impl Superblock {
         if bytes.len() != BLOCK_SIZE || &bytes[0..8] != MAGIC {
             return Err(FsError::Corrupt);
         }
-        if u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| FsError::Corrupt)?) != VERSION
-            || u32::from_le_bytes(bytes[12..16].try_into().map_err(|_| FsError::Corrupt)?)
-                != BLOCK_SIZE as u32
+        let version = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| FsError::Corrupt)?);
+        if version != VERSION {
+            // v1 has no birth/death generations; refuse instead of guessing.
+            return Err(FsError::Unsupported);
+        }
+        if u32::from_le_bytes(bytes[12..16].try_into().map_err(|_| FsError::Corrupt)?)
+            != BLOCK_SIZE as u32
         {
             return Err(FsError::Unsupported);
         }
@@ -413,40 +446,109 @@ impl Superblock {
     }
 }
 
-/// A range of free 4 KiB blocks.
+/// Whether a free-space extent may be handed out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Range {
+enum SpaceState {
+    /// Immediately allocatable.
+    Free,
+    /// Freed but retained by a snapshot or fallback state.
+    Pending,
+}
+
+/// One free-space extent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpaceEntry {
+    len: u64,
+    birth: u64,
+    death: u64,
+    state: SpaceState,
+}
+
+/// An extent that a transaction removed from a live tree.
+#[derive(Clone, Copy, Debug)]
+struct FreedExtent {
     start: u64,
     len: u64,
+    birth: u64,
 }
 
 /// The filesystem object.
 pub struct FileSystem<D: BlockDevice> {
     device: D,
     sb: Superblock,
-    /// Committed tree entries, loaded lazily after mount.
+    /// Generation of the other superblock slot (a crash fallback state).
+    fallback_generation: u64,
+    /// Root of the other superblock slot's main tree.
+    fallback_root: NodePtr,
+    /// Root of the other superblock slot's free tree.
+    fallback_free_root: NodePtr,
+    /// Live metadata view; loaded on first access.
     entries: BTreeMap<Key, Vec<u8>>,
-    /// Committed free ranges.
-    free: Vec<Range>,
+    main: BTree,
+    ftree: BTree,
+    space: BTreeMap<u64, SpaceEntry>,
+    pending_starts: BTreeSet<u64>,
+    free_total: u64,
+    pending_total: u64,
+    alloc_hint: u64,
+    dirty_space: BTreeSet<u64>,
     loaded: bool,
+    // Transaction state.
+    grouped: bool,
+    group_touched: BTreeSet<Key>,
+    pending_frees: Vec<FreedExtent>,
+    op_undo: Vec<(Key, Option<Vec<u8>>)>,
+    op_touched: BTreeSet<Key>,
+    op_frees: Vec<FreedExtent>,
+    op_allocs: Vec<(u64, u64)>,
 }
 
 impl<D: BlockDevice> FileSystem<D> {
-    /// Format `device` as CentaurFS.
+    /// Format `device` as CentaurFS v2.
     pub fn format(device: D) -> Result<Self, FsError> {
         let block_count = fs_block_count(&device)?;
         if block_count < 16 {
             return Err(FsError::NoSpace);
         }
+        let mut space = BTreeMap::new();
+        space.insert(
+            2,
+            SpaceEntry {
+                len: block_count - 2,
+                birth: 0,
+                death: 0,
+                state: SpaceState::Free,
+            },
+        );
         let mut fs = Self {
             device,
             sb: Superblock::empty(block_count),
+            fallback_generation: 0,
+            fallback_root: NodePtr::default(),
+            fallback_free_root: NodePtr::default(),
             entries: BTreeMap::new(),
-            free: Vec::new(),
+            main: BTree::empty(),
+            ftree: BTree::empty(),
+            space,
+            pending_starts: BTreeSet::new(),
+            free_total: block_count - 2,
+            pending_total: 0,
+            alloc_hint: 2,
+            dirty_space: {
+                let mut set = BTreeSet::new();
+                set.insert(2);
+                set
+            },
             loaded: true,
+            grouped: false,
+            group_touched: BTreeSet::new(),
+            pending_frees: Vec::new(),
+            op_undo: Vec::new(),
+            op_touched: BTreeSet::new(),
+            op_frees: Vec::new(),
+            op_allocs: Vec::new(),
         };
-        let mut entries = BTreeMap::new();
-        entries.insert(
+        fs.entries.insert(
             Key::new(ROOT_INO, KeyKind::Inode, 0),
             Inode {
                 mode: 0o040755,
@@ -459,81 +561,115 @@ impl<D: BlockDevice> FileSystem<D> {
             .encode()
             .to_vec(),
         );
-        // Format allocates from the whole device and writes both trees.
-        fs.free = vec![Range {
-            start: 2,
-            len: block_count - 2,
-        }];
-        let free = fs.free.clone();
-        let (root, free_root, final_free) = fs.build_and_write(entries.clone(), free)?;
-        fs.sb.root = root;
-        fs.sb.free_root = free_root;
-        fs.sb.generation = 1;
-        fs.sb.free_blocks = count_blocks(&final_free);
-        fs.entries = entries;
-        fs.free = final_free;
-        fs.write_superblock(0)?;
-        fs.device.flush()?;
+        let mut touched = BTreeSet::new();
+        touched.insert(Key::new(ROOT_INO, KeyKind::Inode, 0));
+        fs.commit_inner(touched, Vec::new(), true)?;
         Ok(fs)
     }
 
     /// Mount a formatted device.
     pub fn mount(device: D) -> Result<Self, FsError> {
         let block_count = fs_block_count(&device)?;
-        let mut best: Option<Superblock> = None;
+        let mut valid: Vec<(u64, Superblock)> = Vec::new();
         for slot in 0..2u64 {
             if let Ok(bytes) = read_fs_block(&device, slot) {
                 if let Ok(sb) = Superblock::decode(&bytes) {
-                    // A filesystem may live on the first part of a larger
-                    // device: the kernel reserves any tail for the crash
-                    // record. Growing a filesystem is not supported, but
-                    // mounting one whose device has extra blocks is.
-                    if sb.block_count > block_count {
-                        continue;
-                    }
-                    if best
-                        .as_ref()
-                        .map(|current| sb.generation > current.generation)
-                        .unwrap_or(true)
-                    {
-                        best = Some(sb);
+                    if sb.block_count <= block_count {
+                        valid.push((slot, sb));
                     }
                 }
             }
         }
-        let sb = best.ok_or(FsError::Corrupt)?;
-        let mut fs = Self {
-            device,
-            sb,
-            entries: BTreeMap::new(),
-            free: Vec::new(),
-            loaded: false,
+        valid.sort_by_key(|(_, sb)| sb.generation);
+        let Some((_, sb)) = valid.last().cloned() else {
+            return Err(FsError::Corrupt);
         };
-        fs.reload()?;
-        Ok(fs)
+        let fallback = valid.iter().rev().nth(1);
+        let fallback_generation = fallback.map(|(_, sb)| sb.generation).unwrap_or(0);
+        let fallback_root = fallback.map(|(_, sb)| sb.root).unwrap_or_default();
+        let fallback_free_root = fallback.map(|(_, sb)| sb.free_root).unwrap_or_default();
+        // The newest intact superblock wins. If its root does not verify, the
+        // image is corrupt; silently falling back would drop committed data.
+        if sb.root.block != 0 {
+            read_block_verified(&device, sb.root)?;
+        }
+        if sb.free_root.block != 0 {
+            read_block_verified(&device, sb.free_root)?;
+        }
+        Ok(Self {
+            device,
+            main: BTree::from_root(sb.root),
+            ftree: BTree::from_root(sb.free_root),
+            sb,
+            fallback_generation,
+            fallback_root,
+            fallback_free_root,
+            entries: BTreeMap::new(),
+            space: BTreeMap::new(),
+            pending_starts: BTreeSet::new(),
+            free_total: 0,
+            pending_total: 0,
+            alloc_hint: 2,
+            dirty_space: BTreeSet::new(),
+            loaded: false,
+            grouped: false,
+            group_touched: BTreeSet::new(),
+            pending_frees: Vec::new(),
+            op_undo: Vec::new(),
+            op_touched: BTreeSet::new(),
+            op_frees: Vec::new(),
+            op_allocs: Vec::new(),
+        })
     }
 
-    fn reload(&mut self) -> Result<(), FsError> {
-        self.entries = self.load_entries_from(self.sb.root)?;
-        self.free = load_free_ranges(&self.device, self.sb.free_root)?;
-        if count_blocks(&self.free) != self.sb.free_blocks {
+    /// Load the committed metadata and free tree into memory.
+    fn ensure_loaded(&mut self) -> Result<(), FsError> {
+        if self.loaded {
+            return Ok(());
+        }
+        self.entries = self.main.collect_all(&self.device)?;
+        let free_entries = self.ftree.collect_all(&self.device)?;
+        let mut space = BTreeMap::new();
+        let mut previous_end = 0u64;
+        for (key, value) in free_entries {
+            if key.inode != 0 || key.kind != KeyKind::Free {
+                return Err(FsError::Corrupt);
+            }
+            let entry = decode_space(&value)?;
+            let start = key.offset;
+            if entry.len == 0
+                || start < 2
+                || start < previous_end
+                || start.saturating_add(entry.len) > self.sb.block_count
+            {
+                return Err(FsError::Corrupt);
+            }
+            previous_end = start + entry.len;
+            space.insert(start, entry);
+        }
+        let mut free_total = 0u64;
+        let mut pending_total = 0u64;
+        let mut pending_starts = BTreeSet::new();
+        for (start, entry) in &space {
+            match entry.state {
+                SpaceState::Free => free_total = free_total.saturating_add(entry.len),
+                SpaceState::Pending => {
+                    pending_total = pending_total.saturating_add(entry.len);
+                    pending_starts.insert(*start);
+                }
+            }
+        }
+        if free_total.saturating_add(pending_total) != self.sb.free_blocks {
             return Err(FsError::Corrupt);
         }
+        self.space = space;
+        self.pending_starts = pending_starts;
+        self.free_total = free_total;
+        self.pending_total = pending_total;
+        self.alloc_hint = 2;
+        self.dirty_space.clear();
         self.loaded = true;
         Ok(())
-    }
-
-    fn ensure_loaded(&mut self) -> Result<(), FsError> {
-        if !self.loaded {
-            self.reload()?;
-        }
-        Ok(())
-    }
-
-    fn load_entries_from(&self, root: NodePtr) -> Result<BTreeMap<Key, Vec<u8>>, FsError> {
-        let mut entries = BTreeMap::new();
-        collect_entries(&self.device, root, &mut entries)?;
-        Ok(entries)
     }
 
     /// The current superblock generation.
@@ -541,7 +677,7 @@ impl<D: BlockDevice> FileSystem<D> {
         self.sb.generation
     }
 
-    /// Number of free 4 KiB blocks.
+    /// Number of 4 KiB blocks not owned by any live tree.
     pub fn free_blocks(&self) -> u64 {
         self.sb.free_blocks
     }
@@ -552,6 +688,36 @@ impl<D: BlockDevice> FileSystem<D> {
     /// record area; the filesystem never touches them.
     pub fn block_count(&self) -> u64 {
         self.sb.block_count
+    }
+
+    /// Tree height of the main tree (0 empty, 1 leaf root).
+    pub fn tree_height(&mut self) -> Result<u32, FsError> {
+        self.main.height(&self.device)
+    }
+
+    /// Open a transaction group. Operations accumulate until [`Self::commit`]
+    /// or [`Self::fsync`].
+    pub fn begin(&mut self) {
+        self.grouped = true;
+    }
+
+    /// Commit the open group (or flush when there is nothing to commit).
+    pub fn commit(&mut self) -> Result<(), FsError> {
+        self.ensure_loaded()?;
+        let touched = core::mem::take(&mut self.group_touched);
+        let frees = core::mem::take(&mut self.pending_frees);
+        if !touched.is_empty() || !frees.is_empty() || !self.dirty_space.is_empty() {
+            self.commit_inner(touched, frees, false)?;
+        }
+        self.device.flush()?;
+        self.grouped = false;
+        Ok(())
+    }
+
+    /// Flush dirty state. `fsync` is the explicit fast path: an empty group
+    /// costs exactly one device flush.
+    pub fn fsync(&mut self) -> Result<(), FsError> {
+        self.commit()
     }
 
     /// Read inode metadata.
@@ -567,21 +733,18 @@ impl<D: BlockDevice> FileSystem<D> {
     /// Create a file or directory.
     pub fn create(&mut self, parent: u64, name: &str, kind: FileType) -> Result<u64, FsError> {
         self.ensure_loaded()?;
+        self.run_op(|fs| fs.create_inner(parent, name, kind))
+    }
+
+    fn create_inner(&mut self, parent: u64, name: &str, kind: FileType) -> Result<u64, FsError> {
         validate_name(name)?;
-        let mut entries = self.entries.clone();
-        let parent_ino = parent_inode(&entries, parent)?;
-        if dir_bucket(&entries, parent_ino)
-            .iter()
-            .any(|entry| entry.name == name)
-        {
-            return Err(FsError::Exists);
-        }
+        let parent_ino = parent_inode(&self.entries, parent)?;
         let ino = self.sb.next_ino;
         let mode = match kind {
             FileType::File => 0o100644,
             FileType::Directory => 0o040755,
         };
-        entries.insert(
+        self.set_entry(
             Key::new(ino, KeyKind::Inode, 0),
             Inode {
                 mode,
@@ -594,14 +757,13 @@ impl<D: BlockDevice> FileSystem<D> {
             .encode()
             .to_vec(),
         );
-        insert_dir_entry(&mut entries, parent_ino, name, ino, kind)?;
-        update_inode(&mut entries, parent_ino, |inode| {
+        self.insert_dir_entry(parent_ino, name, ino, kind)?;
+        self.update_inode(parent_ino, |inode| {
             if kind == FileType::Directory {
                 inode.links = inode.links.saturating_add(1);
             }
         })?;
-        let free = self.free.clone();
-        self.free = self.commit_entries(entries, ino + 1, free)?;
+        self.sb.next_ino = ino.saturating_add(1);
         Ok(ino)
     }
 
@@ -630,6 +792,10 @@ impl<D: BlockDevice> FileSystem<D> {
     /// Write file data, extending with zeroes as needed.
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         self.ensure_loaded()?;
+        self.run_op(|fs| fs.write_inner(ino, offset, data))
+    }
+
+    fn write_inner(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         let inode = self.stat(ino)?;
         if inode.kind != FileType::File {
             return Err(FsError::IsDirectory);
@@ -643,19 +809,18 @@ impl<D: BlockDevice> FileSystem<D> {
             contents.resize(end, 0);
         }
         contents[start..end].copy_from_slice(data);
-        let mut entries = self.entries.clone();
-        let mut free = self.free.clone();
-        rewrite_file_data(&self.device, &mut entries, &mut free, ino, &contents)?;
-        update_inode(&mut entries, ino, |inode| {
-            inode.size = contents.len() as u64
-        })?;
-        self.free = self.commit_entries(entries, self.sb.next_ino, free)?;
+        self.rewrite_file_data(ino, &contents)?;
+        self.update_inode(ino, |inode| inode.size = contents.len() as u64)?;
         Ok(data.len())
     }
 
     /// Truncate a file.
     pub fn truncate(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
         self.ensure_loaded()?;
+        self.run_op(|fs| fs.truncate_inner(ino, size))
+    }
+
+    fn truncate_inner(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
         let inode = self.stat(ino)?;
         if inode.kind != FileType::File {
             return Err(FsError::IsDirectory);
@@ -663,34 +828,32 @@ impl<D: BlockDevice> FileSystem<D> {
         let length = usize::try_from(size).map_err(|_| FsError::InvalidArgument)?;
         let mut contents = file_data(&self.device, &self.entries, ino, inode.size)?;
         contents.resize(length, 0);
-        let mut entries = self.entries.clone();
-        let mut free = self.free.clone();
-        rewrite_file_data(&self.device, &mut entries, &mut free, ino, &contents)?;
-        update_inode(&mut entries, ino, |inode| inode.size = size)?;
-        self.free = self.commit_entries(entries, self.sb.next_ino, free)?;
+        self.rewrite_file_data(ino, &contents)?;
+        self.update_inode(ino, |inode| inode.size = size)?;
         Ok(())
     }
 
     /// Remove a name from a directory.
     pub fn unlink(&mut self, parent: u64, name: &str) -> Result<(), FsError> {
         self.ensure_loaded()?;
-        let mut entries = self.entries.clone();
-        let parent_ino = parent_inode(&entries, parent)?;
-        let (entry, bucket_key) =
-            remove_dir_entry(&mut entries, parent_ino, name)?.ok_or(FsError::NotFound)?;
-        if entry.kind == FileType::Directory && !dir_bucket(&entries, entry.inode).is_empty() {
+        self.run_op(|fs| fs.unlink_inner(parent, name))
+    }
+
+    fn unlink_inner(&mut self, parent: u64, name: &str) -> Result<(), FsError> {
+        let parent_ino = parent_inode(&self.entries, parent)?;
+        let entry = self
+            .remove_dir_entry(parent_ino, name)?
+            .ok_or(FsError::NotFound)?;
+        if entry.kind == FileType::Directory && !dir_bucket(&self.entries, entry.inode).is_empty() {
             return Err(FsError::NotEmpty);
         }
-        let _ = bucket_key;
-        entries.remove(&Key::new(entry.inode, KeyKind::Inode, 0));
-        remove_file_data(&mut entries, entry.inode);
-        update_inode(&mut entries, parent_ino, |inode| {
+        self.del_entry(Key::new(entry.inode, KeyKind::Inode, 0));
+        self.remove_file_data(entry.inode)?;
+        self.update_inode(parent_ino, |inode| {
             if entry.kind == FileType::Directory {
                 inode.links = inode.links.saturating_sub(1);
             }
         })?;
-        let free = self.free.clone();
-        self.free = self.commit_entries(entries, self.sb.next_ino, free)?;
         Ok(())
     }
 
@@ -715,33 +878,30 @@ impl<D: BlockDevice> FileSystem<D> {
         to: &str,
     ) -> Result<(), FsError> {
         self.ensure_loaded()?;
-        validate_name(to)?;
-        let mut entries = self.entries.clone();
-        let from_parent = parent_inode(&entries, parent)?;
-        let to_parent = parent_inode(&entries, to_parent)?;
-        let (entry, _) =
-            remove_dir_entry(&mut entries, from_parent, from)?.ok_or(FsError::NotFound)?;
-        if dir_bucket(&entries, to_parent)
-            .iter()
-            .any(|existing| existing.name == to)
-        {
-            return Err(FsError::Exists);
-        }
-        insert_dir_entry(&mut entries, to_parent, to, entry.inode, entry.kind)?;
-        let free = self.free.clone();
-        self.free = self.commit_entries(entries, self.sb.next_ino, free)?;
-        Ok(())
+        self.run_op(|fs| fs.rename_inner(parent, from, to_parent, to))
     }
 
-    /// Commit pending changes. Operations already commit; this flushes.
-    pub fn fsync(&mut self) -> Result<(), FsError> {
-        self.device.flush()?;
+    fn rename_inner(
+        &mut self,
+        parent: u64,
+        from: &str,
+        to_parent: u64,
+        to: &str,
+    ) -> Result<(), FsError> {
+        validate_name(to)?;
+        let from_parent = parent_inode(&self.entries, parent)?;
+        let to_parent = parent_inode(&self.entries, to_parent)?;
+        let entry = self
+            .remove_dir_entry(from_parent, from)?
+            .ok_or(FsError::NotFound)?;
+        self.insert_dir_entry(to_parent, to, entry.inode, entry.kind)?;
         Ok(())
     }
 
     /// Create a snapshot of the current committed root.
     pub fn snapshot_create(&mut self, name: &str) -> Result<u64, FsError> {
         self.ensure_loaded()?;
+        self.commit()?;
         if name.is_empty() || name.len() >= SNAPSHOT_NAME_MAX {
             return Err(FsError::NameTooLong);
         }
@@ -774,9 +934,14 @@ impl<D: BlockDevice> FileSystem<D> {
             free_blocks: self.sb.free_blocks,
         };
         self.sb.snapshots.push(snapshot);
+        let previous_root = self.sb.root;
+        let previous_free_root = self.sb.free_root;
         self.sb.generation = self.sb.generation.saturating_add(1);
         self.write_superblock(self.sb.generation % 2)?;
         self.device.flush()?;
+        self.fallback_generation = self.sb.generation.saturating_sub(1);
+        self.fallback_root = previous_root;
+        self.fallback_free_root = previous_free_root;
         Ok(id)
     }
 
@@ -796,6 +961,7 @@ impl<D: BlockDevice> FileSystem<D> {
     /// Roll the current root back to a snapshot.
     pub fn snapshot_rollback(&mut self, name: &str) -> Result<(), FsError> {
         self.ensure_loaded()?;
+        self.commit()?;
         let snapshot = self
             .sb
             .snapshots
@@ -803,27 +969,97 @@ impl<D: BlockDevice> FileSystem<D> {
             .find(|snapshot| snapshot.name == name)
             .cloned()
             .ok_or(FsError::NotFound)?;
-        // Validate the retained root before making it current.
         let entries = self.load_entries_from(snapshot.root)?;
-        let free = load_free_ranges(&self.device, snapshot.free_root)?;
-        self.sb.root = snapshot.root;
-        self.sb.free_root = snapshot.free_root;
-        self.sb.next_ino = snapshot.next_ino;
-        self.sb.free_blocks = snapshot.free_blocks;
-        self.sb.generation = self.sb.generation.saturating_add(1);
-        self.write_superblock(self.sb.generation % 2)?;
-        self.device.flush()?;
+        // Rebuild the space map from every retained root. Rollback is the one
+        // exceptional pass that has to reconstruct reachability.
+        let mut retained = BTreeMap::new();
+        retained.insert(0, ());
+        retained.insert(1, ());
+        mark_tree(&self.device, snapshot.root, &mut retained, &mut 0)?;
+        let mut snapshot_entries = BTreeMap::new();
+        collect_entries(&self.device, snapshot.root, &mut snapshot_entries)?;
+        mark_extents(&snapshot_entries, &mut retained)?;
+        for other in &self.sb.snapshots {
+            mark_tree(&self.device, other.root, &mut retained, &mut 0)?;
+            let mut other_entries = BTreeMap::new();
+            collect_entries(&self.device, other.root, &mut other_entries)?;
+            mark_extents(&other_entries, &mut retained)?;
+            mark_tree(&self.device, other.free_root, &mut retained, &mut 0)?;
+        }
+        let mut old = BTreeMap::new();
+        mark_tree(&self.device, self.sb.root, &mut old, &mut 0)?;
+        let mut old_entries = BTreeMap::new();
+        collect_entries(&self.device, self.sb.root, &mut old_entries)?;
+        mark_extents(&old_entries, &mut old)?;
+        mark_tree(&self.device, self.sb.free_root, &mut old, &mut 0)?;
+
+        let txg = self.sb.generation.saturating_add(1);
+        let mut space = BTreeMap::new();
+        let mut cursor = 2u64;
+        while cursor < self.sb.block_count {
+            if retained.contains_key(&cursor) {
+                cursor += 1;
+                continue;
+            }
+            let state = if old.contains_key(&cursor) {
+                SpaceState::Pending
+            } else {
+                SpaceState::Free
+            };
+            let start = cursor;
+            while cursor < self.sb.block_count
+                && !retained.contains_key(&cursor)
+                && (old.contains_key(&cursor) == (state == SpaceState::Pending))
+            {
+                cursor += 1;
+            }
+            let entry = SpaceEntry {
+                len: cursor - start,
+                birth: 0,
+                death: if state == SpaceState::Pending { txg } else { 0 },
+                state,
+            };
+            space.insert(start, entry);
+        }
+        self.free_total = 0;
+        self.pending_total = 0;
+        self.pending_starts.clear();
+        for (start, entry) in &space {
+            match entry.state {
+                SpaceState::Free => self.free_total = self.free_total.saturating_add(entry.len),
+                SpaceState::Pending => {
+                    self.pending_total = self.pending_total.saturating_add(entry.len);
+                    self.pending_starts.insert(*start);
+                }
+            }
+        }
+        self.space = space;
+        self.alloc_hint = 2;
+        self.dirty_space = self.space.keys().copied().collect();
+        self.ftree = BTree::empty();
+        self.main = BTree::from_root(snapshot.root);
         self.entries = entries;
-        self.free = free;
-        self.loaded = true;
-        // Newer blocks are not in the snapshot's free tree; reclaim them.
-        self.reclaim()?;
-        Ok(())
+        self.sb.next_ino = snapshot.next_ino;
+        self.sb.root = snapshot.root;
+        self.sb.free_root = NodePtr::default();
+        let old_sb = self.sb.clone();
+        let result = self.commit_inner(BTreeSet::new(), Vec::new(), true);
+        if result.is_err() {
+            self.sb = old_sb;
+            self.loaded = false;
+            self.main = BTree::from_root(self.sb.root);
+            self.ftree = BTree::from_root(self.sb.free_root);
+            self.space.clear();
+            self.entries.clear();
+            self.dirty_space.clear();
+        }
+        result
     }
 
-    /// Delete a snapshot and reclaim blocks that only it referenced.
+    /// Delete a snapshot and promote blocks it alone retained.
     pub fn snapshot_delete(&mut self, name: &str) -> Result<(), FsError> {
         self.ensure_loaded()?;
+        self.commit()?;
         let index = self
             .sb
             .snapshots
@@ -831,26 +1067,104 @@ impl<D: BlockDevice> FileSystem<D> {
             .position(|snapshot| snapshot.name == name)
             .ok_or(FsError::NotFound)?;
         self.sb.snapshots.remove(index);
-        self.sb.generation = self.sb.generation.saturating_add(1);
-        self.write_superblock(self.sb.generation % 2)?;
-        self.device.flush()?;
-        self.reclaim()?;
-        Ok(())
+        let result = self.commit_inner(BTreeSet::new(), Vec::new(), true);
+        if result.is_ok() {
+            self.fallback_generation = self.sb.generation.saturating_sub(1);
+        }
+        result
     }
 
-    /// Rebuild the free tree by mark-and-sweep.
+    /// Promote all pending extents that no retained state can reach.
     pub fn reclaim(&mut self) -> Result<(), FsError> {
         self.ensure_loaded()?;
-        let live = self.live_blocks()?;
-        let ranges = complement_blocks(&live, self.sb.block_count)?;
-        let (free_root, final_free) = self.build_free_tree(&ranges)?;
-        self.sb.free_root = free_root;
-        self.sb.free_blocks = count_blocks(&final_free);
-        self.sb.generation = self.sb.generation.saturating_add(1);
-        self.write_superblock(self.sb.generation % 2)?;
-        self.device.flush()?;
-        self.free = final_free;
-        Ok(())
+        let result = self.commit_inner(BTreeSet::new(), Vec::new(), true);
+        if result.is_ok() {
+            self.fallback_generation = self.sb.generation.saturating_sub(1);
+        }
+        result
+    }
+
+    /// Rebuild the free-space map from every retained root.
+    ///
+    /// A crash between writing new tree blocks and publishing the superblock
+    /// leaves those blocks unreferenced. This is the explicit repair path: it
+    /// walks the current root, the other superblock slot's root, and every
+    /// snapshot, then replaces the free map with their complement. It is
+    /// offline (cfsck `--repair`) and is not used on the normal write path.
+    pub fn recover(&mut self) -> Result<(), FsError> {
+        self.ensure_loaded()?;
+        self.commit()?;
+        let mut retained = BTreeMap::new();
+        retained.insert(0, ());
+        retained.insert(1, ());
+        mark_tree(&self.device, self.sb.root, &mut retained, &mut 0)?;
+        let mut entries = BTreeMap::new();
+        collect_entries(&self.device, self.sb.root, &mut entries)?;
+        mark_extents(&entries, &mut retained)?;
+        for snapshot in &self.sb.snapshots {
+            mark_tree(&self.device, snapshot.root, &mut retained, &mut 0)?;
+            let mut snapshot_entries = BTreeMap::new();
+            collect_entries(&self.device, snapshot.root, &mut snapshot_entries)?;
+            mark_extents(&snapshot_entries, &mut retained)?;
+            mark_tree(&self.device, snapshot.free_root, &mut retained, &mut 0)?;
+        }
+        // Blocks still referenced by the fallback slot, or by the free tree
+        // we are replacing, must not become FREE yet. Keep them PENDING so the
+        // allocator cannot reuse them before the fallback is overwritten.
+        let mut protected = BTreeMap::new();
+        mark_tree(&self.device, self.sb.free_root, &mut protected, &mut 0)?;
+        if self.fallback_root.block != 0 {
+            mark_tree(&self.device, self.fallback_root, &mut protected, &mut 0)?;
+            let mut fallback_entries = BTreeMap::new();
+            collect_entries(&self.device, self.fallback_root, &mut fallback_entries)?;
+            mark_extents(&fallback_entries, &mut protected)?;
+        }
+        if self.fallback_free_root.block != 0 {
+            mark_tree(
+                &self.device,
+                self.fallback_free_root,
+                &mut protected,
+                &mut 0,
+            )?;
+        }
+        let txg = self.sb.generation.saturating_add(1);
+        let mut space = BTreeMap::new();
+        let mut cursor = 2u64;
+        while cursor < self.sb.block_count {
+            if retained.contains_key(&cursor) {
+                cursor += 1;
+                continue;
+            }
+            let state = if protected.contains_key(&cursor) {
+                SpaceState::Pending
+            } else {
+                SpaceState::Free
+            };
+            let start = cursor;
+            while cursor < self.sb.block_count
+                && !retained.contains_key(&cursor)
+                && (protected.contains_key(&cursor) == (state == SpaceState::Pending))
+            {
+                cursor += 1;
+            }
+            space.insert(
+                start,
+                SpaceEntry {
+                    len: cursor - start,
+                    birth: 0,
+                    death: if state == SpaceState::Pending { txg } else { 0 },
+                    state,
+                },
+            );
+        }
+        self.space = space;
+        self.pending_starts.clear();
+        self.pending_total = 0;
+        self.free_total = self.space.values().map(|entry| entry.len).sum();
+        self.alloc_hint = 2;
+        self.dirty_space = self.space.keys().copied().collect();
+        self.ftree = BTree::empty();
+        self.commit_inner(BTreeSet::new(), Vec::new(), true)
     }
 
     /// Walk every live tree and verify its Merkle checksums.
@@ -894,119 +1208,529 @@ impl<D: BlockDevice> FileSystem<D> {
         Ok(report)
     }
 
-    fn live_blocks(&self) -> Result<BTreeMap<u64, ()>, FsError> {
+    /// Prove reachability and free-space accounting.
+    pub fn audit(&mut self) -> Result<AuditReport, FsError> {
+        self.ensure_loaded()?;
         let mut live = BTreeMap::new();
         live.insert(0, ());
         live.insert(1, ());
-        let mut count = 0;
-        mark_tree(&self.device, self.sb.root, &mut live, &mut count)?;
+        let mut reachable = 0u64;
+        mark_tree(&self.device, self.sb.root, &mut live, &mut reachable)?;
+        mark_tree(&self.device, self.sb.free_root, &mut live, &mut reachable)?;
         let mut entries = BTreeMap::new();
         collect_entries(&self.device, self.sb.root, &mut entries)?;
         mark_extents(&entries, &mut live)?;
-        // Keep the current free tree alive until the replacement superblock is
-        // durable; the old free tree is leaked rather than reused in place.
-        mark_tree(&self.device, self.sb.free_root, &mut live, &mut count)?;
         for snapshot in &self.sb.snapshots {
-            mark_tree(&self.device, snapshot.root, &mut live, &mut count)?;
-            let mut entries = BTreeMap::new();
-            collect_entries(&self.device, snapshot.root, &mut entries)?;
-            mark_extents(&entries, &mut live)?;
-            mark_tree(&self.device, snapshot.free_root, &mut live, &mut count)?;
+            mark_tree(&self.device, snapshot.root, &mut live, &mut reachable)?;
+            let mut snapshot_entries = BTreeMap::new();
+            collect_entries(&self.device, snapshot.root, &mut snapshot_entries)?;
+            mark_extents(&snapshot_entries, &mut live)?;
+            mark_tree(&self.device, snapshot.free_root, &mut live, &mut reachable)?;
         }
-        Ok(live)
-    }
-
-    fn build_free_tree(&self, ranges: &[Range]) -> Result<(NodePtr, Vec<Range>), FsError> {
-        // Choose the free tree's own metadata blocks from the free ranges, then
-        // rebuild the listed ranges without them. Iterate until the chosen set
-        // is self-consistent.
-        let mut reserved: Vec<u64> = Vec::new();
-        for _ in 0..64 {
-            if reserved.is_empty() {
-                let available = subtract_blocks(ranges, &reserved);
-                let Some(first) = available.first() else {
-                    return Err(FsError::NoSpace);
-                };
-                reserved.push(first.start);
+        let mut report = AuditReport {
+            reachable_blocks: live.len() as u64,
+            accounting_ok: count_space(&self.space) == self.sb.free_blocks,
+            ..AuditReport::default()
+        };
+        let mut spans: Vec<(u64, u64, SpaceState)> = Vec::new();
+        for (start, entry) in &self.space {
+            match entry.state {
+                SpaceState::Free => {
+                    report.free_blocks = report.free_blocks.saturating_add(entry.len)
+                }
+                SpaceState::Pending => {
+                    report.pending_blocks = report.pending_blocks.saturating_add(entry.len)
+                }
             }
-            let available = subtract_blocks(ranges, &reserved);
-            let entries = free_entries(&available);
-            let mut allocator = FixedAllocator::new(reserved.clone());
-            match build_tree(&self.device, &entries, &mut allocator) {
-                Ok((root, used)) => {
-                    if used == reserved {
-                        return Ok((root, subtract_blocks(ranges, &used)));
+            spans.push((*start, start + entry.len, entry.state));
+            if *start + entry.len > self.sb.block_count {
+                return Err(FsError::Corrupt);
+            }
+        }
+        let free_contains = |block: u64| {
+            spans
+                .binary_search_by(|(start, end, _)| {
+                    if block < *start {
+                        core::cmp::Ordering::Greater
+                    } else if block >= *end {
+                        core::cmp::Ordering::Less
+                    } else {
+                        core::cmp::Ordering::Equal
                     }
-                    reserved = used;
+                })
+                .is_ok()
+        };
+        let free_state = |block: u64| {
+            spans
+                .binary_search_by(|(start, end, _)| {
+                    if block < *start {
+                        core::cmp::Ordering::Greater
+                    } else if block >= *end {
+                        core::cmp::Ordering::Less
+                    } else {
+                        core::cmp::Ordering::Equal
+                    }
+                })
+                .ok()
+                .map(|index| spans[index].2)
+        };
+        // Reachable-but-free is the dangerous direction: the allocator could
+        // hand a live block out.
+        let mut reachable_free = Vec::new();
+        let mut run_start: Option<u64> = None;
+        for block in 2..self.sb.block_count {
+            let live_block = live.contains_key(&block);
+            let free = free_state(block) == Some(SpaceState::Free);
+            if live_block && free {
+                if run_start.is_none() {
+                    run_start = Some(block);
                 }
-                Err(FsError::NoSpace) => {
-                    let available = subtract_blocks(ranges, &reserved);
-                    let Some(next) = available.first() else {
-                        return Err(FsError::NoSpace);
-                    };
-                    reserved.push(next.start);
-                }
-                Err(error) => return Err(error),
+            } else if let Some(start) = run_start.take() {
+                reachable_free.push((start, block));
             }
         }
-        Err(FsError::NoSpace)
+        if let Some(start) = run_start {
+            reachable_free.push((start, self.sb.block_count));
+        }
+        report.reachable_but_free = reachable_free;
+        // Leaks: neither reachable nor tracked.
+        let mut leaked = Vec::new();
+        let mut cursor = 2u64;
+        while cursor < self.sb.block_count {
+            if live.contains_key(&cursor) || free_contains(cursor) {
+                cursor += 1;
+                continue;
+            }
+            let start = cursor;
+            while cursor < self.sb.block_count
+                && !live.contains_key(&cursor)
+                && !free_contains(cursor)
+            {
+                cursor += 1;
+            }
+            leaked.push((start, cursor));
+        }
+        report.leaked = leaked;
+        for snapshot in &self.sb.snapshots {
+            let mut snapshot_entries = BTreeMap::new();
+            collect_entries(&self.device, snapshot.root, &mut snapshot_entries)?;
+            report.orphan_extents = report
+                .orphan_extents
+                .saturating_add(overlapping_free_extents(&snapshot_entries, &spans));
+        }
+        report.orphan_extents = report
+            .orphan_extents
+            .saturating_add(overlapping_free_extents(&entries, &spans));
+        report.accounting_ok &= report.reachable_but_free.is_empty() && report.leaked.is_empty();
+        Ok(report)
     }
 
-    fn commit_entries(
-        &mut self,
-        entries: BTreeMap<Key, Vec<u8>>,
-        next_ino: u64,
-        free: Vec<Range>,
-    ) -> Result<Vec<Range>, FsError> {
-        let (root, free_root, final_free) = self.build_and_write(entries.clone(), free)?;
-        self.sb.root = root;
-        self.sb.free_root = free_root;
-        self.sb.next_ino = next_ino;
-        self.sb.free_blocks = count_blocks(&final_free);
-        self.sb.generation = self.sb.generation.saturating_add(1);
-        self.write_superblock(self.sb.generation % 2)?;
-        self.device.flush()?;
-        self.entries = entries;
-        Ok(final_free)
-    }
-
-    fn build_and_write(
-        &mut self,
-        entries: BTreeMap<Key, Vec<u8>>,
-        mut free: Vec<Range>,
-    ) -> Result<(NodePtr, NodePtr, Vec<Range>), FsError> {
-        let mut allocator = RangeAllocator::new(&mut free);
-        let (root, _used_main) = build_tree(&self.device, &entries, &mut allocator)?;
-        let live = self.live_blocks_with_root(root)?;
-        let ranges = complement_blocks(&live, self.sb.block_count)?;
-        let (free_root, final_free) = self.build_free_tree(&ranges)?;
-        Ok((root, free_root, final_free))
-    }
-
-    fn live_blocks_with_root(&self, root: NodePtr) -> Result<BTreeMap<u64, ()>, FsError> {
-        let mut live = BTreeMap::new();
-        live.insert(0, ());
-        live.insert(1, ());
-        let mut count = 0;
-        mark_tree(&self.device, root, &mut live, &mut count)?;
+    fn load_entries_from(&self, root: NodePtr) -> Result<BTreeMap<Key, Vec<u8>>, FsError> {
         let mut entries = BTreeMap::new();
         collect_entries(&self.device, root, &mut entries)?;
-        mark_extents(&entries, &mut live)?;
-        // The previous root, its data, and its free tree must survive until the
-        // new superblock is durable. They are reclaimed by a later GC pass.
-        mark_tree(&self.device, self.sb.root, &mut live, &mut count)?;
-        let mut old_entries = BTreeMap::new();
-        collect_entries(&self.device, self.sb.root, &mut old_entries)?;
-        mark_extents(&old_entries, &mut live)?;
-        mark_tree(&self.device, self.sb.free_root, &mut live, &mut count)?;
-        for snapshot in &self.sb.snapshots {
-            mark_tree(&self.device, snapshot.root, &mut live, &mut count)?;
-            let mut entries = BTreeMap::new();
-            collect_entries(&self.device, snapshot.root, &mut entries)?;
-            mark_extents(&entries, &mut live)?;
-            mark_tree(&self.device, snapshot.free_root, &mut live, &mut count)?;
+        Ok(entries)
+    }
+
+    // ---- transactions -------------------------------------------------
+
+    fn run_op<T>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        self.op_undo.clear();
+        self.op_touched.clear();
+        self.op_frees.clear();
+        self.op_allocs.clear();
+        let saved_next_ino = self.sb.next_ino;
+        let result = op(self);
+        match result {
+            Ok(value) => {
+                if self.grouped {
+                    self.group_touched.append(&mut self.op_touched);
+                    self.pending_frees.append(&mut self.op_frees);
+                    self.op_allocs.clear();
+                } else {
+                    let touched = core::mem::take(&mut self.op_touched);
+                    let frees = core::mem::take(&mut self.op_frees);
+                    self.op_allocs.clear();
+                    if let Err(error) = self.commit_inner(touched, frees, false) {
+                        self.sb.next_ino = saved_next_ino;
+                        self.reload_after_failure();
+                        return Err(error);
+                    }
+                    self.fallback_generation = self.sb.generation.saturating_sub(1);
+                }
+                self.op_undo.clear();
+                Ok(value)
+            }
+            Err(error) => {
+                self.rollback_op();
+                self.sb.next_ino = saved_next_ino;
+                Err(error)
+            }
         }
-        Ok(live)
+    }
+
+    fn set_entry(&mut self, key: Key, value: Vec<u8>) {
+        let old = self.entries.insert(key, value);
+        self.op_undo.push((key, old));
+        self.op_touched.insert(key);
+    }
+
+    fn del_entry(&mut self, key: Key) -> Option<Vec<u8>> {
+        let old = self.entries.remove(&key);
+        if old.is_some() {
+            self.op_undo.push((key, old.clone()));
+            self.op_touched.insert(key);
+        }
+        old
+    }
+
+    fn rollback_op(&mut self) {
+        while let Some((key, old)) = self.op_undo.pop() {
+            match old {
+                Some(value) => {
+                    self.entries.insert(key, value);
+                }
+                None => {
+                    self.entries.remove(&key);
+                }
+            }
+        }
+        let allocs = core::mem::take(&mut self.op_allocs);
+        for (start, len) in allocs {
+            let _ = self.insert_space(start, len, 0, 0, SpaceState::Free);
+        }
+        self.op_touched.clear();
+        self.op_frees.clear();
+    }
+
+    fn reload_after_failure(&mut self) {
+        self.loaded = false;
+        self.entries.clear();
+        self.space.clear();
+        self.pending_starts.clear();
+        self.free_total = 0;
+        self.pending_total = 0;
+        self.alloc_hint = 2;
+        self.dirty_space.clear();
+        self.main = BTree::from_root(self.sb.root);
+        self.ftree = BTree::from_root(self.sb.free_root);
+        self.group_touched.clear();
+        self.pending_frees.clear();
+        self.op_undo.clear();
+    }
+
+    fn update_inode(&mut self, ino: u64, update: impl FnOnce(&mut Inode)) -> Result<(), FsError> {
+        let key = Key::new(ino, KeyKind::Inode, 0);
+        let bytes = self.entries.get(&key).ok_or(FsError::NotFound)?;
+        let mut inode = Inode::decode(bytes)?;
+        update(&mut inode);
+        self.set_entry(key, inode.encode().to_vec());
+        Ok(())
+    }
+
+    // ---- space --------------------------------------------------------
+
+    fn insert_space(
+        &mut self,
+        start: u64,
+        len: u64,
+        birth: u64,
+        death: u64,
+        state: SpaceState,
+    ) -> Result<(), FsError> {
+        if len == 0 || start < 2 || start.saturating_add(len) > self.sb.block_count {
+            return Err(FsError::InvalidArgument);
+        }
+        let end = start + len;
+        // Reject overlap with an existing extent.
+        if let Some((&previous_start, previous)) = self.space.range(..start).next_back() {
+            if previous_start + previous.len > start {
+                return Err(FsError::Corrupt);
+            }
+        }
+        if let Some((&next_start, _)) = self.space.range(start..).next() {
+            if next_start < end {
+                return Err(FsError::Corrupt);
+            }
+        }
+        if let Some((&previous_start, previous)) = self.space.range(..start).next_back() {
+            if previous_start + previous.len == start && compatible(*previous, state, birth, death)
+            {
+                let mut merged = *previous;
+                merged.len = merged.len.saturating_add(len);
+                self.space.insert(previous_start, merged);
+                self.dirty_space.insert(previous_start);
+                self.account(state, len, true);
+                self.merge_next(previous_start, merged.len, state, birth, death);
+                return Ok(());
+            }
+        }
+        self.space.insert(
+            start,
+            SpaceEntry {
+                len,
+                birth,
+                death,
+                state,
+            },
+        );
+        self.account(state, len, true);
+        if state == SpaceState::Pending {
+            self.pending_starts.insert(start);
+        }
+        self.dirty_space.insert(start);
+        self.merge_next(start, len, state, birth, death);
+        Ok(())
+    }
+
+    fn merge_next(&mut self, start: u64, len: u64, state: SpaceState, birth: u64, death: u64) {
+        let end = start + len;
+        if let Some((&next_start, &next)) = self.space.range(end..).next() {
+            if next_start == end && compatible(next, state, birth, death) {
+                let mut current = self.space[&start];
+                current.len = current.len.saturating_add(next.len);
+                self.space.insert(start, current);
+                self.space.remove(&next_start);
+                if state == SpaceState::Pending {
+                    self.pending_starts.remove(&next_start);
+                }
+                self.dirty_space.insert(start);
+                self.dirty_space.insert(next_start);
+            }
+        }
+    }
+
+    fn take_free_run(&mut self, blocks: u64) -> Result<u64, FsError> {
+        let mut chosen = None;
+        for (&start, entry) in self.space.range(self.alloc_hint..) {
+            if entry.state == SpaceState::Free && entry.len >= blocks {
+                chosen = Some(start);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            for (&start, entry) in self.space.range(..self.alloc_hint) {
+                if entry.state == SpaceState::Free && entry.len >= blocks {
+                    chosen = Some(start);
+                    break;
+                }
+            }
+        }
+        let start = chosen.ok_or(FsError::NoSpace)?;
+        self.free_total = self.free_total.saturating_sub(blocks);
+        self.alloc_hint = start.saturating_add(blocks);
+        let entry = *self.space.get(&start).ok_or(FsError::Corrupt)?;
+        self.space.remove(&start);
+        self.dirty_space.insert(start);
+        if entry.len > blocks {
+            self.space.insert(
+                start + blocks,
+                SpaceEntry {
+                    len: entry.len - blocks,
+                    birth: entry.birth,
+                    death: 0,
+                    state: SpaceState::Free,
+                },
+            );
+            self.dirty_space.insert(start + blocks);
+        }
+        Ok(start)
+    }
+
+    fn alloc_block(&mut self) -> Result<u64, FsError> {
+        self.take_free_run(1)
+    }
+
+    fn alloc_data_run(&mut self, blocks: u64) -> Result<u64, FsError> {
+        let start = self.take_free_run(blocks)?;
+        self.op_allocs.push((start, blocks));
+        Ok(start)
+    }
+
+    fn free_pending(&mut self, start: u64, len: u64, birth: u64, txg: u64) -> Result<(), FsError> {
+        self.insert_space(start, len, birth, txg, SpaceState::Pending)
+    }
+
+    fn retained_min_max(&self) -> (u64, u64) {
+        let mut min = self.sb.generation.min(self.fallback_generation);
+        let mut max = self.sb.generation.max(self.fallback_generation);
+        for snapshot in &self.sb.snapshots {
+            min = min.min(snapshot.generation);
+            max = max.max(snapshot.generation);
+        }
+        (min, max)
+    }
+
+    fn pending_is_safe(&self, entry: &SpaceEntry, txg: u64) -> bool {
+        if entry.state != SpaceState::Pending || entry.death == 0 || entry.death >= txg {
+            return false;
+        }
+        let (min, max) = self.retained_min_max();
+        entry.birth > max || entry.death <= min
+    }
+
+    fn promote_pending(&mut self, txg: u64) -> Result<(), FsError> {
+        let starts: Vec<u64> = self
+            .pending_starts
+            .iter()
+            .filter(|start| {
+                self.space
+                    .get(start)
+                    .is_some_and(|entry| self.pending_is_safe(entry, txg))
+            })
+            .copied()
+            .collect();
+        for start in starts {
+            if let Some(entry) = self.space.remove(&start) {
+                self.pending_starts.remove(&start);
+                self.pending_total = self.pending_total.saturating_sub(entry.len);
+                self.dirty_space.insert(start);
+                self.insert_space(start, entry.len, 0, 0, SpaceState::Free)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn account(&mut self, state: SpaceState, len: u64, add: bool) {
+        match state {
+            SpaceState::Free => {
+                if add {
+                    self.free_total = self.free_total.saturating_add(len);
+                } else {
+                    self.free_total = self.free_total.saturating_sub(len);
+                }
+            }
+            SpaceState::Pending => {
+                if add {
+                    self.pending_total = self.pending_total.saturating_add(len);
+                } else {
+                    self.pending_total = self.pending_total.saturating_sub(len);
+                }
+            }
+        }
+    }
+
+    fn sync_space_to_ftree(&mut self) -> Result<(), FsError> {
+        let dirty = core::mem::take(&mut self.dirty_space);
+        for start in dirty {
+            let key = Key::new(0, KeyKind::Free, start);
+            match self.space.get(&start) {
+                Some(entry) => {
+                    let value = encode_space(entry);
+                    let current = self.ftree.get(&self.device, key)?;
+                    if current.as_deref() != Some(value.as_slice()) {
+                        self.ftree.insert(&self.device, key, &value)?;
+                    }
+                }
+                None => {
+                    self.ftree.remove(&self.device, key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- commit -------------------------------------------------------
+
+    fn commit_inner(
+        &mut self,
+        touched: BTreeSet<Key>,
+        frees: Vec<FreedExtent>,
+        force: bool,
+    ) -> Result<(), FsError> {
+        if touched.is_empty() && frees.is_empty() && self.dirty_space.is_empty() && !force {
+            return Ok(());
+        }
+        let saved_sb = self.sb.clone();
+        let previous_generation = saved_sb.generation;
+        let previous_root = saved_sb.root;
+        let previous_free_root = saved_sb.free_root;
+        let result = self.commit_locked(touched, frees);
+        if result.is_ok() {
+            self.fallback_generation = previous_generation;
+            self.fallback_root = previous_root;
+            self.fallback_free_root = previous_free_root;
+        }
+        if result.is_err() {
+            self.sb = saved_sb;
+            self.loaded = false;
+            self.entries.clear();
+            self.space.clear();
+            self.pending_starts.clear();
+            self.free_total = 0;
+            self.pending_total = 0;
+            self.alloc_hint = 2;
+            self.dirty_space.clear();
+            self.main = BTree::from_root(self.sb.root);
+            self.ftree = BTree::from_root(self.sb.free_root);
+        }
+        result
+    }
+
+    fn commit_locked(
+        &mut self,
+        touched: BTreeSet<Key>,
+        frees: Vec<FreedExtent>,
+    ) -> Result<(), FsError> {
+        let txg = self.sb.generation.saturating_add(1);
+        for key in touched {
+            match self.entries.get(&key) {
+                Some(value) => self.main.insert(&self.device, key, value)?,
+                None => {
+                    self.main.remove(&self.device, key)?;
+                }
+            }
+        }
+        for freed in frees {
+            self.free_pending(freed.start, freed.len, freed.birth, txg)?;
+        }
+        let need_main = self.main.dirty_count();
+        let mut main_pool = Vec::with_capacity(need_main);
+        for _ in 0..need_main {
+            main_pool.push(self.alloc_block()?);
+        }
+        let main_out = self.main.commit(&self.device, &mut main_pool, txg)?;
+        for (block, birth) in main_out.freed {
+            self.free_pending(block, 1, birth, txg)?;
+        }
+
+        let mut ftree_pool = Vec::new();
+        let mut converged = false;
+        for _ in 0..SPACE_SYNC_LIMIT {
+            self.sync_space_to_ftree()?;
+            let old = self.ftree.take_old_blocks();
+            let dead = self.ftree.drain_dead();
+            for (block, birth) in old.into_iter().chain(dead) {
+                self.free_pending(block, 1, birth, txg)?;
+            }
+            self.promote_pending(txg)?;
+            self.sync_space_to_ftree()?;
+            let need = self.ftree.dirty_count();
+            while ftree_pool.len() < need {
+                ftree_pool.push(self.alloc_block()?);
+            }
+            if self.dirty_space.is_empty() {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return Err(FsError::NoSpace);
+        }
+        let free_out = self.ftree.commit(&self.device, &mut ftree_pool, txg)?;
+        for (block, birth) in free_out.freed {
+            self.free_pending(block, 1, birth, txg)?;
+        }
+
+        self.sb.root = main_out.root;
+        self.sb.free_root = free_out.root;
+        self.sb.free_blocks = self.free_total.saturating_add(self.pending_total);
+        self.sb.generation = txg;
+        self.write_superblock(txg % 2)?;
+        self.device.flush()?;
+        Ok(())
     }
 
     fn write_superblock(&self, slot: u64) -> Result<(), FsError> {
@@ -1014,126 +1738,153 @@ impl<D: BlockDevice> FileSystem<D> {
         write_fs_block(&self.device, slot, &bytes)?;
         Ok(())
     }
-}
 
-/// Free-tree entries: `(Free, start) -> length`.
-fn free_entries(ranges: &[Range]) -> BTreeMap<Key, Vec<u8>> {
-    let mut entries = BTreeMap::new();
-    for range in ranges {
-        if range.len == 0 {
-            continue;
-        }
-        entries.insert(
-            Key::new(0, KeyKind::Free, range.start),
-            range.len.to_le_bytes().to_vec(),
-        );
-    }
-    entries
-}
+    // ---- data extents -------------------------------------------------
 
-fn count_blocks(ranges: &[Range]) -> u64 {
-    ranges.iter().map(|range| range.len).sum()
-}
-
-fn complement_blocks(live: &BTreeMap<u64, ()>, block_count: u64) -> Result<Vec<Range>, FsError> {
-    let mut ranges = Vec::new();
-    let mut cursor = 0u64;
-    while cursor < block_count {
-        if live.contains_key(&cursor) {
-            cursor += 1;
-            continue;
+    fn insert_dir_entry(
+        &mut self,
+        parent: u64,
+        name: &str,
+        ino: u64,
+        kind: FileType,
+    ) -> Result<(), FsError> {
+        let key = Key::new(parent, KeyKind::Dir, name_hash(name));
+        let mut bucket = match self.entries.get(&key) {
+            Some(value) => decode_dir_bucket(value)?,
+            None => Vec::new(),
+        };
+        if bucket.iter().any(|entry| entry.name == name) {
+            return Err(FsError::Exists);
         }
-        let start = cursor;
-        while cursor < block_count && !live.contains_key(&cursor) {
-            cursor += 1;
-        }
-        ranges.push(Range {
-            start,
-            len: cursor - start,
+        bucket.push(DirEntry {
+            name: name.to_string(),
+            inode: ino,
+            kind,
         });
+        bucket.sort_by(|a, b| a.name.cmp(&b.name));
+        self.set_entry(key, encode_dir_bucket(&bucket));
+        Ok(())
     }
-    Ok(ranges)
-}
 
-fn subtract_blocks(ranges: &[Range], remove: &[u64]) -> Vec<Range> {
-    let mut result = Vec::new();
-    for range in ranges {
-        let mut cursor = range.start;
-        let end = range.start + range.len;
-        let mut cuts: Vec<u64> = remove
-            .iter()
-            .copied()
-            .filter(|block| *block >= range.start && *block < end)
+    fn remove_dir_entry(&mut self, parent: u64, name: &str) -> Result<Option<DirEntry>, FsError> {
+        let key = Key::new(parent, KeyKind::Dir, name_hash(name));
+        let Some(value) = self.entries.get(&key) else {
+            return Ok(None);
+        };
+        let mut bucket = decode_dir_bucket(value)?;
+        let Some(index) = bucket.iter().position(|entry| entry.name == name) else {
+            return Ok(None);
+        };
+        let entry = bucket.remove(index);
+        if bucket.is_empty() {
+            self.del_entry(key);
+        } else {
+            self.set_entry(key, encode_dir_bucket(&bucket));
+        }
+        Ok(Some(entry))
+    }
+
+    fn rewrite_file_data(&mut self, ino: u64, data: &[u8]) -> Result<(), FsError> {
+        self.remove_file_data(ino)?;
+        let txg = self.sb.generation.saturating_add(1);
+        let mut cursor = 0usize;
+        while cursor < data.len() {
+            // Keep extents small enough that their per-block CRC array fits in
+            // one leaf entry.
+            let blocks = ((data.len() - cursor).div_ceil(BLOCK_SIZE)).min(32);
+            let start = self.alloc_data_run(blocks as u64)?;
+            let mut value = Vec::with_capacity(20 + blocks * 4);
+            value.extend_from_slice(&start.to_le_bytes());
+            value.extend_from_slice(&(blocks as u32).to_le_bytes());
+            value.extend_from_slice(&txg.to_le_bytes());
+            for index in 0..blocks {
+                let from = cursor + index * BLOCK_SIZE;
+                let to = (from + BLOCK_SIZE).min(data.len());
+                let mut block = [0u8; BLOCK_SIZE];
+                if from < to {
+                    block[..to - from].copy_from_slice(&data[from..to]);
+                }
+                write_fs_block(&self.device, start + index as u64, &block)?;
+                value.extend_from_slice(&crc32c(&block).to_le_bytes());
+            }
+            self.set_entry(
+                Key::new(ino, KeyKind::Data, (cursor / BLOCK_SIZE) as u64),
+                value,
+            );
+            cursor += blocks * BLOCK_SIZE;
+        }
+        Ok(())
+    }
+
+    fn remove_file_data(&mut self, ino: u64) -> Result<(), FsError> {
+        let start = Key::new(ino, KeyKind::Data, 0);
+        let end = Key::new(ino, KeyKind::Data, u64::MAX);
+        let keys: Vec<Key> = self
+            .entries
+            .range(start..=end)
+            .map(|(key, _)| *key)
             .collect();
-        cuts.sort_unstable();
-        for cut in cuts {
-            if cut > cursor {
-                result.push(Range {
-                    start: cursor,
-                    len: cut - cursor,
+        for key in keys {
+            if let Some(value) = self.del_entry(key) {
+                let (physical, len, birth) = extent_header(&value)?;
+                self.op_frees.push(FreedExtent {
+                    start: physical,
+                    len: len as u64,
+                    birth,
                 });
             }
-            cursor = cut + 1;
         }
-        if cursor < end {
-            result.push(Range {
-                start: cursor,
-                len: end - cursor,
-            });
-        }
-    }
-    result
-}
-
-struct RangeAllocator<'a> {
-    ranges: &'a mut Vec<Range>,
-}
-
-impl<'a> RangeAllocator<'a> {
-    fn new(ranges: &'a mut Vec<Range>) -> Self {
-        Self { ranges }
+        Ok(())
     }
 }
 
-impl tree::Allocator for RangeAllocator<'_> {
-    fn allocate(&mut self) -> Result<u64, FsError> {
-        for index in 0..self.ranges.len() {
-            if self.ranges[index].len == 0 {
-                continue;
-            }
-            let block = self.ranges[index].start;
-            self.ranges[index].start += 1;
-            self.ranges[index].len -= 1;
-            if self.ranges[index].len == 0 {
-                self.ranges.remove(index);
-            }
-            return Ok(block);
-        }
-        Err(FsError::NoSpace)
+fn compatible(entry: SpaceEntry, state: SpaceState, birth: u64, death: u64) -> bool {
+    if entry.state != state {
+        return false;
+    }
+    match state {
+        SpaceState::Free => true,
+        SpaceState::Pending => entry.birth == birth && entry.death == death,
     }
 }
 
-struct FixedAllocator {
-    blocks: Vec<u64>,
-    next: usize,
+fn encode_space(entry: &SpaceEntry) -> Vec<u8> {
+    let mut value = Vec::with_capacity(25);
+    value.extend_from_slice(&entry.len.to_le_bytes());
+    value.extend_from_slice(&entry.birth.to_le_bytes());
+    value.extend_from_slice(&entry.death.to_le_bytes());
+    value.push(match entry.state {
+        SpaceState::Free => 0,
+        SpaceState::Pending => 1,
+    });
+    value
 }
 
-impl FixedAllocator {
-    fn new(blocks: Vec<u64>) -> Self {
-        Self { blocks, next: 0 }
+fn decode_space(value: &[u8]) -> Result<SpaceEntry, FsError> {
+    if value.len() != 25 {
+        return Err(FsError::Corrupt);
     }
+    let state = match value[24] {
+        0 => SpaceState::Free,
+        1 => SpaceState::Pending,
+        _ => return Err(FsError::Corrupt),
+    };
+    let entry = SpaceEntry {
+        len: u64::from_le_bytes(value[0..8].try_into().map_err(|_| FsError::Corrupt)?),
+        birth: u64::from_le_bytes(value[8..16].try_into().map_err(|_| FsError::Corrupt)?),
+        death: u64::from_le_bytes(value[16..24].try_into().map_err(|_| FsError::Corrupt)?),
+        state,
+    };
+    if (state == SpaceState::Free && entry.death != 0)
+        || (state == SpaceState::Pending && entry.death == 0)
+    {
+        return Err(FsError::Corrupt);
+    }
+    Ok(entry)
 }
 
-impl tree::Allocator for FixedAllocator {
-    fn allocate(&mut self) -> Result<u64, FsError> {
-        let block = self
-            .blocks
-            .get(self.next)
-            .copied()
-            .ok_or(FsError::NoSpace)?;
-        self.next += 1;
-        Ok(block)
-    }
+fn count_space(space: &BTreeMap<u64, SpaceEntry>) -> u64 {
+    space.values().map(|entry| entry.len).sum()
 }
 
 fn fs_block_count<D: BlockDevice>(device: &D) -> Result<u64, FsError> {
@@ -1171,27 +1922,6 @@ pub(crate) fn write_fs_block<D: BlockDevice>(
     Ok(())
 }
 
-fn load_free_ranges<D: BlockDevice>(device: &D, root: NodePtr) -> Result<Vec<Range>, FsError> {
-    let mut entries = BTreeMap::new();
-    collect_entries(device, root, &mut entries)?;
-    let mut ranges = Vec::new();
-    for (key, value) in entries {
-        if key.kind != KeyKind::Free || value.len() != 8 {
-            return Err(FsError::Corrupt);
-        }
-        let len = u64::from_le_bytes(value.as_slice().try_into().map_err(|_| FsError::Corrupt)?);
-        if len == 0 {
-            continue;
-        }
-        ranges.push(Range {
-            start: key.offset,
-            len,
-        });
-    }
-    ranges.sort_by_key(|range| range.start);
-    Ok(ranges)
-}
-
 fn validate_name(name: &str) -> Result<(), FsError> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return Err(FsError::InvalidArgument);
@@ -1217,26 +1947,11 @@ fn parent_inode(entries: &BTreeMap<Key, Vec<u8>>, ino: u64) -> Result<u64, FsErr
     Ok(ino)
 }
 
-fn update_inode(
-    entries: &mut BTreeMap<Key, Vec<u8>>,
-    ino: u64,
-    update: impl FnOnce(&mut Inode),
-) -> Result<(), FsError> {
-    let bytes = entries
-        .get_mut(&Key::new(ino, KeyKind::Inode, 0))
-        .ok_or(FsError::NotFound)?;
-    let mut inode = Inode::decode(bytes)?;
-    update(&mut inode);
-    *bytes = inode.encode().to_vec();
-    Ok(())
-}
-
 fn dir_bucket(entries: &BTreeMap<Key, Vec<u8>>, ino: u64) -> Vec<DirEntry> {
     let mut result = Vec::new();
-    for (key, value) in entries {
-        if key.inode != ino || key.kind != KeyKind::Dir {
-            continue;
-        }
+    let start = Key::new(ino, KeyKind::Dir, 0);
+    let end = Key::new(ino, KeyKind::Dir, u64::MAX);
+    for (_, value) in entries.range(start..=end) {
         if let Ok(bucket) = decode_dir_bucket(value) {
             result.extend(bucket);
         }
@@ -1301,53 +2016,6 @@ fn name_hash(name: &str) -> u64 {
     hash
 }
 
-fn insert_dir_entry(
-    entries: &mut BTreeMap<Key, Vec<u8>>,
-    parent: u64,
-    name: &str,
-    ino: u64,
-    kind: FileType,
-) -> Result<(), FsError> {
-    let key = Key::new(parent, KeyKind::Dir, name_hash(name));
-    let mut bucket = match entries.get(&key) {
-        Some(value) => decode_dir_bucket(value)?,
-        None => Vec::new(),
-    };
-    if bucket.iter().any(|entry| entry.name == name) {
-        return Err(FsError::Exists);
-    }
-    bucket.push(DirEntry {
-        name: name.to_string(),
-        inode: ino,
-        kind,
-    });
-    bucket.sort_by(|a, b| a.name.cmp(&b.name));
-    entries.insert(key, encode_dir_bucket(&bucket));
-    Ok(())
-}
-
-fn remove_dir_entry(
-    entries: &mut BTreeMap<Key, Vec<u8>>,
-    parent: u64,
-    name: &str,
-) -> Result<Option<(DirEntry, Key)>, FsError> {
-    let key = Key::new(parent, KeyKind::Dir, name_hash(name));
-    let Some(value) = entries.get(&key) else {
-        return Ok(None);
-    };
-    let mut bucket = decode_dir_bucket(value)?;
-    let Some(index) = bucket.iter().position(|entry| entry.name == name) else {
-        return Ok(None);
-    };
-    let entry = bucket.remove(index);
-    if bucket.is_empty() {
-        entries.remove(&key);
-    } else {
-        entries.insert(key, encode_dir_bucket(&bucket));
-    }
-    Ok(Some((entry, key)))
-}
-
 fn verify_extent_checksums<D: BlockDevice>(
     device: &D,
     entries: &BTreeMap<Key, Vec<u8>>,
@@ -1357,13 +2025,13 @@ fn verify_extent_checksums<D: BlockDevice>(
         if key.kind != KeyKind::Data {
             continue;
         }
-        let (physical, len) = extent_header(value)?;
+        let (physical, len, _birth) = extent_header(value)?;
         for index in 0..len {
             let block = read_fs_block(device, physical + index as u64)?;
             if crc32c(&block) != extent_crc(value, index)? {
                 return Err(FsError::Corrupt);
             }
-            verified += 1;
+            verified = verified.saturating_add(1);
         }
     }
     Ok(verified)
@@ -1377,7 +2045,7 @@ fn mark_extents(
         if key.kind != KeyKind::Data {
             continue;
         }
-        let (physical, len) = extent_header(value)?;
+        let (physical, len, _birth) = extent_header(value)?;
         for index in 0..len {
             live.insert(physical + index as u64, ());
         }
@@ -1385,20 +2053,44 @@ fn mark_extents(
     Ok(())
 }
 
-fn extent_header(value: &[u8]) -> Result<(u64, u32), FsError> {
-    if value.len() < 12 {
+fn overlapping_free_extents(
+    entries: &BTreeMap<Key, Vec<u8>>,
+    spans: &[(u64, u64, SpaceState)],
+) -> u64 {
+    let mut overlaps = 0u64;
+    for (key, value) in entries {
+        if key.kind != KeyKind::Data {
+            continue;
+        }
+        if let Ok((physical, len, _)) = extent_header(value) {
+            for index in 0..len as u64 {
+                let block = physical + index;
+                if spans.iter().any(|(start, end, state)| {
+                    *state == SpaceState::Free && block >= *start && block < *end
+                }) {
+                    overlaps = overlaps.saturating_add(1);
+                }
+            }
+        }
+    }
+    overlaps
+}
+
+fn extent_header(value: &[u8]) -> Result<(u64, u32, u64), FsError> {
+    if value.len() < 20 {
         return Err(FsError::Corrupt);
     }
     let physical = u64::from_le_bytes(value[0..8].try_into().map_err(|_| FsError::Corrupt)?);
     let len = u32::from_le_bytes(value[8..12].try_into().map_err(|_| FsError::Corrupt)?);
-    if len == 0 || value.len() != 12 + len as usize * 4 {
+    let birth = u64::from_le_bytes(value[12..20].try_into().map_err(|_| FsError::Corrupt)?);
+    if len == 0 || value.len() != 20 + len as usize * 4 {
         return Err(FsError::Corrupt);
     }
-    Ok((physical, len))
+    Ok((physical, len, birth))
 }
 
 fn extent_crc(value: &[u8], index: u32) -> Result<u32, FsError> {
-    let start = 12 + index as usize * 4;
+    let start = 20 + index as usize * 4;
     if start + 4 > value.len() {
         return Err(FsError::Corrupt);
     }
@@ -1417,11 +2109,10 @@ fn file_data<D: BlockDevice>(
 ) -> Result<Vec<u8>, FsError> {
     let size = usize::try_from(size).map_err(|_| FsError::InvalidArgument)?;
     let mut data = vec![0u8; size];
-    for (key, value) in entries {
-        if key.inode != ino || key.kind != KeyKind::Data {
-            continue;
-        }
-        let (physical, len) = extent_header(value)?;
+    let start_key = Key::new(ino, KeyKind::Data, 0);
+    let end_key = Key::new(ino, KeyKind::Data, u64::MAX);
+    for (key, value) in entries.range(start_key..=end_key) {
+        let (physical, len, _birth) = extent_header(value)?;
         let logical_start = usize::try_from(key.offset).map_err(|_| FsError::Corrupt)? * BLOCK_SIZE;
         for index in 0..len {
             let logical = logical_start + index as usize * BLOCK_SIZE;
@@ -1437,68 +2128,6 @@ fn file_data<D: BlockDevice>(
         }
     }
     Ok(data)
-}
-
-fn rewrite_file_data<D: BlockDevice>(
-    device: &D,
-    entries: &mut BTreeMap<Key, Vec<u8>>,
-    free: &mut Vec<Range>,
-    ino: u64,
-    data: &[u8],
-) -> Result<(), FsError> {
-    remove_file_data(entries, ino);
-    let mut cursor = 0usize;
-    while cursor < data.len() {
-        // Keep extents small enough that their per-block CRC array fits in one
-        // leaf entry.
-        let blocks = ((data.len() - cursor).div_ceil(BLOCK_SIZE)).min(32);
-        let start = allocate_run(free, blocks as u64)?;
-        let mut value = Vec::with_capacity(12 + blocks * 4);
-        value.extend_from_slice(&start.to_le_bytes());
-        value.extend_from_slice(&(blocks as u32).to_le_bytes());
-        for index in 0..blocks {
-            let from = cursor + index * BLOCK_SIZE;
-            let to = (from + BLOCK_SIZE).min(data.len());
-            let mut block = [0u8; BLOCK_SIZE];
-            if from < to {
-                block[..to - from].copy_from_slice(&data[from..to]);
-            }
-            write_fs_block(device, start + index as u64, &block)?;
-            value.extend_from_slice(&crc32c(&block).to_le_bytes());
-        }
-        entries.insert(
-            Key::new(ino, KeyKind::Data, (cursor / BLOCK_SIZE) as u64),
-            value,
-        );
-        cursor += blocks * BLOCK_SIZE;
-    }
-    Ok(())
-}
-
-fn remove_file_data(entries: &mut BTreeMap<Key, Vec<u8>>, ino: u64) {
-    let keys: Vec<Key> = entries
-        .keys()
-        .filter(|key| key.inode == ino && key.kind == KeyKind::Data)
-        .copied()
-        .collect();
-    for key in keys {
-        entries.remove(&key);
-    }
-}
-
-fn allocate_run(free: &mut Vec<Range>, blocks: u64) -> Result<u64, FsError> {
-    for index in 0..free.len() {
-        if free[index].len >= blocks {
-            let start = free[index].start;
-            free[index].start += blocks;
-            free[index].len -= blocks;
-            if free[index].len == 0 {
-                free.remove(index);
-            }
-            return Ok(start);
-        }
-    }
-    Err(FsError::NoSpace)
 }
 
 #[cfg(test)]
@@ -1695,6 +2324,69 @@ mod tests {
         assert!(fs.snapshot_list().is_empty());
         assert!(fs.free_blocks() >= free_before || fs.scrub().is_ok());
         fs.scrub().expect("scrub");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri: multi-megabyte image")]
+    fn transaction_group_batches_operations() {
+        let mut fs = new_fs(512);
+        fs.begin();
+        let mut inos = Vec::new();
+        for index in 0..64 {
+            let name = alloc::format!("f{index}");
+            inos.push(fs.create(ROOT_INO, &name, FileType::File).expect("create"));
+        }
+        fs.fsync().expect("group commit");
+        for (index, ino) in inos.iter().enumerate() {
+            let name = alloc::format!("f{index}");
+            assert_eq!(root_entry_ino(&mut fs, &name), Some(*ino));
+        }
+        let device = fs.device.clone();
+        drop(fs);
+        let mut fs = FileSystem::mount(device).expect("mount group");
+        assert_eq!(root_entry_ino(&mut fs, "f63"), inos.last().copied());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri: multi-megabyte image")]
+    fn commit_writes_sublinear_blocks() {
+        let mut fs = new_fs(8192);
+        for (batch, count) in [1_000usize, 2_000].into_iter().enumerate() {
+            fs.begin();
+            for index in 0..count {
+                let name = alloc::format!("batch{batch}x{index}");
+                fs.create(ROOT_INO, &name, FileType::File).expect("create");
+            }
+            fs.fsync().expect("setup group");
+            let before = fs.device.write_count();
+            fs.create(ROOT_INO, "measured", FileType::File)
+                .expect("create");
+            let written = fs.device.write_count().saturating_sub(before);
+            assert!(written < 64, "one change wrote {written} blocks");
+            fs.unlink(ROOT_INO, "measured").expect("unlink");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri: multi-megabyte image")]
+    fn space_returns_to_baseline_after_cycles() {
+        let mut fs = new_fs(1024);
+        let baseline = fs.free_blocks();
+        for cycle in 0..10_000u32 {
+            let name = alloc::format!("cycle{cycle}");
+            let file = fs.create(ROOT_INO, &name, FileType::File).expect("create");
+            fs.write(file, 0, &[0xAB; 8192]).expect("write");
+            fs.unlink(ROOT_INO, &name).expect("unlink");
+            fs.snapshot_create("transient").expect("snapshot");
+            fs.snapshot_delete("transient").expect("delete");
+            assert_eq!(fs.free_blocks(), baseline, "cycle {cycle}");
+        }
+        fs.scrub().expect("scrub");
+        let audit = fs.audit().expect("audit");
+        assert!(audit.leaked.is_empty(), "leaked {:?}", audit.leaked);
+        assert!(audit.reachable_but_free.is_empty());
+        assert_eq!(audit.orphan_extents, 0);
+        assert!(audit.accounting_ok);
     }
 
     #[derive(Clone, Debug)]
