@@ -67,16 +67,22 @@ static LAPIC_HZ: AtomicU64 = AtomicU64::new(0);
 ///
 /// Returns `false` when no calibration reference or LAPIC timer is available.
 pub fn init(acpi: &AcpiInfo) -> bool {
+    crate::bootstep!(12, "hpet-before");
     let hpet = setup_hpet(acpi);
+    crate::bootstep!(13, "hpet-after");
 
     // One calibration window supplies both the LAPIC and (when CPUID cannot)
     // the TSC frequency.
+    crate::bootstep!(14, "lapic-calibration-before");
     let Some(calibration) = calibrate(hpet) else {
         warn!(target: "time", "timer calibration failed");
         return false;
     };
+    crate::bootstep!(15, "lapic-calibration-after");
 
+    crate::bootstep!(16, "tsc-calibration-before");
     let tsc = detect_tsc_frequency(calibration);
+    crate::bootstep!(17, "tsc-calibration-after");
     let Some(tsc) = tsc else {
         warn!(target: "time", "cannot determine the TSC frequency");
         return false;

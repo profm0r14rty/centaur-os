@@ -39,9 +39,29 @@ pub fn init_early() {
 }
 
 /// Reseed the canary from the ChaCha20 CSPRNG.
-pub fn reseed() {
-    let value = crate::rand::next_u64();
-    set_guard((value | 1) as usize);
+///
+/// This is a naked function on purpose. A normal Rust body would be
+/// stack-protected itself: its prologue would save the old canary, the body
+/// would install the new one, and the epilogue would then compare the stale
+/// saved value with the new global and call `__stack_chk_fail`. It also must
+/// only be called from a function that never returns (`kmain_after_switch`),
+/// because that caller's own saved canary is now stale.
+///
+/// Register/stack contract: entry has the caller's return address at `[rsp]`.
+/// The temporary 8-byte adjustment restores 16-byte alignment for the C call.
+#[unsafe(naked)]
+pub extern "C" fn reseed() {
+    core::arch::naked_asm!(
+        "sub rsp, 8",
+        "call {next}",
+        "or rax, 1",
+        "lea rdx, [rip + {guard}]",
+        "mov [rdx], rax",
+        "add rsp, 8",
+        "ret",
+        next = sym crate::rand::next_u64,
+        guard = sym __stack_chk_guard,
+    );
 }
 
 /// The current canary (test-only accessor).

@@ -21,6 +21,8 @@
 
 extern crate alloc;
 
+#[macro_use]
+mod bootmark;
 mod acpi;
 mod apic;
 mod bench;
@@ -31,6 +33,7 @@ mod console;
 mod cpu;
 mod crash;
 mod dma;
+mod early_idt;
 mod extable;
 mod fb;
 mod features;
@@ -165,6 +168,10 @@ static REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
 /// set up; there is no C runtime, so we cannot unwind or return.
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    // Make any early exception visible instead of a silent triple fault. This
+    // must be the first Rust statement and uses only Limine's ring-0 selector.
+    early_idt::init();
+    bootstep!(0, "_start");
     // Install a canary before the first protected frame is created. The CSPRNG
     // does not exist yet; `init_early` uses the TSC and is reseeded later.
     stackprot::init_early();
@@ -258,7 +265,20 @@ fn kmain() -> ! {
     // CPU protection features must be on before the new page tables use NX and
     // before the framebuffer alias is replaced.
     let _ = features::init();
+    bootstep!(1, "cpu-features");
+    #[cfg(feature = "qtest-checkpoints")]
+    {
+        let (physical, virtual_base) = EXECUTABLE_ADDRESS.response().map_or((0, 0), |response| {
+            (response.physical_base, response.virtual_base)
+        });
+        bootmark::put_str("BOOTSTEP exec-base virt=");
+        bootmark::put_hex(virtual_base);
+        bootmark::put_str(" phys=");
+        bootmark::put_hex(physical);
+        bootmark::put_str("\r\n");
+    }
 
+    bootstep!(2, "paging-build-before");
     let Some(mapping) = build_page_tables(hhdm) else {
         panic!("cannot build the kernel page tables");
     };
@@ -267,13 +287,28 @@ fn kmain() -> ! {
         mapping.root.get(),
         mapping.stack_top
     );
+    bootstep!(3, "paging-build-after");
 
     // This never returns to Limine's stack or page tables.
+    bootstep!(4, "cr3-switch-before");
     crate::mm::paging::activate(mapping, kmain_after_switch);
 }
 
 /// Continue boot on the kernel's own stack and page tables.
 extern "C" fn kmain_after_switch() -> ! {
+    bootstep!(5, "cr3-switch-after");
+    #[cfg(feature = "qtest-pat")]
+    {
+        let value = crate::mm::paging::pat_value();
+        if value == crate::mm::paging::PAT_EXPECTED {
+            crate::kprintln!("QTEST: pat ok value={:#x}", value);
+            cpu::isa_debug_exit(cpu::QTEST_PAT);
+        } else {
+            crate::kprintln!("QTEST: pat mismatch value={:#x}", value);
+            cpu::isa_debug_exit(cpu::QTEST_PANIC);
+        }
+        cpu::halt_loop();
+    }
     cpu::init_stack_bounds();
     if !crate::mm::paging::verify_switch() {
         panic!("CR3 switch verification failed");
@@ -330,24 +365,32 @@ extern "C" fn kmain_after_switch() -> ! {
 
     let cpu_features = features::features();
     rand::init(&cpu_features);
+    bootstep!(20, "stackprot-reseed-before");
     stackprot::reseed();
+    bootstep!(21, "stackprot-reseed-after");
     if stackprot::self_test() {
         crate::kprintln!("QTEST: stack canary ok");
     } else {
         warn!(target: "stackprot", "stack canary was not seeded");
     }
+    bootstep!(22, "rand-selftest-before");
     if rand::self_test() {
         crate::kprintln!("QTEST: rng ok");
     } else {
         warn!(target: "rng", "CSPRNG self-test failed");
     }
+    bootstep!(23, "rand-selftest-after");
 
+    bootstep!(24, "trap-selftest-before");
     if !trap::self_test() {
         panic!("trap self-test failed");
     }
+    bootstep!(25, "trap-selftest-after");
 
     if timer_ready {
+        bootstep!(18, "sti-before");
         cpu::enable_interrupts();
+        bootstep!(19, "sti-after");
         let result = timer::self_test();
         info!(
             target: "time",
@@ -577,20 +620,26 @@ extern "C" fn kmain_after_switch() -> ! {
         #[cfg(feature = "qtest-smp-sched")]
         {
             let online = smp::online_count() as u32;
-            match smp::sched_self_test() {
-                Some(result)
-                    if result.workers == online
-                        && result.shared == u64::from(online) * 512
-                        && result.calls >= 2 =>
-                {
-                    crate::kprintln!(
-                        "QTEST: smp sched ok workers={} shared={} calls={}",
-                        result.workers,
-                        result.shared,
-                        result.calls,
-                    );
+            if online < 2 {
+                // Cross-CPU work cannot be exercised with one CPU; say so
+                // explicitly so the matrix can treat the case as vacuous.
+                crate::kprintln!("QTEST: smp sched skipped cpus={online}");
+            } else {
+                match smp::sched_self_test() {
+                    Some(result)
+                        if result.workers == online
+                            && result.shared == u64::from(online) * 512
+                            && result.calls >= 2 =>
+                    {
+                        crate::kprintln!(
+                            "QTEST: smp sched ok workers={} shared={} calls={}",
+                            result.workers,
+                            result.shared,
+                            result.calls,
+                        );
+                    }
+                    other => warn!(target: "sched", "SMP scheduler self-test failed: {:?}", other),
                 }
-                other => warn!(target: "sched", "SMP scheduler self-test failed: {:?}", other),
             }
         }
     }
@@ -781,9 +830,6 @@ extern "C" fn kmain_after_switch() -> ! {
         init_started = spawn_init_from_root();
         if !init_started {
             warn!(target: "boot", "no usable /bin/init on the root filesystem");
-        }
-        if !input::grant_to_init() {
-            warn!(target: "input", "could not grant the input capability to PID 1");
         }
         // QTEST marker, then exit QEMU via isa-debug-exit with value 0x10,
         // which QEMU turns into exit code (0x10 << 1) | 1 == 33. Without the
@@ -1077,15 +1123,22 @@ fn spawn_init_from_root() -> bool {
             return false;
         }
     };
-    let caps = [(
+    let mut caps = alloc::vec![(
         crate::kobject::KernelObject::File(alloc::sync::Arc::clone(&root_handle)),
         fs::root_rights(),
     )];
+    // Install the input capability *before* PID 1 becomes runnable. Granting it
+    // after the spawn raced against PID 1 opening files on another CPU, which
+    // moved the slot and generation and made userland's scan fail under KVM.
+    caps.push((
+        crate::kobject::KernelObject::Input(input::device()),
+        centaur_cap::Rights::READ | centaur_cap::Rights::WAIT,
+    ));
     match process::spawn_from_elf_with_caps(&bytes, "init", &[], &[], &caps) {
         Some(pid) => {
             info!(
                 target: "boot",
-                "loaded init from root as PID {pid} (root handle 0, {} bytes)",
+                "loaded init from root as PID {pid} (root handle 0, input handle 1, {} bytes)",
                 bytes.len()
             );
             true

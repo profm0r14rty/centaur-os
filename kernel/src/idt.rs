@@ -75,7 +75,9 @@ pub fn init(cpu: u32) {
             core::ptr::write(idt.add(vector), entry);
         }
         let pointer = DescriptorTablePointer::new(idt as u64, IDT_ENTRIES, size_of::<IdtEntry>());
+        crate::bootstep!(6, "idt-before");
         load_idt(&pointer);
+        crate::bootstep!(7, "idt-after");
     }
 }
 

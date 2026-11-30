@@ -213,6 +213,10 @@ pub const QTEST_BOOTPROFILE: u8 = 0x1F;
 #[cfg(feature = "qtest-negative")]
 pub const QTEST_NEGATIVE: u8 = 0x1D;
 
+/// Exit code: the PAT programming regression gate passed.
+#[cfg(feature = "qtest-pat")]
+pub const QTEST_PAT: u8 = 0x20;
+
 /// Execute `CPUID` with the supplied leaf and subleaf.
 pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
     let eax: u32;

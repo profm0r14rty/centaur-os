@@ -10,6 +10,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Hoofprint tracing, the panic flight recorder, benchmarks, and the
 documentation/branding/release work.
 
+### Boot under KVM and real CPUs (Phase R1)
+
+- `cargo xtask run` and `qtest` now take `--accel {kvm,tcg}` and
+  `--cpu MODEL`; they default to KVM when `/dev/kvm` is usable and always print
+  the accelerator and CPU model, including on every qtest result line.
+- `cargo xtask qtest --matrix` runs `{tcg:qemu64, tcg:max, kvm:host}` at
+  `-smp 1,4` and prints `kvm skipped` when KVM is unavailable. The complete
+  KVM gate also passes `normal` at `-smp 1,2,4,8`.
+- Allocation-free COM1 `BOOTSTEP` checkpoints and an early IDT make any
+  pre-GDT exception print its vector, error code, RIP, and CR2 instead of
+  triple-faulting silently.
+- Fixed a real-accessibility bug that KVM exposed: `IA32_PAT` was programmed
+  with a reserved memory type (`0x02` in entry 2), which raises `#GP` on real
+  CPUs and under KVM. The value is now the architectural
+  `WB/WT/UC-/UC/WC/UC/UC/UC` encoding. New `qtest --case pat` regression.
+- Fixed the input capability race: it is now inserted before PID 1 is
+  runnable, so a fast CPU cannot change the handle slot/generation before
+  userland scans for it.
+- Fixed the stack-canary reseed: `stackprot::reseed` is a naked function so
+  changing `__stack_chk_guard` cannot invalidate its own saved canary.
+- The futex ordering test now waits for the actual queue depth instead of a
+  fixed sleep, removing an accelerator-dependent flake.
+- The host-forwarded `net-http` gate waits for the guest interface, keeps PID 1
+  alive briefly, and retries the forwarded connection, removing a KVM timing
+  race. The matrix excludes only the long `sysfuzz`/`stress`/`soak` cases,
+  which have dedicated gates.
+- `cargo xtask bench` accepts `--accel`/`--cpu` and fails loudly instead of
+  silently falling back to TCG when KVM was requested but the probe failed.
+
 ### Documentation and release (Phase 14)
 
 - A complete mdBook: quickstart, architecture overview, a boot walkthrough

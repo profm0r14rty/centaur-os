@@ -82,7 +82,15 @@ cargo xtask run --bios  # legacy BIOS instead
 
 `cargo xtask run` keeps the serial console on stdio and opens a graphical
 window for the framebuffer. Add `--headless` for a serial-only boot, `--gdb` to
-wait for a debugger, `--smp N` for more CPUs, or `--no-kvm` to force TCG.
+wait for a debugger, `--smp N` for more CPUs, or `--accel tcg` to force
+software emulation. Without `--accel`, xtask uses KVM when `/dev/kvm` is
+usable and prints which accelerator it chose. `--cpu host` pins KVM to the
+host CPU model; the default is QEMU's `qemu64`.
+
+```sh
+cargo xtask run --accel kvm --cpu host --smp 4
+cargo xtask qtest --matrix          # TCG qemu64/max and KVM host, -smp 1 and 4
+```
 
 ## Write a USB stick
 

@@ -28,6 +28,55 @@ cargo audit
 `cargo xtask qtest` builds the real ISO, boots it headless under QEMU with
 `isa-debug-exit`, and checks both serial markers and the QEMU exit code.
 
+### Accelerator, CPU model, and SMP
+
+`run` and `qtest` choose **KVM** when `/dev/kvm` is usable and fall back to
+TCG otherwise, printing the decision before the boot. Force one explicitly and
+pick a CPU model:
+
+```sh
+cargo xtask qtest --case normal --accel kvm --cpu host
+cargo xtask qtest --case normal --accel tcg --cpu max
+cargo xtask run  --accel tcg --cpu qemu64 --smp 4
+```
+
+Every qtest result line names the accelerator and CPU model, for example
+`qtest case 'normal' passed: accelerator=KVM cpu=host ...`. The default CPU is
+QEMU's `qemu64`; KVM runs that are meant to model real hardware should pass
+`--cpu host`.
+
+The cross-accelerator matrix runs the boot, exception, device, filesystem,
+userland, and SMP cases on:
+
+| Accelerator | CPU model | `-smp` |
+| --- | --- | --- |
+| TCG | `qemu64` | 1, 4 |
+| TCG | `max` | 1, 4 |
+| KVM | `host` | 1, 4 |
+
+```sh
+cargo xtask qtest --matrix
+```
+
+If `/dev/kvm` is not usable (for example in most CI containers) the KVM rows
+are skipped with `kvm skipped: /dev/kvm is unavailable`; the TCG rows still
+run. The matrix excludes the five-minute `soak`, the five-minute synchronous
+`sysfuzz`, and the long `stress` case, which have dedicated single-case gates,
+and treats the cross-CPU `smp-sched` case as vacuously skipped when `-smp 1` is
+requested. Cases that need SMEP/SMAP (`negative`) keep `-cpu max` inside the
+TCG `qemu64` row; all other cases use the row's CPU model.
+
+The Phase R1 gate was run on the following host:
+
+- Linux `7.3.5-arch1-1`, QEMU `11.1.3`
+- Intel Core i3-1115G4 (11th Gen, AVX-512 capable, x2APIC, SMEP/SMAP/UMIP)
+- KVM with `-cpu host` at `-smp 1, 2, 4, 8`
+
+`-accel kvm,kernel-irqchip=off` does not work on this host: QEMU rejects it
+with `KVM does not support userspace APIC`, before the guest starts. That is a
+host/KVM limitation, not a kernel result, and is recorded here so the variant
+is not mistaken for a passing boot.
+
 ```sh
 cargo xtask qtest                    # every case
 cargo xtask qtest --case normal

@@ -91,6 +91,12 @@ static QTEST_SMP_GIVEN: AtomicBool = AtomicBool::new(false);
 static ISO_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// When set, `qtest` boots this ISO instead of rebuilding one.
 static QTEST_ISO: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Explicit `qtest --accel` override, or `None` for the host default.
+static QTEST_ACCEL: Mutex<Option<Accel>> = Mutex::new(None);
+/// Explicit `qtest --cpu` override, or `None` for each case's default.
+static QTEST_CPU: Mutex<Option<String>> = Mutex::new(None);
+/// Whether the multi-combination matrix is running.
+static QTEST_MATRIX_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// The ISO QEMU should boot: `--iso`/`--output`, or the default path.
 fn current_iso() -> PathBuf {
@@ -102,13 +108,69 @@ fn current_iso() -> PathBuf {
         .unwrap_or_else(|| root().join(ISO_OUTPUT))
 }
 
+/// QEMU accelerator selected for a boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Accel {
+    /// Hardware virtualisation through `/dev/kvm`.
+    Kvm,
+    /// QEMU's portable emulator.
+    Tcg,
+}
+
+impl Accel {
+    /// Uppercase label used in result lines.
+    fn label(self) -> &'static str {
+        match self {
+            Accel::Kvm => "KVM",
+            Accel::Tcg => "TCG",
+        }
+    }
+
+    /// Argument passed to QEMU's `-accel`.
+    fn qemu_spec(self) -> &'static str {
+        match self {
+            Accel::Kvm => "kvm",
+            Accel::Tcg => "tcg",
+        }
+    }
+
+    /// Parse the first component of an `--accel` value.
+    fn parse(value: &str) -> Option<Self> {
+        match value.split(',').next()? {
+            "kvm" => Some(Accel::Kvm),
+            "tcg" => Some(Accel::Tcg),
+            _ => None,
+        }
+    }
+}
+
+/// Whether this host can actually open `/dev/kvm`.
+fn kvm_usable() -> bool {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
+}
+
+/// Default accelerator: KVM when usable, otherwise TCG. Never silent.
+fn default_accel() -> Accel {
+    if kvm_usable() {
+        println!("xtask: accelerator: KVM (/dev/kvm is usable)");
+        Accel::Kvm
+    } else {
+        println!("xtask: accelerator: TCG (/dev/kvm is unavailable)");
+        Accel::Tcg
+    }
+}
+
 /// QEMU configuration shared by `run` and `qtest`.
 struct RunConfig {
     bios: bool,
     headless: bool,
     gdb: bool,
     smp: u32,
-    kvm: bool,
+    accel: Accel,
     cpu: Option<String>,
 }
 
@@ -1397,7 +1459,7 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
         headless: false,
         gdb: false,
         smp: 1,
-        kvm: Path::new("/dev/kvm").exists(),
+        accel: default_accel(),
         cpu: None,
     };
     let mut i = 0;
@@ -1406,8 +1468,14 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
             "--bios" => config.bios = true,
             "--headless" => config.headless = true,
             "--gdb" => config.gdb = true,
-            "--kvm" => config.kvm = true,
-            "--no-kvm" => config.kvm = false,
+            "--kvm" => config.accel = Accel::Kvm,
+            "--no-kvm" => config.accel = Accel::Tcg,
+            "--accel" => {
+                i += 1;
+                let value = args.get(i).ok_or("--accel requires kvm or tcg")?;
+                config.accel = Accel::parse(value)
+                    .ok_or_else(|| format!("unknown --accel value `{value}`"))?;
+            }
             "--smp" => {
                 i += 1;
                 config.smp = args
@@ -1443,34 +1511,63 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
 /// `target/`; the input case drives `sendkey` through a QEMU monitor socket.
 fn qtest(args: &[String]) -> Result<(), String> {
     let mut index = 0;
+    let mut matrix = false;
     while index < args.len() {
-        if args[index] == "--smp" {
-            QTEST_SMP.store(
-                args.get(index + 1)
-                    .and_then(|s| s.parse().ok())
-                    .ok_or("--smp requires a numeric argument")?,
-                Ordering::Relaxed,
-            );
-            QTEST_SMP_GIVEN.store(true, Ordering::Relaxed);
-            index += 1;
-        }
-        if args[index] == "--iso" {
-            let path = args.get(index + 1).ok_or("--iso requires a path")?;
-            let path = PathBuf::from(path);
-            let path = if path.is_absolute() {
-                path
-            } else {
-                root().join(path)
-            };
-            if let Ok(mut guard) = QTEST_ISO.lock() {
-                *guard = Some(path);
+        match args[index].as_str() {
+            "--smp" => {
+                QTEST_SMP.store(
+                    args.get(index + 1)
+                        .and_then(|s| s.parse().ok())
+                        .ok_or("--smp requires a numeric argument")?,
+                    Ordering::Relaxed,
+                );
+                QTEST_SMP_GIVEN.store(true, Ordering::Relaxed);
+                index += 1;
             }
-            index += 1;
+            "--iso" => {
+                let path = args.get(index + 1).ok_or("--iso requires a path")?;
+                let path = PathBuf::from(path);
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    root().join(path)
+                };
+                if let Ok(mut guard) = QTEST_ISO.lock() {
+                    *guard = Some(path);
+                }
+                index += 1;
+            }
+            "--accel" => {
+                let value = args.get(index + 1).ok_or("--accel requires kvm or tcg")?;
+                let accel = Accel::parse(value)
+                    .ok_or_else(|| format!("unknown --accel value `{value}`"))?;
+                if let Ok(mut guard) = QTEST_ACCEL.lock() {
+                    *guard = Some(accel);
+                }
+                index += 1;
+            }
+            "--cpu" => {
+                let value = args.get(index + 1).ok_or("--cpu requires a model name")?;
+                if let Ok(mut guard) = QTEST_CPU.lock() {
+                    *guard = Some(value.clone());
+                }
+                index += 1;
+            }
+            "--matrix" => matrix = true,
+            _ => {}
         }
         index += 1;
     }
+    if matrix {
+        return qtest_matrix();
+    }
     let case = parse_case(args)?;
-    match case.as_str() {
+    run_case(&case)
+}
+
+/// Dispatch one qtest case by name.
+fn run_case(case: &str) -> Result<(), String> {
+    match case {
         "all" => {
             normal_case()?;
             panic_case()?;
@@ -1479,6 +1576,7 @@ fn qtest(args: &[String]) -> Result<(), String> {
             stack_overflow_case()?;
             lockdep_case()?;
             cpu_max_case()?;
+            pat_case()?;
             input_case()?;
             virtio_blk_case()?;
             nvme_case()?;
@@ -1503,6 +1601,7 @@ fn qtest(args: &[String]) -> Result<(), String> {
         "stack-overflow" => stack_overflow_case()?,
         "lockdep" => lockdep_case()?,
         "cpu-max" => cpu_max_case()?,
+        "pat" => pat_case()?,
         "input" => input_case()?,
         "virtio-blk" => virtio_blk_case()?,
         "nvme" => nvme_case()?,
@@ -1527,6 +1626,91 @@ fn qtest(args: &[String]) -> Result<(), String> {
         other => return Err(format!("unknown qtest case `{other}`")),
     }
     Ok(())
+}
+
+/// Cases exercised by `qtest --matrix`.
+///
+/// The five-minute synchronous `sysfuzz`, the five-minute soak, and the long
+/// SMP stress suite have dedicated single-case gates: repeating them six times
+/// would add most of an hour without testing a different accelerator path.
+/// Everything else must boot on every accelerator/CPU/SMP combination.
+const MATRIX_CASES: &[&str] = &[
+    "normal",
+    "panic",
+    "double-fault",
+    "ro-page",
+    "stack-overflow",
+    "lockdep",
+    "pat",
+    "input",
+    "virtio-blk",
+    "nvme",
+    "net-arp",
+    "net-stack",
+    "net-tcp",
+    "net-http",
+    "kaslr",
+    "negative",
+    "shutdown",
+    "cfs",
+    "shell",
+    "power-init",
+    "smp",
+    "smp-sched",
+    "trace",
+    "crash",
+    "bootprofile",
+];
+
+/// `qtest --matrix`: `{tcg:qemu64, tcg:max, kvm:host} x -smp {1,4}`.
+fn qtest_matrix() -> Result<(), String> {
+    QTEST_MATRIX_ACTIVE.store(true, Ordering::Relaxed);
+    let combinations = [
+        (Accel::Tcg, "qemu64"),
+        (Accel::Tcg, "max"),
+        (Accel::Kvm, "host"),
+    ];
+    let mut failures = Vec::new();
+    for smp in [1u32, 4] {
+        for (accel, cpu) in combinations {
+            if accel == Accel::Kvm && !kvm_usable() {
+                println!("kvm skipped: /dev/kvm is unavailable (smp {smp})");
+                continue;
+            }
+            println!(
+                "xtask: matrix accelerator={} cpu={cpu} smp={smp}",
+                accel.label()
+            );
+            if let Ok(mut guard) = QTEST_ACCEL.lock() {
+                *guard = Some(accel);
+            }
+            if let Ok(mut guard) = QTEST_CPU.lock() {
+                *guard = Some(cpu.to_string());
+            }
+            QTEST_SMP.store(smp, Ordering::Relaxed);
+            QTEST_SMP_GIVEN.store(true, Ordering::Relaxed);
+            for case in MATRIX_CASES {
+                if let Err(error) = run_case(case) {
+                    let line = format!(
+                        "accelerator={} cpu={cpu} smp={smp} case={case}: {error}",
+                        accel.label()
+                    );
+                    eprintln!("matrix failure: {line}");
+                    failures.push(line);
+                }
+            }
+        }
+    }
+    if failures.is_empty() {
+        println!("qtest matrix passed: accelerator/CPU/SMP combinations all green");
+        Ok(())
+    } else {
+        Err(format!(
+            "qtest matrix had {} failure(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        ))
+    }
 }
 
 /// The normal boot case: the Phase 2-5 markers, the PCI table, and exit 33.
@@ -1678,6 +1862,17 @@ fn cpu_max_case() -> Result<(), String> {
         ],
         33,
         Some("max"),
+    )
+}
+
+/// The PAT regression case: prove `IA32_PAT` holds only architectural memory
+/// types. The old value (0x...020406) raises #GP on KVM before this marker.
+fn pat_case() -> Result<(), String> {
+    run_qtest_case(
+        "pat",
+        &["qtest-pat"],
+        &["QTEST: pat ok value=0x100070406"],
+        65,
     )
 }
 
@@ -1853,13 +2048,18 @@ fn smp_sched_case() -> Result<(), String> {
     }
     let cpus = QTEST_SMP.load(Ordering::Relaxed);
     let smp_marker = format!("QTEST: smp ok cpus={cpus}");
+    let sched_marker = if cpus < 2 {
+        format!("QTEST: smp sched skipped cpus={cpus}")
+    } else {
+        "QTEST: smp sched ok".to_string()
+    };
     run_qtest_full(
         "smp-sched",
         &["qtest-smp-sched"],
         &[
             "QTEST: memory ok",
             &smp_marker,
-            "QTEST: smp sched ok",
+            &sched_marker,
             "QTEST: boot ok",
         ],
         33,
@@ -2045,7 +2245,19 @@ fn net_http_case() -> Result<(), String> {
 }
 
 fn net_http_case_inner() -> Result<(), String> {
-    step("qtest case 'net-http' (headless UEFI, TCG)");
+    let accel = QTEST_ACCEL
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .unwrap_or_else(default_accel);
+    let cpu = QTEST_CPU.lock().ok().and_then(|guard| guard.clone());
+    let cpu_label = cpu
+        .clone()
+        .unwrap_or_else(|| "qemu64 (QEMU default)".to_string());
+    step(&format!(
+        "qtest case 'net-http' (headless UEFI, {}, cpu {cpu_label})",
+        accel.label()
+    ));
     iso(&[])?;
 
     // The guest fetches http://10.0.2.2:8090/hello, which slirp forwards to
@@ -2071,9 +2283,9 @@ fn net_http_case_inner() -> Result<(), String> {
         bios: false,
         headless: true,
         gdb: false,
-        smp: 1,
-        kvm: false,
-        cpu: None,
+        smp: QTEST_SMP.load(Ordering::Relaxed),
+        accel,
+        cpu,
     };
     let mut cmd = qemu_command(&config, None)?;
     cmd.arg("-device")
@@ -2092,22 +2304,47 @@ fn net_http_case_inner() -> Result<(), String> {
         .map_err(|e| format!("spawn QEMU: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(240);
-    wait_for_marker(&log, "QTEST: chttpd ready", deadline, "net-http")?;
 
-    // Host side of the gate: request the page through the forwarded port.
-    let mut client = TcpStream::connect("127.0.0.1:8080")
-        .map_err(|e| format!("connect to guest chttpd: {e}"))?;
-    client
-        .write_all(b"GET / HTTP/1.1\r\nHost: centaur\r\nConnection: close\r\n\r\n")
-        .map_err(|e| format!("write request: {e}"))?;
+    // Wait until the guest has configured its interface, then poll the
+    // forwarded port. The guest keeps PID 1 alive briefly after its own
+    // nettest so a KVM-fast exit cannot close chttpd before this request.
+    wait_for_marker(&log, "QTEST: ifconfig ok", deadline, "net-http")?;
     let mut page = String::new();
-    client
-        .read_to_string(&mut page)
-        .map_err(|e| format!("read page: {e}"))?;
-    if !page.contains("CentaurOS") || !page.contains("Uptime") {
-        return Err(format!("chttpd page content mismatch:\n{page}"));
+    let mut fetched = false;
+    while Instant::now() < deadline {
+        match TcpStream::connect("127.0.0.1:8080") {
+            Ok(mut client) => {
+                let _ = client.set_read_timeout(Some(Duration::from_millis(500)));
+                if client
+                    .write_all(b"GET / HTTP/1.1\r\nHost: centaur\r\nConnection: close\r\n\r\n")
+                    .is_ok()
+                {
+                    let mut body = String::new();
+                    let _ = client.read_to_string(&mut body);
+                    if body.contains("CentaurOS") && body.contains("Uptime") {
+                        page = body;
+                        fetched = true;
+                        break;
+                    }
+                    page = body;
+                }
+            }
+            Err(error) => {
+                page = format!("connect to guest chttpd: {error}");
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if !fetched {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "chttpd page content mismatch after retries:\n{page}"
+        ));
     }
     println!("net-http: chttpd page {} bytes, content ok", page.len());
+
+    wait_for_marker(&log, "QTEST: chttpd ready", deadline, "net-http")?;
 
     let status = loop {
         match child.try_wait().map_err(|e| format!("wait QEMU: {e}"))? {
@@ -2138,7 +2375,11 @@ fn net_http_case_inner() -> Result<(), String> {
             "net-http: expected exit 33, got {status}\n{output}"
         ));
     }
-    println!("qtest case 'net-http' passed: chttpd + fetch + ping + ifconfig");
+    println!(
+        "qtest case 'net-http' passed: accelerator={} cpu={} chttpd + fetch + ping + ifconfig",
+        accel.label(),
+        cpu_label
+    );
     Ok(())
 }
 
@@ -2524,19 +2765,47 @@ fn run_qtest_full(
     inject: Option<(&str, &[u8])>,
     timeout_secs: u64,
 ) -> Result<(), String> {
-    step(&format!("qtest case '{name}' (headless UEFI, TCG)"));
     let boot_existing = QTEST_ISO.lock().ok().and_then(|guard| guard.clone());
     if boot_existing.is_none() {
-        iso(&feature_args(features))?;
+        let mut all_features = features.to_vec();
+        all_features.push("qtest-checkpoints");
+        iso(&feature_args(&all_features))?;
     }
+
+    let accel = QTEST_ACCEL
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .unwrap_or_else(default_accel);
+    let global_cpu = QTEST_CPU.lock().ok().and_then(|guard| guard.clone());
+    // Inside the matrix a case that explicitly needs a CPU model (SMEP/SMAP
+    // negative tests need `max`) keeps it; otherwise the matrix combination
+    // wins. On the command line an explicit `--cpu` always wins.
+    let selected_cpu = if QTEST_MATRIX_ACTIVE.load(Ordering::Relaxed) {
+        cpu.map(str::to_string).or(global_cpu)
+    } else {
+        global_cpu.or_else(|| cpu.map(str::to_string))
+    };
+    let cpu_label = selected_cpu
+        .clone()
+        .unwrap_or_else(|| "qemu64 (QEMU default)".to_string());
+    step(&format!(
+        "qtest case '{name}' (headless UEFI, {}, cpu {cpu_label})",
+        accel.label()
+    ));
+    println!(
+        "xtask: qtest '{name}' accelerator={} cpu={}",
+        accel.label(),
+        cpu_label
+    );
 
     let config = RunConfig {
         bios: false,
         headless: true,
         gdb: false,
         smp: QTEST_SMP.load(Ordering::Relaxed),
-        kvm: false,
-        cpu: cpu.map(str::to_string),
+        accel,
+        cpu: selected_cpu,
     };
     let monitor_socket = inject.map(|_| root().join(format!("target/qtest-{name}.mon")));
     if let Some(socket) = &monitor_socket {
@@ -2626,7 +2895,11 @@ fn run_qtest_full(
             "qtest case '{name}': expected QEMU exit code {expected_exit}, got {status}\n{output}"
         ));
     }
-    println!("qtest case '{name}' passed: markers seen, QEMU exited with code {expected_exit}");
+    println!(
+        "qtest case '{name}' passed: accelerator={} cpu={} markers seen, QEMU exited with code {expected_exit}",
+        accel.label(),
+        cpu_label,
+    );
     Ok(())
 }
 
@@ -2837,11 +3110,13 @@ fn create_disk(path: &Path, megabytes: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// `bench [--runs N] [--update-docs]` — boot benchmarks, aggregate, and emit
-/// JSON plus markdown.
+/// `bench [--runs N] [--update-docs] [--accel kvm|tcg] [--cpu MODEL]` — boot
+/// benchmarks, aggregate, and emit JSON plus markdown.
 fn bench(args: &[String]) -> Result<(), String> {
     let mut runs = 3usize;
     let mut update_docs = false;
+    let mut requested_accel: Option<Accel> = None;
+    let mut cpu: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -2854,34 +3129,101 @@ fn bench(args: &[String]) -> Result<(), String> {
                     .ok_or("--runs requires a positive number")?;
             }
             "--update-docs" => update_docs = true,
+            "--accel" => {
+                index += 1;
+                let value = args.get(index).ok_or("--accel requires kvm or tcg")?;
+                requested_accel = Some(
+                    Accel::parse(value)
+                        .ok_or_else(|| format!("unknown --accel value `{value}`"))?,
+                );
+            }
+            "--cpu" => {
+                index += 1;
+                cpu = Some(
+                    args.get(index)
+                        .ok_or("--cpu requires a model name")?
+                        .clone(),
+                );
+            }
             other => return Err(format!("unknown `bench` flag: {other}")),
         }
         index += 1;
     }
 
+    let accel = match requested_accel {
+        Some(Accel::Kvm) if !kvm_usable() => {
+            return Err(
+                "bench: KVM was requested but /dev/kvm is not usable; refusing to fall back to TCG"
+                    .to_string(),
+            );
+        }
+        Some(accel) => accel,
+        None => default_accel(),
+    };
+    if accel == Accel::Kvm && !kvm_usable() {
+        return Err(
+            "bench: KVM was selected but /dev/kvm is not usable; refusing to fall back to TCG"
+                .to_string(),
+        );
+    }
+    let kvm = accel == Accel::Kvm;
+    let cpu_label = cpu
+        .clone()
+        .unwrap_or_else(|| if kvm { "host" } else { "qemu64" }.to_string());
+    // Pin KVM benchmarks to the host CPU unless the caller chose a model.
+    let effective_cpu = if kvm {
+        Some(cpu.clone().unwrap_or_else(|| "host".to_string()))
+    } else {
+        cpu.clone()
+    };
+
     let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut host_boot_ms: Vec<f64> = Vec::new();
-    let mut kvm = Path::new("/dev/kvm").exists();
     if kvm {
         step("bench kvm probe");
-        let (_, output) = run_bench_vm("kvm-probe", &["qtest-bench"], &[], true, true)?;
+        let (_, output) = run_bench_vm(
+            "kvm-probe",
+            &["qtest-bench"],
+            &[],
+            true,
+            true,
+            effective_cpu.as_deref(),
+        )?;
         if !output.contains("BENCH: done") {
-            step("bench kvm probe failed; continuing on TCG");
-            kvm = false;
+            return Err(
+                "bench: KVM was requested but the probe did not reach `BENCH: done`; refusing to fall back to TCG"
+                    .to_string(),
+            );
         }
     }
+
+    println!("xtask: bench accelerator={} cpu={cpu_label}", accel.label());
 
     // Privileged measurements: demand-zero faults and the exact trace branch.
     for run in 0..runs {
         step(&format!("bench kernel run {}/{}", run + 1, runs));
-        let (_, output) = run_bench_vm(&format!("kernel-{run}"), &["qtest-bench"], &[], true, kvm)?;
+        let (_, output) = run_bench_vm(
+            &format!("kernel-{run}"),
+            &["qtest-bench"],
+            &[],
+            true,
+            kvm,
+            effective_cpu.as_deref(),
+        )?;
         collect_bench(&output, &mut samples);
     }
 
     // In-kernel TCP loopback (10 MiB, checksummed, no NIC).
     for run in 0..runs {
         step(&format!("bench tcp run {}/{}", run + 1, runs));
-        let (_, output) = run_bench_vm(&format!("tcp-{run}"), &["qtest-net-tcp"], &[], true, kvm)?;
+        let (_, output) = run_bench_vm(
+            &format!("tcp-{run}"),
+            &["qtest-net-tcp"],
+            &[],
+            true,
+            kvm,
+            effective_cpu.as_deref(),
+        )?;
         collect_bench(&output, &mut samples);
     }
 
@@ -2918,8 +3260,14 @@ fn bench(args: &[String]) -> Result<(), String> {
         BENCH_ISO.store(true, Ordering::Relaxed);
         for run in 0..runs {
             step(&format!("bench cfs-{device} run {}/{}", run + 1, runs));
-            let (elapsed, output) =
-                run_bench_vm(&format!("cfs-{device}-{run}"), &[], &extra, true, kvm)?;
+            let (elapsed, output) = run_bench_vm(
+                &format!("cfs-{device}-{run}"),
+                &[],
+                &extra,
+                true,
+                kvm,
+                effective_cpu.as_deref(),
+            )?;
             collect_bench_device(&output, device, &mut samples);
             host_boot_ms.push(elapsed.as_secs_f64() * 1_000.0);
         }
@@ -2952,6 +3300,7 @@ fn run_bench_vm(
     extra_args: &[String],
     debug_exit: bool,
     kvm: bool,
+    cpu: Option<&str>,
 ) -> Result<(Duration, String), String> {
     iso(&feature_args(features))?;
     let config = RunConfig {
@@ -2959,8 +3308,8 @@ fn run_bench_vm(
         headless: true,
         gdb: false,
         smp: 1,
-        kvm,
-        cpu: None,
+        accel: if kvm { Accel::Kvm } else { Accel::Tcg },
+        cpu: cpu.map(str::to_string),
     };
     let mut cmd = qemu_command(&config, None)?;
     if debug_exit {
@@ -4091,11 +4440,7 @@ fn qemu_command(config: &RunConfig, monitor: Option<&str>) -> Result<Command, St
     if let Some(cpu) = &config.cpu {
         cmd.arg("-cpu").arg(cpu);
     }
-    if config.kvm {
-        cmd.arg("-enable-kvm");
-    } else {
-        cmd.arg("-accel").arg("tcg");
-    }
+    cmd.arg("-accel").arg(config.accel.qemu_spec());
     if !config.bios {
         let (code, vars) = find_ovmf()?;
         let vars_copy = root().join(ISO_ROOT).join("OVMF_VARS.fd");

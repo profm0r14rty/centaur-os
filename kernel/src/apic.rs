@@ -106,9 +106,13 @@ pub fn init(acpi: &AcpiInfo) -> bool {
     disable_pic();
 
     if features::features().x2apic {
+        bootstep!(10, "x2apic-before");
         enable_x2apic();
+        bootstep!(11, "x2apic-after");
     } else {
+        bootstep!(10, "xapic-before");
         enable_xapic(acpi);
+        bootstep!(11, "xapic-after");
     }
 
     if MODE.load(Ordering::Acquire) == Mode::None as u8 {

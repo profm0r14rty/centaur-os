@@ -46,8 +46,11 @@ pub const HEAP_SIZE: u64 = 1 << 30;
 /// `IA32_PAT`: WB, WT, UC-, UC, WC, then reserved entries as UC.
 ///
 /// Entry values use the architectural memory-type encoding (0 = UC,
-/// 1 = WC, 2 = UC-, 3 = WB, 4 = WT, 6 = WB). Index 4 is write-combining.
-const PAT_VALUE: u64 = 0x0000_0001_0002_0406;
+/// 1 = WC, 4 = WT, 6 = WB, 7 = UC-). Index 4 is write-combining.
+///
+/// Every byte must name a supported memory type: writing a reserved value
+/// (for example 2) to `IA32_PAT` raises `#GP` on real CPUs and under KVM.
+const PAT_VALUE: u64 = 0x0000_0001_0007_0406;
 
 /// The kernel frame source: allocate from `mm::frame`, access through the HHDM.
 #[derive(Clone, Copy, Debug, Default)]
@@ -487,6 +490,16 @@ fn configure_pat() {
         info!(target: "paging", "PAT configured: WB/WT/UC-/UC/WC");
     }
 }
+
+/// Return the live `IA32_PAT` value for the regression gate.
+#[cfg(feature = "qtest-pat")]
+pub fn pat_value() -> u64 {
+    cpu::read_pat()
+}
+
+/// The `IA32_PAT` value the kernel programs.
+#[cfg(feature = "qtest-pat")]
+pub const PAT_EXPECTED: u64 = PAT_VALUE;
 
 fn map_kernel(
     table: &mut PageTable<KernelFrames>,

@@ -20,14 +20,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use centaur_cap::Rights;
 use centaur_input::{Event, EventQueue, Modifiers, RepeatState, ScancodeDecoder};
 use centaur_lock::IrqSpinLock;
 use centaur_log::{info, warn};
 
 use crate::kobject::KernelObject;
 use crate::sync::LazyLock;
-use crate::{apic, cpu, process, timer};
+use crate::{apic, cpu, timer};
 
 /// Interrupt vector used by the keyboard.
 pub const IRQ_VECTOR: u8 = 0x21;
@@ -322,26 +321,6 @@ pub fn on_tick() {
     if let Some(event) = state.repeat.poll(timer::ticks()) {
         state.queue.push(Event::Key(event));
     }
-}
-
-/// Grant an input handle to PID 1 (the init process).
-///
-/// Called once after the initial process is loaded. Failure is not fatal: a
-/// kernel with no user input consumer still decodes and queues events.
-pub fn grant_to_init() -> bool {
-    let process = process::find_process(1);
-    if process.is_null() {
-        return false;
-    }
-    // SAFETY: `find_process` returns a live process from the registry, and boot
-    // is single-threaded here (no other thread can mutate the handle table).
-    let handle = unsafe {
-        (*process)
-            .handles
-            .insert(KernelObject::Input(device()), Rights::READ | Rights::WAIT)
-    };
-    info!(target: "input", "input capability handle {:#x} granted to PID 1", handle.to_raw());
-    true
 }
 
 /// Drain up to `out.len()` events for a capability consumer.

@@ -163,8 +163,17 @@ pub fn self_test() -> bool {
             None => return false,
         }
     }
-    // Let every waiter queue itself.
-    sched::sleep_ms(20);
+    // Wait until every worker is actually queued in the futex bucket. A fixed
+    // sleep is not a synchronisation primitive: under KVM the main thread can
+    // sleep and wake again before the workers have run, which made the first
+    // wake miss an empty bucket. Polling the queue is exact and independent of
+    // timer accuracy.
+    let mut spins = 0u32;
+    while FUTEX.lock().waiter_count(TEST_KEY) < TEST_THREADS && spins < 20_000 {
+        sched::yield_now();
+        spins += 1;
+    }
+    passed &= FUTEX.lock().waiter_count(TEST_KEY) == TEST_THREADS;
     let first_wake = wake_key(TEST_KEY, 2);
     passed &= first_wake == 2;
 

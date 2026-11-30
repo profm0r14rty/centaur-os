@@ -1278,4 +1278,8 @@ fn run_nettest(root: u64, log: u64) {
             None => println!("QTEST: nettest FAILED spawn {}", args[0]),
         }
     }
+    // Give the host-side qtest a window to reach chttpd through QEMU's
+    // forwarded port. Without this, a KVM-fast guest can exit before the host
+    // request lands even though every guest-side network check passed.
+    sys::sleep_ns(2_000_000_000);
 }

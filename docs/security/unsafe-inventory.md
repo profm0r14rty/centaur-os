@@ -121,12 +121,14 @@ they are listed separately and included in the total.
 | `kernel::apic` | 5 | 5 | 0 | 0 | 0 | 5 |
 | `kernel::bench` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::block` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `kernel::bootmark` | 3 | 3 | 0 | 0 | 0 | 3 |
 | `kernel::cap` | 4 | 4 | 0 | 0 | 0 | 4 |
 | `kernel::channel` | 9 | 9 | 0 | 0 | 3 | 12 |
 | `kernel::console` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::cpu` | 35 | 35 | 0 | 0 | 2 | 37 |
 | `kernel::crash` | 5 | 5 | 0 | 0 | 0 | 5 |
 | `kernel::dma` | 2 | 2 | 0 | 0 | 0 | 2 |
+| `kernel::early_idt` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::extable` | 3 | 3 | 0 | 0 | 0 | 3 |
 | `kernel::fb` | 4 | 4 | 0 | 0 | 0 | 4 |
 | `kernel::features` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -135,7 +137,7 @@ they are listed separately and included in the total.
 | `kernel::gdt` | 4 | 4 | 0 | 0 | 0 | 4 |
 | `kernel::hoofprint` | 1 | 1 | 0 | 0 | 0 | 1 |
 | `kernel::idt` | 2 | 2 | 0 | 0 | 0 | 2 |
-| `kernel::input` | 1 | 1 | 0 | 0 | 0 | 1 |
+| `kernel::input` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::kobject` | 0 | 0 | 2 | 2 | 0 | 2 |
 | `kernel::lockdep` | 5 | 5 | 1 | 1 | 0 | 6 |
 | `kernel::log` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -165,7 +167,7 @@ they are listed separately and included in the total.
 | `kernel::signal` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::smp` | 5 | 5 | 0 | 0 | 1 | 6 |
 | `kernel::socket` | 3 | 3 | 0 | 0 | 0 | 3 |
-| `kernel::stackprot` | 2 | 2 | 0 | 0 | 0 | 2 |
+| `kernel::stackprot` | 2 | 2 | 0 | 0 | 1 | 3 |
 | `kernel::stress` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::sync` | 4 | 4 | 5 | 5 | 0 | 9 |
 | `kernel::syscall` | 33 | 33 | 0 | 0 | 0 | 33 |
@@ -220,4 +222,4 @@ they are listed separately and included in the total.
 | `tools::shell` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::trace_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::util` | 0 | 0 | 0 | 0 | 0 | 0 |
-| **total** | **455** | **455** | **37** | **37** | **45** | **537** |
+| **total** | **459** | **459** | **37** | **37** | **46** | **542** |

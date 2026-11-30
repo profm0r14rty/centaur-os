@@ -33,6 +33,9 @@ centaur-virtio = { path = "../crates/centaur-virtio" }
 limine = "0.6.5"
 
 [features]
+# Verify that IA32_PAT is programmed with only architectural memory types
+# (regression for the KVM #GP at the PAT write; expected exit 65).
+qtest-pat = []
 # Deliberately panic during boot so `cargo xtask qtest` can exercise the panic
 # path (expected QEMU exit code 35).
 qtest-panic = []
@@ -79,6 +82,8 @@ qtest-negative = []
 qtest-crash = []
 # Run the privileged microbenchmarks and exit (expected exit 61).
 qtest-bench = []
+# Emit allocation-free COM1 boot checkpoints for KVM/TCG bring-up debugging.
+qtest-checkpoints = []
 # Enable Hoofprint for the whole boot, print the top event counts, and exit
 # (expected exit 63).
 qtest-bootprofile = []

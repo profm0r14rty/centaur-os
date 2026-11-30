@@ -6,11 +6,12 @@ panic address can be resolved to `file:line` even without a debug build.
 ## Start QEMU paused
 
 ```sh
-cargo xtask run --gdb --no-kvm
+cargo xtask run --gdb --accel tcg
 ```
 
 `--gdb` adds `-s -S`: the stub listens on `localhost:1234` and the CPU waits
-for `continue`. The ISO is rebuilt first.
+for `continue`. The ISO is rebuilt first. KVM works too (`--accel kvm --cpu
+host`); use hardware breakpoints in both modes.
 
 ## Attach
 
