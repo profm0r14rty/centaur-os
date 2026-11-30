@@ -39,6 +39,14 @@ const DEFAULT_TTL: u8 = 64;
 /// Ping payload.
 const PING_PAYLOAD: &[u8] = b"centaur-ping";
 
+/// Name resolved by the hermetic `net-stack` gate. The `.test` TLD is
+/// reserved by RFC 6761, so it can never collide with a real internet name.
+#[cfg(feature = "qtest-net-stack")]
+const TEST_DNS_NAME: &str = "centaur.test";
+/// Port of the host-side test DNS server started by `xtask`.
+#[cfg(feature = "qtest-net-stack")]
+const TEST_DNS_PORT: u16 = 5353;
+
 /// Interface configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct Interface {
@@ -97,6 +105,10 @@ struct Stack {
     pending_udp: Option<PendingUdp>,
     pending_echo: Option<PendingEcho>,
     dhcp_inbox: Option<Vec<u8>>,
+    /// Test override for the resolver endpoint. `None` means "use the DNS
+    /// server learned over DHCP on the standard port", which is the production
+    /// behaviour.
+    resolver: Option<(Ipv4Addr, u16)>,
     next_dns_id: u16,
     next_identification: u16,
     fragments_dropped: u64,
@@ -109,6 +121,7 @@ static STACK: Mutex<Stack> = Mutex::new(Stack {
     pending_udp: None,
     pending_echo: None,
     dhcp_inbox: None,
+    resolver: None,
     next_dns_id: 0x4000,
     next_identification: 1,
     fragments_dropped: 0,
@@ -683,14 +696,25 @@ fn dhcp_destination(message: &[u8], client: &DhcpClient) -> Ipv4Addr {
     }
 }
 
-/// Resolve a name through the DHCP-provided DNS server.
+/// Override the DNS endpoint used by [`resolve_name`].
+///
+/// Production code never calls this: the DHCP-provided server on port 53 stays
+/// the default. The hermetic `net-stack` test points the resolver at the
+/// host-side test DNS server (reachable as `10.0.2.2:5353` under QEMU user
+/// networking) so no test depends on a real upstream resolver.
+pub fn set_resolver(server: Ipv4Addr, port: u16) {
+    STACK.lock().resolver = Some((server, port));
+}
+
+/// Resolve a name through the configured DNS server.
 pub fn resolve_name(name: &str, timeout_ms: u64) -> Option<Ipv4Addr> {
     let now = now_us();
     if let Some(address) = STACK.lock().dns_cache.lookup(name, now) {
         return Some(address);
     }
     let interface = interface()?;
-    if interface.dns.is_unspecified() {
+    let (server, port) = STACK.lock().resolver.unwrap_or((interface.dns, dns::PORT));
+    if server.is_unspecified() {
         return None;
     }
     let id = {
@@ -703,9 +727,9 @@ pub fn resolve_name(name: &str, timeout_ms: u64) -> Option<Ipv4Addr> {
     let length = dns::build_query(&mut query, id, name).ok()?;
     let source_port = 40_000u16.wrapping_add(id & 0x3FF);
     let reply = udp_exchange(
-        interface.dns,
+        server,
         source_port,
-        dns::PORT,
+        port,
         &query[..length],
         timeout_ms,
         None,
@@ -808,11 +832,19 @@ pub fn run_stack_qtest() {
         Ipv4Addr::QEMU_GATEWAY,
         rtt
     );
-    let name = "example.com";
+    // Hermetic resolver: the host-side test DNS server is bound to loopback
+    // and reached through the QEMU user-net host alias, so this test never
+    // queries the real DHCP server or the internet.
+    set_resolver(Ipv4Addr::QEMU_GATEWAY, TEST_DNS_PORT);
+    let name = TEST_DNS_NAME;
     let Some(address) = resolve_name(name, 8_000) else {
         crate::kprintln!("QTEST: net stack FAILED dns");
         crate::cpu::halt_loop();
     };
+    if address != Ipv4Addr::new([192, 0, 2, 10]) {
+        crate::kprintln!("QTEST: net stack FAILED dns answer {}", address);
+        crate::cpu::halt_loop();
+    }
     crate::kprintln!("QTEST: dns ok name={} ip={}", name, address);
     let stats = statistics();
     crate::kprintln!(

@@ -172,13 +172,21 @@ fn threads_test() -> bool {
 const FAIR_THREADS: usize = 8;
 static FAIR_COUNTS: [AtomicU64; FAIR_THREADS] = [const { AtomicU64::new(0) }; FAIR_THREADS];
 static FAIR_SLOT: AtomicU64 = AtomicU64::new(0);
+static FAIR_READY: AtomicU64 = AtomicU64::new(0);
+static FAIR_GO: AtomicBool = AtomicBool::new(false);
 static FAIR_STOP: AtomicBool = AtomicBool::new(false);
 static FAIR_DONE: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn fairness_worker() -> ! {
     let slot = FAIR_SLOT.fetch_add(1, Ordering::AcqRel) as usize;
+    // Wait until the driver has spawned every worker before counting, so a
+    // worker that was spawned a millisecond earlier cannot get a head start.
+    FAIR_READY.fetch_add(1, Ordering::Release);
+    while !FAIR_GO.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
     if slot < FAIR_THREADS {
-        while !FAIR_STOP.load(Ordering::Relaxed) {
+        while !FAIR_STOP.load(Ordering::Acquire) {
             FAIR_COUNTS[slot].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -192,6 +200,8 @@ fn fairness_test() -> bool {
         counter.store(0, Ordering::Release);
     }
     FAIR_SLOT.store(0, Ordering::Release);
+    FAIR_READY.store(0, Ordering::Release);
+    FAIR_GO.store(false, Ordering::Release);
     FAIR_STOP.store(false, Ordering::Release);
     FAIR_DONE.store(0, Ordering::Release);
 
@@ -200,6 +210,8 @@ fn fairness_test() -> bool {
             return false;
         }
     }
+    wait_until(&FAIR_READY, FAIR_THREADS as u64);
+    FAIR_GO.store(true, Ordering::Release);
     sched::sleep_ms(150);
     FAIR_STOP.store(true, Ordering::Release);
     wait_until(&FAIR_DONE, FAIR_THREADS as u64);

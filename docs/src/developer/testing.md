@@ -28,6 +28,53 @@ cargo audit
 `cargo xtask qtest` builds the real ISO, boots it headless under QEMU with
 `isa-debug-exit`, and checks both serial markers and the QEMU exit code.
 
+### Hermetic network tests
+
+No qtest case needs the internet. `net-stack` starts a small UDP DNS server in
+`xtask`, bound to `127.0.0.1:5353`, with a fixed zone of `.test` names (RFC
+6761). QEMU user networking maps the guest address `10.0.2.2` to host loopback,
+so the test resolver is pointed at `10.0.2.2:5353` and answers from the fixed
+zone. The DHCP-provided server on port 53 remains the production default;
+`kernel::net::set_resolver` exists only as the test override. The harness also
+asserts that the guest actually queried the local server, so a fallback to a
+real resolver is a failure rather than a silent pass.
+
+The `net-http` and `fetch` cases keep using host-side TCP servers on loopback
+(`8090` for the fetch test server and `8080` forwarded to the guest `chttpd`).
+
+Verify the hermetic property by removing the network namespace's connectivity:
+
+```sh
+unshare -rn -- sh -c 'ip link set lo up; cargo xtask qtest --case net-stack --accel tcg'
+```
+
+Only loopback exists in that namespace, so a test that touched the internet
+would fail.
+
+### Repeating a case (flake hunting)
+
+```sh
+cargo xtask qtest --case normal --repeat 50 --accel tcg --smp 1
+cargo xtask qtest --case all    --repeat 5  --accel kvm --smp 4
+```
+
+`--repeat N` runs the selected case (or every default case for `all`) N times,
+keeps going after a failure, prints a per-case pass table, and exits non-zero
+if any iteration failed. For a single case the first iteration builds the ISO
+and the rest reuse it (`target/qtest-repeat-<case>.iso`), so the host is not
+busy compiling while the next guest boots; that host load was itself enough to
+perturb the timer self-test. On a failure the harness saves, under
+`target/qtest-failures/<case>-<timestamp>/`:
+
+- `serial.log` (every matching serial log, including multi-boot cases),
+- `hoofprint.txt` (the Hoofprint / flight-recorder lines from that log),
+- `qemu-command.txt` (the exact QEMU invocation), and
+- `failure.txt` (case, iteration, accelerator, CPU, SMP, and the error).
+
+Every `qtest` invocation also writes `target/qtest-report.json` (machine
+readable) and `target/qtest-report.xml` (JUnit, for CI). CI uploads both plus
+any failure directories.
+
 ### Accelerator, CPU model, and SMP
 
 `run` and `qtest` choose **KVM** when `/dev/kvm` is usable and fall back to
@@ -85,29 +132,37 @@ cargo xtask qtest --case crash
 cargo xtask qtest --case sysfuzz
 ```
 
-| Case | What it proves |
-| --- | --- |
-| `normal` | boot, memory, scheduler, processes, capabilities, IPC, userland |
-| `panic` | panic diagnostics and backtrace |
-| `double-fault` | IST `#DF` path |
-| `ro-page` | write to a read-only page faults with error `0x3` |
-| `stack-overflow` | guarded kernel stack overflows into the guard page |
-| `lockdep` | lock-order inversion is detected |
-| `input` | PS/2 keys arrive through the input capability |
-| `virtio-blk`, `nvme` | block drivers read, write, and flush |
-| `net-arp`, `net-stack`, `net-tcp`, `net-http` | the network stack |
-| `kaslr` | the kernel base changes between boots |
-| `negative` | SMEP, SMAP, W^X, and ring-3 boundaries fault |
-| `sysfuzz` | five minutes of random hostile syscalls |
-| `shutdown` | ACPI power-off |
-| `cfs` | CentaurFS persistence and snapshot rollback across two boots |
-| `shell` | the shell and core utilities |
-| `power-init` | PID 1 powers the machine off |
-| `smp`, `smp-sched` | AP bring-up and cross-CPU scheduling |
-| `stress`, `soak` | allocator and scheduler stress |
-| `trace` | Hoofprint records and Chrome JSON schema |
-| `crash` | panic, reboot, read the crash record |
-| `bootprofile` | boot-time Hoofprint event profile |
+| Case | QEMU exit | What it proves |
+| --- | --- | --- |
+| `normal` | 33 | boot, memory, scheduler, processes, capabilities, IPC, userland |
+| `panic` | 35 | panic diagnostics and backtrace |
+| `double-fault` | 37 | IST `#DF` path |
+| `ro-page` | 39 | write to a read-only page faults with error `0x3` |
+| `stack-overflow` | 41 | guarded kernel stack overflows into the guard page |
+| `lockdep` | 43 | lock-order inversion is detected |
+| `input` | 45 | PS/2 keys arrive through the input capability |
+| `virtio-blk` | 47 | virtio-blk read, write, and flush |
+| `nvme` | 49 | NVMe read, write, and flush |
+| `net-arp` | 51 | virtio-net and ARP resolve the QEMU gateway |
+| `net-stack` | 53 | DHCP, ping, and DNS against the hermetic host resolver |
+| `net-tcp` | 55 | 10 MiB in-kernel TCP loopback with checksums |
+| `net-http` | 33 | guest `chttpd`, host-forwarded fetch, ping, and ifconfig |
+| `kaslr` | 57 | the kernel base changes between two boots |
+| `negative` | 59 | SMEP, SMAP, W^X, and ring-3 boundaries fault |
+| `sysfuzz` | 33 | five minutes of random hostile syscalls |
+| `shutdown` | 0 | ACPI power-off |
+| `cfs` | 33 | CentaurFS persistence and snapshot rollback across two boots |
+| `shell` | 33 | the shell and core utilities |
+| `power-init` | 0 | PID 1 powers the machine off |
+| `smp` | 33 | every requested CPU comes online |
+| `smp-sched` | 33 | per-CPU queues, affinity, IPIs, and TLB shootdown |
+| `stress` | 33 | thread/allocator/IPC stress |
+| `soak` | 33 | five minutes of repeated stress rounds |
+| `trace` | 33 | Hoofprint records and Chrome JSON schema |
+| `crash` | 35 then 33 | panic record, reboot, and crashlog after restart |
+| `bootprofile` | 63 | boot-time Hoofprint event profile |
+| `cpu-max` | 33 | normal boot on `-cpu max` (SMEP/SMAP present) |
+| `pat` | 65 | IA32_PAT programming and readback |
 
 The negative cases are the important ones for a capability system: they prove
 that a process cannot read kernel memory, write read-only data, execute a heap
@@ -145,12 +200,26 @@ from different accelerators (KVM versus TCG) or different host CPUs.
 
 ## CI jobs
 
-- **CI** — the check gate, the full `qtest` matrix, Miri, `cargo deny`/`audit`,
-  and benchmark artifacts on `main`.
-- **Docs** — generated syscall reference, mdBook, link check, typos, rustdoc,
-  and the Pages deployment.
-- **Fuzz** — weekly fuzzing with a committed seed corpus.
-- **Release** — on a `v*` tag: build the versioned ISO, test it, and publish it.
+Every workflow build/test step is an `xtask` command, so the same command runs
+locally and on GitHub:
+
+| Command | CI job |
+| --- | --- |
+| `cargo xtask ci-check` | fmt, clippy, host tests, loom, unsafe audit, brand, kernel build, syscall docs |
+| `cargo xtask ci-qtest` | the default boot-test suite (TCG on GitHub runners) |
+| `cargo xtask ci-miri` | Miri over every host-testable crate |
+| `cargo xtask ci-supply-chain` | `cargo deny check` and `cargo audit` |
+| `cargo xtask ci-docs` | syscall reference, typos, mdBook, rustdoc, link check |
+| `cargo xtask ci-fuzz-smoke --seconds 300` | weekly fuzzing, one budget for every target |
+| `cargo xtask ci-bench` | benchmark trend data |
+| `cargo xtask ci-release-dry-run X.Y.Z` | build and boot-test the release ISO, publish nothing |
+
+- **CI** — `ci-check`, `ci-qtest`, `ci-miri`, `ci-supply-chain`, and
+  `ci-bench` (benchmarks on `main` only), and uploads the qtest JSON/JUnit.
+- **Docs** — `ci-docs`, then the Pages deployment.
+- **Fuzz** — weekly `ci-fuzz-smoke` with a committed seed corpus.
+- **Release** — on a `v*` tag: build, test, and publish. A manual run has a
+  `dry_run` input (default true) that runs `ci-release-dry-run` instead.
 
 ## A practical loop
 

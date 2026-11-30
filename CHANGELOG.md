@@ -39,6 +39,31 @@ documentation/branding/release work.
 - `cargo xtask bench` accepts `--accel`/`--cpu` and fails loudly instead of
   silently falling back to TCG when KVM was requested but the probe failed.
 
+### Deterministic tests and CI (Phase R2)
+
+- The `net-stack` qtest is hermetic: `xtask` runs a UDP DNS server on
+  `127.0.0.1:5353` with a fixed RFC 6761 `.test` zone, and the guest resolver
+  is pointed at `10.0.2.2:5353` through a test-only override. The DHCP server
+  on port 53 stays the production default, and the gate passes inside
+  `unshare -rn` with no external network.
+- `cargo xtask qtest --repeat N` runs a case (or every case) N times, prints a
+  per-case pass table, and records the run in `target/qtest-report.json` and
+  JUnit XML. A single case is built once and the image reused for the remaining
+  iterations. Failures archive the serial log, Hoofprint lines, and the exact
+  QEMU command line under `target/qtest-failures/`.
+- Flake fixes from the repeat runs: TLB shootdowns now retransmit a maskable
+  IPI instead of waiting on a single possibly-lost NMI; the fairness workers
+  wait for a common start barrier so the measurement window is identical for
+  all of them; and the timer self-test samples 500 ms instead of 100 ms to
+  average out host vCPU preemption without changing its 50% pass ratio.
+- Every workflow build/test step is now an `xtask` command: `ci-check`,
+  `ci-qtest`, `ci-miri`, `ci-supply-chain`, `ci-docs`, `ci-fuzz-smoke`,
+  `ci-bench`, and `ci-release-dry-run`.
+- Workflows pin third-party actions by commit SHA, use least-privilege
+  permissions and concurrency cancellation, and cache cargo and Limine.
+  `release.yml` gains a manual `dry_run` input that builds and boots the ISO
+  without publishing.
+
 ### Documentation and release (Phase 14)
 
 - A complete mdBook: quickstart, architecture overview, a boot walkthrough

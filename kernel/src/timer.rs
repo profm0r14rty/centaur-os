@@ -28,9 +28,16 @@ pub const DEFAULT_TICK_HZ: u32 = 1000;
 /// Calibration interval in nanoseconds.
 const CALIBRATION_NS: u64 = 10_000_000;
 /// Interval proven by the gate.
-pub const SELF_TEST_NS: u64 = 100_000_000;
-/// Minimum number of ticks expected in [`SELF_TEST_NS`] (allowing TCG jitter).
-const SELF_TEST_MIN_TICKS: u64 = 50;
+///
+/// The sample window is deliberately longer than a scheduling quantum: a
+/// hypervisor can deschedule a vCPU for tens of milliseconds, coalescing
+/// periodic LAPIC interrupts and making a 100 ms sample look like a slow
+/// timer. A 500 ms window averages over that jitter; the accepted ratio is
+/// unchanged.
+pub const SELF_TEST_NS: u64 = 500_000_000;
+/// Minimum number of ticks expected in [`SELF_TEST_NS`] (50%, covering TCG
+/// jitter and a single host-scheduler preemption).
+const SELF_TEST_MIN_TICKS: u64 = 250;
 
 /// HPET register offsets.
 const HPET_GCAP: u64 = 0x00;

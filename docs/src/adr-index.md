@@ -36,6 +36,7 @@ they change; a later ADR supersedes an earlier one.
 | 0028 | [Hoofprint fixed-record overwrite rings](./../adr/0028-hoofprint-fixed-record-rings.md) | accepted |
 | 0029 | [Crash record in a reserved device tail](./../adr/0029-crash-record-tail.md) | accepted |
 | 0030 | [Benchmark methodology and statistical reporting](./../adr/0030-benchmark-methodology.md) | accepted |
+| 0031 | [Hermetic network tests and repeatable flake evidence](./../adr/0031-hermetic-network-tests.md) | accepted |
 
 ## Adding an ADR
 

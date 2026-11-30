@@ -64,12 +64,24 @@ pub fn flush_all() {
     }
 
     let start = cpu::rdtsc();
+    let mut last_retry = start;
     for cpu_index in 0..MAX_CPUS as u32 {
         if targets & (1 << cpu_index) == 0 {
             continue;
         }
         while SEEN[cpu_index as usize].load(Ordering::Acquire) < epoch {
-            if cpu::rdtsc().wrapping_sub(start) > 5_000_000_000 {
+            let now = cpu::rdtsc();
+            // A single NMI can be lost (QEMU TCG in particular can drop one
+            // aimed at a halted vCPU). Re-send the NMI and also a maskable
+            // IPI, which a halted CPU with IF=1 will take, until the target
+            // acknowledges. This is acknowledgement retransmission, not a
+            // retry of the operation: the flush is idempotent and the epoch
+            // makes a duplicate harmless.
+            if now.wrapping_sub(last_retry) > RETRY_CYCLES {
+                retransmit(cpu_index, epoch);
+                last_retry = now;
+            }
+            if now.wrapping_sub(start) > 5_000_000_000 {
                 // Correctness first: never free the caller's frame on a stale
                 // acknowledgement. A normal build warns; the SMP qtest build
                 // makes the failure loud.
@@ -89,6 +101,24 @@ pub fn flush_all() {
             core::hint::spin_loop();
         }
     }
+}
+
+/// Cycles between shootdown retransmissions (roughly a millisecond).
+const RETRY_CYCLES: u64 = 10_000_000;
+
+/// Re-send the shootdown to one target.
+fn retransmit(cpu_index: u32, epoch: u64) {
+    let Some(apic_id) = smp::apic_id_of(cpu_index) else {
+        // The target went offline; its translations are irrelevant and the
+        // caller only needs the epoch to be visible to future CPUs.
+        SEEN[cpu_index as usize].store(epoch, Ordering::Release);
+        return;
+    };
+    // A maskable IPI is the safe retransmission: an idle CPU has interrupts
+    // enabled, and a CPU inside a critical section takes it as soon as it
+    // re-enables them. Re-sending the NMI as well would nest NMIs on a CPU
+    // that is already handling the first one.
+    let _ = apic::send_ipi(apic_id, smp::IPI_TLB);
 }
 
 /// Handle an `IPI_TLB` on the target CPU.

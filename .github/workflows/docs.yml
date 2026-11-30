@@ -8,54 +8,43 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages-${{ github.ref }}
+  group: docs-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     env:
       # Broken intra-doc links and missing documentation are errors, not
       # warnings. The crates also deny(missing_docs) themselves.
       RUSTDOCFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: nightly-2026-11-26
           components: rust-src, llvm-tools-preview
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          shared-key: centaur-ci
       - name: Install mdBook, mdbook-mermaid, and typos
         run: |
           cargo install mdbook --version 0.4.40 --locked
           cargo install mdbook-mermaid --version 0.17.1 --locked
           cargo install typos-cli --version 1.52.2 --locked
-
-      - name: Check the generated syscall reference
-        run: cargo xtask gen-syscall-docs --check
-
-      - name: Spell check
-        run: typos
-
-      - name: Build the book and rustdoc
-        run: cargo xtask docs
-
-      - name: Link check
-        run: cargo xtask linkcheck
-
-      - uses: actions/configure-pages@v5
-
+      # One command for the whole docs job: syscall reference, spelling,
+      # the book, rustdoc, and the link check.
+      - name: Build docs
+        run: cargo xtask ci-docs
+      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: docs/book
 
@@ -63,10 +52,13 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

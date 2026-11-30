@@ -10,12 +10,12 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Name of the custom target JSON, relative to the workspace root.
@@ -97,6 +97,10 @@ static QTEST_ACCEL: Mutex<Option<Accel>> = Mutex::new(None);
 static QTEST_CPU: Mutex<Option<String>> = Mutex::new(None);
 /// Whether the multi-combination matrix is running.
 static QTEST_MATRIX_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Effective accelerator/CPU/SMP of the most recent QEMU boot, for reports.
+static QTEST_LAST_CONTEXT: Mutex<Option<(String, String, u32)>> = Mutex::new(None);
+/// Every qtest run in this process, used for the JSON/JUnit reports.
+static CASE_RECORDS: Mutex<Vec<CaseRecord>> = Mutex::new(Vec::new());
 
 /// The ISO QEMU should boot: `--iso`/`--output`, or the default path.
 fn current_iso() -> PathBuf {
@@ -293,6 +297,14 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("clippy") => clippy(),
         Some("test") => test(),
         Some("check") => check(),
+        Some("ci-check") => ci_check(),
+        Some("ci-qtest") => ci_qtest(),
+        Some("ci-miri") => ci_miri(),
+        Some("ci-supply-chain") => ci_supply_chain(),
+        Some("ci-docs") => ci_docs(),
+        Some("ci-fuzz-smoke") => ci_fuzz_smoke(&args[1..]),
+        Some("ci-bench") => ci_bench(&args[1..]),
+        Some("ci-release-dry-run") => ci_release_dry_run(&args[1..]),
         Some("iso") => iso(&args[1..]),
         Some("run") => run_qemu(&args[1..]),
         Some("qtest") => qtest(&args[1..]),
@@ -310,7 +322,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("release") => release(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|fmt|clippy|test|check|iso|run|qtest|loom|disk|mkdisk|bench|symbolize|gen-syscall-docs|docs|linkcheck|brand-check|release>"
+                "usage: cargo xtask <build|fmt|clippy|test|check|ci-check|ci-qtest|ci-miri|ci-supply-chain|ci-docs|ci-fuzz-smoke|ci-bench|ci-release-dry-run|iso|run|qtest|loom|disk|mkdisk|bench|symbolize|gen-syscall-docs|docs|linkcheck|brand-check|release>"
             );
             Err("unknown or missing subcommand".to_string())
         }
@@ -362,6 +374,16 @@ fn fmt() -> Result<(), String> {
 fn clippy() -> Result<(), String> {
     step("clippy (host)");
     cargo(&["clippy", "--all-targets", "--", "-D", "warnings"])?;
+    step("clippy (xtask)");
+    cargo(&[
+        "clippy",
+        "-p",
+        "xtask",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
     step("clippy (kernel)");
     kernel("clippy", &["--", "-D", "warnings"], &[])
 }
@@ -378,6 +400,16 @@ fn check() -> Result<(), String> {
     cargo(&["fmt", "--all", "--", "--check"])?;
     step("clippy (host)");
     cargo(&["clippy", "--all-targets", "--", "-D", "warnings"])?;
+    step("clippy (xtask)");
+    cargo(&[
+        "clippy",
+        "-p",
+        "xtask",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
     step("clippy (kernel)");
     kernel("clippy", &["--", "-D", "warnings"], &[])?;
     step("clippy (kernel, lockdep)");
@@ -390,6 +422,178 @@ fn check() -> Result<(), String> {
     step("build (kernel)");
     kernel("build", &[], &[])?;
     Ok(())
+}
+
+/// `ci-check` — the local equivalent of the CI correctness job.
+fn ci_check() -> Result<(), String> {
+    check()?;
+    step("syscall docs check");
+    gen_syscall_docs(&["--check".to_string()])
+}
+
+/// `ci-qtest` — boot every default qtest case, exactly as CI does.
+fn ci_qtest() -> Result<(), String> {
+    qtest(&["--case".to_string(), "all".to_string()])
+}
+
+/// `ci-miri` — run Miri over every host-testable crate.
+fn ci_miri() -> Result<(), String> {
+    const CRATES: &[&str] = &[
+        "centaur-abi",
+        "centaur-acpi",
+        "centaur-alloc",
+        "centaur-async",
+        "centaur-block",
+        "centaur-cap",
+        "centaur-cpu",
+        "centaur-elf",
+        "centaur-font",
+        "centaur-fs",
+        "centaur-input",
+        "centaur-ipc",
+        "centaur-log",
+        "centaur-manifest",
+        "centaur-mm",
+        "centaur-net",
+        "centaur-nvme",
+        "centaur-pci",
+        "centaur-rand",
+        "centaur-ring",
+        "centaur-sched",
+        "centaur-sec",
+        "centaur-shell-core",
+        "centaur-term",
+        "centaur-time",
+        "centaur-trace",
+    ];
+    for krate in CRATES {
+        step(&format!("miri: {krate}"));
+        let status = Command::new("cargo")
+            .args(["miri", "test", "-p", krate])
+            .current_dir(root())
+            // The async test reactor uses a mock integer address; the
+            // production crates use real provenance.
+            .env("MIRIFLAGS", "-Zmiri-disable-isolation")
+            .env("PROPTEST_CASES", "32")
+            .status()
+            .map_err(|e| format!("run miri for {krate}: {e}"))?;
+        if !status.success() {
+            return Err(format!("miri failed for {krate}: {status}"));
+        }
+    }
+    Ok(())
+}
+
+/// `ci-supply-chain` — dependency policy and advisory audit.
+fn ci_supply_chain() -> Result<(), String> {
+    step("cargo deny");
+    cargo(&["deny", "check"])?;
+    step("cargo audit");
+    cargo(&["audit"])
+}
+
+/// `ci-docs` — syscall reference, spelling, book, rustdoc, and link check.
+fn ci_docs() -> Result<(), String> {
+    step("syscall docs check");
+    gen_syscall_docs(&["--check".to_string()])?;
+    step("typos");
+    run("typos", &[])?;
+    docs(&[])?;
+    linkcheck()
+}
+
+/// `ci-fuzz-smoke [--seconds N]` — short fuzz run for every target.
+fn ci_fuzz_smoke(args: &[String]) -> Result<(), String> {
+    let mut seconds = 30u64;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--seconds" {
+            seconds = args
+                .get(index + 1)
+                .and_then(|value| value.parse().ok())
+                .filter(|value: &u64| *value > 0)
+                .ok_or("--seconds requires a positive integer")?;
+            index += 1;
+        }
+        index += 1;
+    }
+    const TARGETS: &[&str] = &[
+        "elf_parse",
+        "manifest_parse",
+        "cfs_mount",
+        "net_parse",
+        "tcp_segment",
+        "shell_parse",
+        "ring_sqe",
+    ];
+    let fuzz = root().join("fuzz");
+    for target in TARGETS {
+        step(&format!("fuzz smoke: {target} ({seconds}s)"));
+        let status = Command::new("cargo")
+            .args([
+                "fuzz",
+                "run",
+                target,
+                "--",
+                &format!("-max_total_time={seconds}"),
+                "-rss_limit_mb=2048",
+                "-print_final_stats=1",
+            ])
+            .current_dir(&fuzz)
+            .status()
+            .map_err(|e| format!("run fuzz target {target}: {e}"))?;
+        if !status.success() {
+            return Err(format!("fuzz target {target} failed: {status}"));
+        }
+    }
+    Ok(())
+}
+
+/// `ci-bench [--runs N]` — the benchmark suite used by the CI trend job.
+fn ci_bench(args: &[String]) -> Result<(), String> {
+    let mut bench_args = vec!["--runs".to_string(), "1".to_string()];
+    bench_args.extend_from_slice(args);
+    bench(&bench_args)
+}
+
+/// `ci-release-dry-run [version]` — build and boot-test the release ISO
+/// without publishing it.
+fn ci_release_dry_run(args: &[String]) -> Result<(), String> {
+    let requested = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .cloned()
+        .or_else(|| env::var("CENTAUR_VERSION").ok())
+        .filter(|version| version != "0.0.0");
+    let version = match requested {
+        Some(version) => version,
+        // A manual dry run with no explicit version uses the newest released
+        // CHANGELOG section, so the release-notes step has real input.
+        None => latest_changelog_version()
+            .ok_or("ci-release-dry-run: no version given and CHANGELOG has no X.Y.Z section")?,
+    };
+    release(&[version, "--dry-run".to_string(), "--no-clean".to_string()])
+}
+
+/// The newest `## [X.Y.Z]` version in `CHANGELOG.md`.
+fn latest_changelog_version() -> Option<String> {
+    let text = fs::read_to_string(root().join("CHANGELOG.md")).ok()?;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("## [") else {
+            continue;
+        };
+        let Some(version) = rest.split(']').next() else {
+            continue;
+        };
+        if version.split('.').count() == 3
+            && version
+                .split('.')
+                .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+        {
+            return Some(version.to_string());
+        }
+    }
+    None
 }
 
 /// What `brand-check` verifies about one file in `assets/brand/`.
@@ -1512,6 +1716,7 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
 fn qtest(args: &[String]) -> Result<(), String> {
     let mut index = 0;
     let mut matrix = false;
+    let mut repeat = 1usize;
     while index < args.len() {
         match args[index].as_str() {
             "--smp" => {
@@ -1553,79 +1758,532 @@ fn qtest(args: &[String]) -> Result<(), String> {
                 }
                 index += 1;
             }
+            "--repeat" => {
+                repeat = args
+                    .get(index + 1)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|count: &usize| *count > 0)
+                    .ok_or("--repeat requires a positive integer")?;
+                index += 1;
+            }
             "--matrix" => matrix = true,
             _ => {}
         }
         index += 1;
     }
-    if matrix {
-        return qtest_matrix();
+    let outcome = if matrix {
+        qtest_matrix()
+    } else {
+        let case = parse_case(args)?;
+        run_cases(&case, repeat)
+    };
+    let report = write_qtest_reports();
+    match (outcome, report) {
+        (Err(outcome), Err(report)) => Err(format!("{outcome}\n{report}")),
+        (Err(outcome), Ok(())) => Err(outcome),
+        (Ok(()), Err(report)) => Err(report),
+        (Ok(()), Ok(())) => Ok(()),
     }
-    let case = parse_case(args)?;
-    run_case(&case)
+}
+
+/// Run one case (or the default `all` set) `repeat` times.
+///
+/// Failures do not abort the sweep: a flake hunt needs every iteration to run
+/// so the harness can report a rate. The command still fails at the end if any
+/// iteration failed.
+fn run_cases(case: &str, repeat: usize) -> Result<(), String> {
+    let names: Vec<&str> = if case == "all" {
+        DEFAULT_CASES.to_vec()
+    } else {
+        vec![case]
+    };
+    let mut failures = Vec::new();
+    let mut record = |name: &str, iteration: usize, result: Result<(), String>| {
+        if let Err(error) = result {
+            let line = format!("case={name} iteration={iteration}: {error}");
+            eprintln!("qtest failure: {line}");
+            failures.push(line);
+        }
+    };
+
+    if names.len() == 1 && repeat > 1 {
+        // Build the case once and reuse the image. Rebuilding between
+        // iterations makes the host busy (cargo, xorriso, limine) while the
+        // next guest boots, which perturbs timing-sensitive self-tests.
+        let name = names[0];
+        record(name, 1, run_case_recorded(name, 1));
+        let cached = root().join(format!("target/qtest-repeat-{name}.iso"));
+        fs::copy(current_iso(), &cached).map_err(|e| format!("cache repeat ISO: {e}"))?;
+        let previous = QTEST_ISO
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.replace(cached));
+        for iteration in 2..=repeat {
+            record(name, iteration, run_case_recorded(name, iteration));
+        }
+        if let Ok(mut guard) = QTEST_ISO.lock() {
+            *guard = previous;
+        }
+    } else {
+        for iteration in 1..=repeat {
+            for name in &names {
+                record(name, iteration, run_case_recorded(name, iteration));
+            }
+        }
+    }
+    if repeat > 1 || names.len() > 1 {
+        print_repeat_table(&names, repeat);
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "qtest had {} failure(s) over {} iteration(s):\n{}",
+            failures.len(),
+            repeat,
+            failures.join("\n")
+        ))
+    }
+}
+
+/// The cases run by `qtest --case all`.
+const DEFAULT_CASES: &[&str] = &[
+    "normal",
+    "panic",
+    "double-fault",
+    "ro-page",
+    "stack-overflow",
+    "lockdep",
+    "cpu-max",
+    "pat",
+    "input",
+    "virtio-blk",
+    "nvme",
+    "net-arp",
+    "net-stack",
+    "net-tcp",
+    "net-http",
+    "kaslr",
+    "negative",
+    "sysfuzz",
+    "shutdown",
+    "cfs",
+    "shell",
+    "power-init",
+    "smp",
+    "bootprofile",
+];
+
+/// One qtest case function.
+type CaseFn = fn() -> Result<(), String>;
+
+/// Map a case name to its implementation.
+fn case_function(case: &str) -> Option<CaseFn> {
+    let function: CaseFn = match case {
+        "normal" => normal_case,
+        "panic" => panic_case,
+        "double-fault" => double_fault_case,
+        "ro-page" => ro_page_case,
+        "stack-overflow" => stack_overflow_case,
+        "lockdep" => lockdep_case,
+        "cpu-max" => cpu_max_case,
+        "pat" => pat_case,
+        "input" => input_case,
+        "virtio-blk" => virtio_blk_case,
+        "nvme" => nvme_case,
+        "net-arp" => net_arp_case,
+        "net-stack" => net_stack_case,
+        "net-tcp" => net_tcp_case,
+        "net-http" => net_http_case,
+        "kaslr" => kaslr_case,
+        "negative" => negative_case,
+        "sysfuzz" => sysfuzz_case,
+        "shutdown" => shutdown_case,
+        "cfs" => cfs_case,
+        "shell" => shell_case,
+        "power-init" => power_init_case,
+        "smp" => smp_case,
+        "smp-sched" => smp_sched_case,
+        "stress" => stress_case,
+        "soak" => soak_case,
+        "trace" => trace_case,
+        "crash" => crash_case,
+        "bootprofile" => bootprofile_case,
+        _ => return None,
+    };
+    Some(function)
 }
 
 /// Dispatch one qtest case by name.
 fn run_case(case: &str) -> Result<(), String> {
-    match case {
-        "all" => {
-            normal_case()?;
-            panic_case()?;
-            double_fault_case()?;
-            ro_page_case()?;
-            stack_overflow_case()?;
-            lockdep_case()?;
-            cpu_max_case()?;
-            pat_case()?;
-            input_case()?;
-            virtio_blk_case()?;
-            nvme_case()?;
-            net_arp_case()?;
-            net_stack_case()?;
-            net_tcp_case()?;
-            net_http_case()?;
-            kaslr_case()?;
-            negative_case()?;
-            sysfuzz_case()?;
-            shutdown_case()?;
-            cfs_case()?;
-            shell_case()?;
-            power_init_case()?;
-            smp_case()?;
-            bootprofile_case()?;
+    if case == "all" {
+        let mut failures = Vec::new();
+        for name in DEFAULT_CASES {
+            if let Err(error) = run_case_recorded(name, 1) {
+                failures.push(format!("case={name}: {error}"));
+            }
         }
-        "normal" => normal_case()?,
-        "panic" => panic_case()?,
-        "double-fault" => double_fault_case()?,
-        "ro-page" => ro_page_case()?,
-        "stack-overflow" => stack_overflow_case()?,
-        "lockdep" => lockdep_case()?,
-        "cpu-max" => cpu_max_case()?,
-        "pat" => pat_case()?,
-        "input" => input_case()?,
-        "virtio-blk" => virtio_blk_case()?,
-        "nvme" => nvme_case()?,
-        "net-arp" => net_arp_case()?,
-        "net-stack" => net_stack_case()?,
-        "net-tcp" => net_tcp_case()?,
-        "net-http" => net_http_case()?,
-        "kaslr" => kaslr_case()?,
-        "negative" => negative_case()?,
-        "sysfuzz" => sysfuzz_case()?,
-        "shutdown" => shutdown_case()?,
-        "cfs" => cfs_case()?,
-        "shell" => shell_case()?,
-        "power-init" => power_init_case()?,
-        "smp" => smp_case()?,
-        "smp-sched" => smp_sched_case()?,
-        "stress" => stress_case()?,
-        "soak" => soak_case()?,
-        "trace" => trace_case()?,
-        "crash" => crash_case()?,
-        "bootprofile" => bootprofile_case()?,
-        other => return Err(format!("unknown qtest case `{other}`")),
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "qtest had {} failure(s):\n{}",
+                failures.len(),
+                failures.join("\n")
+            ))
+        }
+    } else {
+        run_case_recorded(case, 1)
     }
+}
+
+/// One recorded qtest run.
+#[derive(Clone)]
+struct CaseRecord {
+    case: String,
+    accelerator: String,
+    cpu: String,
+    smp: u32,
+    iteration: usize,
+    passed: bool,
+    duration_ms: u64,
+    detail: String,
+}
+
+/// Remember the accelerator/CPU/SMP of the most recent boot.
+fn remember_context(accelerator: &str, cpu: &str, smp: u32) {
+    if let Ok(mut guard) = QTEST_LAST_CONTEXT.lock() {
+        *guard = Some((accelerator.to_string(), cpu.to_string(), smp));
+    }
+}
+
+/// The most recent boot context, or the requested defaults.
+fn last_context() -> (String, String, u32) {
+    if let Some(context) = QTEST_LAST_CONTEXT
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    {
+        return context;
+    }
+    let accelerator = QTEST_ACCEL
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .unwrap_or_else(default_accel)
+        .label()
+        .to_string();
+    let cpu = QTEST_CPU
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_else(|| "qemu64 (QEMU default)".to_string());
+    (accelerator, cpu, QTEST_SMP.load(Ordering::Relaxed))
+}
+
+/// Run one case, record it for the report, and archive evidence on failure.
+fn run_case_recorded(case: &str, iteration: usize) -> Result<(), String> {
+    let Some(function) = case_function(case) else {
+        return Err(format!("unknown qtest case `{case}`"));
+    };
+    let started = Instant::now();
+    let result = function();
+    let duration = started.elapsed();
+    let (accelerator, cpu, smp) = last_context();
+    let passed = result.is_ok();
+    let detail = result.as_ref().err().cloned().unwrap_or_else(String::new);
+    if !passed {
+        if let Err(error) = save_failure_artifacts(case, iteration, &detail) {
+            eprintln!("qtest: could not save failure artifacts: {error}");
+        }
+    }
+    if let Ok(mut records) = CASE_RECORDS.lock() {
+        records.push(CaseRecord {
+            case: case.to_string(),
+            accelerator,
+            cpu,
+            smp,
+            iteration,
+            passed,
+            duration_ms: duration.as_millis().try_into().unwrap_or(u64::MAX),
+            detail,
+        });
+    }
+    result
+}
+
+/// Persist the QEMU command line next to the serial log for failure archives.
+fn record_qemu_command(name: &str, command: &Command) {
+    let path = root().join(format!("target/qtest-{name}.cmd"));
+    let text = format!("{command:?}\n");
+    if let Err(error) = fs::write(&path, text) {
+        eprintln!("qtest: could not record QEMU command line: {error}");
+    }
+}
+
+/// Copy the serial log, Hoofprint dump, and QEMU command line for a failure
+/// into `target/qtest-failures/<case>-<timestamp>/`.
+fn save_failure_artifacts(case: &str, iteration: usize, detail: &str) -> Result<(), String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = root().join(format!("target/qtest-failures/{case}-{stamp}"));
+    fs::create_dir_all(&dir).map_err(|e| format!("create failure dir: {e}"))?;
+    let target = root().join("target");
+    let base = format!("qtest-{case}.log");
+    let prefix = format!("qtest-{case}-");
+    let mut serial = String::new();
+    let mut commands = String::new();
+    let mut copied = 0usize;
+    if let Ok(entries) = fs::read_dir(&target) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let matches = name == base || name.starts_with(&prefix);
+            if !matches {
+                continue;
+            }
+            if let Err(error) = fs::copy(&path, dir.join(name)) {
+                eprintln!("qtest: copy {name}: {error}");
+                continue;
+            }
+            copied += 1;
+            if name.ends_with(".log") {
+                let text =
+                    String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).into_owned();
+                let _ = writeln!(serial, "===== {name} =====");
+                serial.push_str(&text);
+                serial.push('\n');
+            } else if name.ends_with(".cmd") {
+                let text =
+                    String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).into_owned();
+                let _ = writeln!(commands, "===== {name} =====");
+                commands.push_str(&text);
+                commands.push('\n');
+            }
+        }
+    }
+    fs::write(dir.join("serial.log"), &serial).map_err(|e| format!("write serial.log: {e}"))?;
+
+    let mut hoofprint = String::new();
+    for line in serial.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("hoofprint")
+            || lower.contains("flight recorder")
+            || line.contains("TRACE_")
+        {
+            let _ = writeln!(hoofprint, "{line}");
+        }
+    }
+    if hoofprint.is_empty() {
+        hoofprint.push_str("no Hoofprint output was present in the serial log\n");
+    }
+    fs::write(dir.join("hoofprint.txt"), hoofprint)
+        .map_err(|e| format!("write hoofprint.txt: {e}"))?;
+
+    if commands.is_empty() {
+        commands.push_str("no QEMU command line was recorded for this case\n");
+    }
+    fs::write(dir.join("qemu-command.txt"), commands)
+        .map_err(|e| format!("write qemu-command.txt: {e}"))?;
+
+    let (accelerator, cpu, smp) = last_context();
+    let summary = format!(
+        "case: {case}\niteration: {iteration}\naccelerator: {accelerator}\ncpu: {cpu}\nsmp: {smp}\nfiles copied: {copied}\n\n{detail}\n"
+    );
+    fs::write(dir.join("failure.txt"), summary).map_err(|e| format!("write failure.txt: {e}"))?;
+    eprintln!("qtest: failure evidence saved to {}", dir.display());
     Ok(())
+}
+
+/// Print the per-case pass table for a repeat run.
+fn print_repeat_table(names: &[&str], repeat: usize) {
+    let records = CASE_RECORDS
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let (accelerator, cpu, smp) = last_context();
+    println!(
+        "qtest repeat table ({repeat} iteration(s) per case, accelerator={accelerator} cpu={cpu} smp={smp})"
+    );
+    println!(
+        "{:<18} {:>6} {:>6} {:>6} {:>8}",
+        "case", "runs", "pass", "fail", "pass%"
+    );
+    let mut total_pass = 0usize;
+    let mut total_runs = 0usize;
+    for name in names {
+        let mut runs = 0usize;
+        let mut passed = 0usize;
+        for record in records.iter().filter(|record| record.case == *name) {
+            runs += 1;
+            if record.passed {
+                passed += 1;
+            }
+        }
+        total_pass += passed;
+        total_runs += runs;
+        let rate = if runs == 0 {
+            0.0
+        } else {
+            passed as f64 * 100.0 / runs as f64
+        };
+        println!(
+            "{:<18} {:>6} {:>6} {:>6} {:>7.1}%",
+            name,
+            runs,
+            passed,
+            runs - passed,
+            rate
+        );
+    }
+    let rate = if total_runs == 0 {
+        0.0
+    } else {
+        total_pass as f64 * 100.0 / total_runs as f64
+    };
+    println!(
+        "{:<18} {:>6} {:>6} {:>6} {:>7.1}%",
+        "TOTAL",
+        total_runs,
+        total_pass,
+        total_runs - total_pass,
+        rate
+    );
+}
+
+/// Write `target/qtest-report.json` and `target/qtest-report.xml`.
+fn write_qtest_reports() -> Result<(), String> {
+    let records = CASE_RECORDS
+        .lock()
+        .map(|guard| guard.clone())
+        .map_err(|_| "qtest record lock poisoned".to_string())?;
+    if records.is_empty() {
+        return Ok(());
+    }
+    let dir = root().join("target");
+    fs::create_dir_all(&dir).map_err(|e| format!("create target dir: {e}"))?;
+    let failures = records.iter().filter(|record| !record.passed).count();
+    let total_ms: u64 = records.iter().map(|record| record.duration_ms).sum();
+    let generated = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+
+    let mut json = String::new();
+    let _ = writeln!(json, "{{");
+    let _ = writeln!(json, "  \"schema\": 1,");
+    let _ = writeln!(json, "  \"generated_unix\": {generated},");
+    let _ = writeln!(json, "  \"host_cpu\": {},", json_string(&host_cpu_model()));
+    let _ = writeln!(
+        json,
+        "  \"qemu\": {},",
+        json_string(&command_version("qemu-system-x86_64", &["--version"]))
+    );
+    let _ = writeln!(json, "  \"totals\": {{");
+    let _ = writeln!(json, "    \"runs\": {},", records.len());
+    let _ = writeln!(json, "    \"passed\": {},", records.len() - failures);
+    let _ = writeln!(json, "    \"failed\": {failures},");
+    let _ = writeln!(json, "    \"duration_ms\": {total_ms}");
+    let _ = writeln!(json, "  }},");
+    let _ = writeln!(json, "  \"cases\": [");
+    for (index, record) in records.iter().enumerate() {
+        let comma = if index + 1 == records.len() { "" } else { "," };
+        let _ = writeln!(json, "    {{");
+        let _ = writeln!(json, "      \"case\": {},", json_string(&record.case));
+        let _ = writeln!(
+            json,
+            "      \"accelerator\": {},",
+            json_string(&record.accelerator)
+        );
+        let _ = writeln!(json, "      \"cpu\": {},", json_string(&record.cpu));
+        let _ = writeln!(json, "      \"smp\": {},", record.smp);
+        let _ = writeln!(json, "      \"iteration\": {},", record.iteration);
+        let _ = writeln!(json, "      \"passed\": {},", record.passed);
+        let _ = writeln!(json, "      \"duration_ms\": {},", record.duration_ms);
+        let _ = writeln!(json, "      \"detail\": {}", json_string(&record.detail));
+        let _ = writeln!(json, "    }}{comma}");
+    }
+    let _ = writeln!(json, "  ]");
+    let _ = writeln!(json, "}}");
+
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let _ = writeln!(
+        xml,
+        "<testsuite name=\"centaur-os-qtest\" tests=\"{}\" failures=\"{}\" errors=\"0\" time=\"{:.3}\">",
+        records.len(),
+        failures,
+        total_ms as f64 / 1000.0
+    );
+    for record in &records {
+        let name = format!("{}[{}]", record.case, record.iteration);
+        let _ = writeln!(
+            xml,
+            "  <testcase classname=\"qtest.{}[smp={}]\" name=\"{}\" time=\"{:.3}\">",
+            xml_escape(&record.accelerator.to_ascii_lowercase()),
+            record.smp,
+            xml_escape(&name),
+            record.duration_ms as f64 / 1000.0
+        );
+        if !record.passed {
+            let message = record.detail.lines().next().unwrap_or("failed");
+            let _ = writeln!(
+                xml,
+                "    <failure message=\"{}\">{}</failure>",
+                xml_escape(message),
+                xml_escape(&record.detail)
+            );
+        }
+        xml.push_str("  </testcase>\n");
+    }
+    xml.push_str("</testsuite>\n");
+
+    fs::write(dir.join("qtest-report.json"), json)
+        .map_err(|e| format!("write qtest-report.json: {e}"))?;
+    fs::write(dir.join("qtest-report.xml"), xml)
+        .map_err(|e| format!("write qtest-report.xml: {e}"))?;
+    println!(
+        "qtest: wrote target/qtest-report.json and target/qtest-report.xml ({} run(s), {failures} failure(s))",
+        records.len()
+    );
+    Ok(())
+}
+
+/// Quote a string for JSON, including control characters.
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            character if (character as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", character as u32);
+            }
+            character => out.push(character),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Escape text for an XML attribute or body.
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 /// Cases exercised by `qtest --matrix`.
@@ -2191,6 +2849,10 @@ fn net_arp_case() -> Result<(), String> {
 }
 
 /// MG 11.2: DHCP, ICMP ping, and DNS under QEMU user networking.
+///
+/// DNS is served by this process on `127.0.0.1:5353`. QEMU user networking
+/// maps `10.0.2.2` to the host loopback, so the guest resolver is pointed at
+/// `10.0.2.2:5353` and no query ever leaves the machine.
 fn net_stack_case() -> Result<(), String> {
     let extra = vec![
         "-netdev".to_string(),
@@ -2198,14 +2860,15 @@ fn net_stack_case() -> Result<(), String> {
         "-device".to_string(),
         "virtio-net-pci,netdev=n0".to_string(),
     ];
-    run_qtest_full(
+    let dns = TestDnsServer::start()?;
+    let result = run_qtest_full(
         "net-stack",
         &["qtest-net-stack"],
         &[
             "QTEST: virtio-net ready mac=",
             "QTEST: dhcp ok ip=10.0.2.15",
             "QTEST: ping ok dst=10.0.2.2",
-            "QTEST: dns ok name=example.com",
+            "QTEST: dns ok name=centaur.test ip=192.0.2.10",
             "QTEST: net stack ok",
         ],
         53,
@@ -2214,7 +2877,155 @@ fn net_stack_case() -> Result<(), String> {
         true,
         None,
         240,
-    )
+    );
+    result?;
+    let served = dns.queries();
+    if served == 0 {
+        return Err("net-stack: the guest never queried the hermetic DNS server".to_string());
+    }
+    println!("net-stack: hermetic DNS served {served} query(ies) on 127.0.0.1:{TEST_DNS_PORT}");
+    Ok(())
+}
+
+/// Port the host-side test resolver listens on.
+const TEST_DNS_PORT: u16 = 5353;
+
+/// The fixed `.test` zone served by [`TestDnsServer`].
+///
+/// RFC 6761 reserves `.test`, so these names can never resolve on the public
+/// internet; a test that accidentally used a real resolver would fail rather
+/// than silently pass.
+const TEST_DNS_ZONE: &[(&str, [u8; 4])] = &[
+    ("centaur.test", [192, 0, 2, 10]),
+    ("www.centaur.test", [192, 0, 2, 11]),
+    ("dns.centaur.test", [192, 0, 2, 12]),
+];
+
+/// A tiny UDP DNS server bound to host loopback for the duration of a test.
+struct TestDnsServer {
+    stop: Arc<AtomicBool>,
+    queries: Arc<AtomicUsize>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TestDnsServer {
+    /// Bind `127.0.0.1:5353` and answer A queries from [`TEST_DNS_ZONE`].
+    fn start() -> Result<Self, String> {
+        let socket = UdpSocket::bind(("127.0.0.1", TEST_DNS_PORT))
+            .map_err(|e| format!("bind test DNS server on 127.0.0.1:{TEST_DNS_PORT}: {e}"))?;
+        socket
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .map_err(|e| format!("configure test DNS server timeout: {e}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let thread_stop = Arc::clone(&stop);
+        let thread_queries = Arc::clone(&queries);
+        let handle = thread::spawn(move || {
+            let mut buffer = [0u8; 512];
+            while !thread_stop.load(Ordering::Relaxed) {
+                match socket.recv_from(&mut buffer) {
+                    Ok((length, peer)) => {
+                        let Some(response) = test_dns_reply(&buffer[..length]) else {
+                            continue;
+                        };
+                        thread_queries.fetch_add(1, Ordering::Relaxed);
+                        if let Err(error) = socket.send_to(&response, peer) {
+                            eprintln!("test-dns: send to {peer}: {error}");
+                        }
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!("test-dns: receive: {error}");
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            queries,
+            handle: Some(handle),
+        })
+    }
+
+    /// Number of queries answered so far.
+    fn queries(&self) -> usize {
+        self.queries.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for TestDnsServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Build a DNS response for one query, or `None` when the packet is not a
+/// single well-formed question. Unknown names get NXDOMAIN.
+fn test_dns_reply(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    if u16::from_be_bytes([query[4], query[5]]) != 1 {
+        return None;
+    }
+    let mut cursor = 12;
+    let mut name = String::new();
+    loop {
+        let length = usize::from(*query.get(cursor)?);
+        cursor += 1;
+        if length == 0 {
+            break;
+        }
+        // Compression pointers are only legal in responses; reject them here
+        // so the parser cannot be made to loop.
+        if length & 0xC0 != 0 {
+            return None;
+        }
+        let label = query.get(cursor..cursor.checked_add(length)?)?;
+        let label = core::str::from_utf8(label).ok()?;
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(label);
+        cursor += length;
+    }
+    let question_end = cursor.checked_add(4)?;
+    query.get(cursor..question_end)?;
+    let address = TEST_DNS_ZONE
+        .iter()
+        .find(|(zone_name, _)| zone_name.eq_ignore_ascii_case(&name))
+        .map(|(_, address)| *address);
+
+    let mut response = Vec::with_capacity(question_end + 16);
+    response.extend_from_slice(&query[0..2]);
+    let flags: u16 = match address {
+        Some(_) => 0x8180, // response, recursion available, no error
+        None => 0x8183,    // response, recursion available, NXDOMAIN
+    };
+    response.extend_from_slice(&flags.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&(if address.is_some() { 1u16 } else { 0u16 }).to_be_bytes());
+    response.extend_from_slice(&0u16.to_be_bytes());
+    response.extend_from_slice(&0u16.to_be_bytes());
+    response.extend_from_slice(&query[12..question_end]);
+    if let Some(address) = address {
+        response.extend_from_slice(&[0xC0, 0x0C]); // pointer to the question name
+        response.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+        response.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+        response.extend_from_slice(&60u32.to_be_bytes()); // TTL
+        response.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH
+        response.extend_from_slice(&address);
+    }
+    Some(response)
 }
 
 /// MG 11.3: 10 MiB in-kernel TCP loopback with checksums, no NIC.
@@ -2287,6 +3098,7 @@ fn net_http_case_inner() -> Result<(), String> {
         accel,
         cpu,
     };
+    remember_context(accel.label(), &cpu_label, config.smp);
     let mut cmd = qemu_command(&config, None)?;
     cmd.arg("-device")
         .arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
@@ -2294,6 +3106,7 @@ fn net_http_case_inner() -> Result<(), String> {
         .arg("user,id=n0,hostfwd=tcp::8080-:80")
         .arg("-device")
         .arg("virtio-net-pci,netdev=n0");
+    record_qemu_command("net-http", &cmd);
     let log = root().join("target/qtest-net-http.log");
     let log_file = fs::File::create(&log).map_err(|e| format!("create log: {e}"))?;
     let mut child = cmd
@@ -2789,6 +3602,8 @@ fn run_qtest_full(
     let cpu_label = selected_cpu
         .clone()
         .unwrap_or_else(|| "qemu64 (QEMU default)".to_string());
+    let smp = QTEST_SMP.load(Ordering::Relaxed);
+    remember_context(accel.label(), &cpu_label, smp);
     step(&format!(
         "qtest case '{name}' (headless UEFI, {}, cpu {cpu_label})",
         accel.label()
@@ -2803,7 +3618,7 @@ fn run_qtest_full(
         bios: false,
         headless: true,
         gdb: false,
-        smp: QTEST_SMP.load(Ordering::Relaxed),
+        smp,
         accel,
         cpu: selected_cpu,
     };
@@ -2822,6 +3637,7 @@ fn run_qtest_full(
     for argument in extra_args {
         cmd.arg(argument);
     }
+    record_qemu_command(name, &cmd);
 
     // Keep logs under `target/`: `iso()` rebuilds and removes `iso_root/`, so
     // storing them there would delete the previous case's evidence.
