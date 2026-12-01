@@ -50,6 +50,7 @@ they change; a later ADR supersedes an earlier one.
 | 0042 | [AHCI as a single-slot, bounce-buffered block device](./../adr/0042-ahci-single-slot-driver.md) | accepted |
 | 0043 | [Polled xHCI with boot-protocol HID and one hub level](./../adr/0043-polled-xhci-hid.md) | accepted |
 | 0044 | [Kernel-owned boot options and a photo-readable framebuffer log](./../adr/0044-boot-options-and-photo-log.md) | accepted |
+| 0045 | [Boot splash rendered by a host-testable graphics crate](./../adr/0045-boot-splash.md) | accepted |
 
 ## Adding an ADR
 

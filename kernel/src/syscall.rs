@@ -457,6 +457,19 @@ fn info(kind: u64, argument: u64, buffer: u64, length: u64) -> Result<u64, Error
             crate::hwinfo::write_report(&mut text).map_err(|_| Error::Eio)?;
             write_value(buffer, length, text.as_bytes())
         }
+        centaur_abi::INFO_SPLASH_DONE => {
+            crate::splash::handoff();
+            Ok(0)
+        }
+        centaur_abi::INFO_LOG_RING => {
+            let used = crate::logring::used();
+            if used as u64 > length {
+                return Err(Error::Erange);
+            }
+            let mut text = alloc::vec![0u8; used];
+            let written = crate::logring::copy_out(&mut text);
+            write_value(buffer, length, &text[..written])
+        }
         #[cfg(feature = "qtest-r4")]
         centaur_abi::INFO_TLB_PROBE => {
             crate::r4test::set_probe(argument);

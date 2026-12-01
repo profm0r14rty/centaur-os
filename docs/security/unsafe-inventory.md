@@ -40,6 +40,10 @@ they are listed separately and included in the total.
 | `centaur-fs::crc` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-fs::mem` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-fs::tree` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-gfx` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-gfx::scene` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-gfx::tests::golden` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-gfx::tests::properties` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-input` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-input::keyboard` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-input::mouse` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -168,6 +172,7 @@ they are listed separately and included in the total.
 | `kernel::limits` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::lockdep` | 5 | 5 | 1 | 1 | 0 | 6 |
 | `kernel::log` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `kernel::logring` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::mm::address_space` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::mm::frame` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::mm::heap` | 6 | 6 | 2 | 2 | 2 | 10 |
@@ -200,6 +205,7 @@ they are listed separately and included in the total.
 | `kernel::smp` | 5 | 5 | 0 | 0 | 1 | 6 |
 | `kernel::socket` | 3 | 3 | 0 | 0 | 0 | 3 |
 | `kernel::spawn` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `kernel::splash` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::stackprot` | 2 | 2 | 0 | 0 | 1 | 3 |
 | `kernel::stress` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::sync` | 4 | 4 | 5 | 5 | 0 | 9 |
@@ -247,6 +253,7 @@ they are listed separately and included in the total.
 | `tools::bin::ifconfig` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::kill` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::less` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::bin::logcat` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::logd` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::ls` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::mkdir` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -292,4 +299,4 @@ they are listed separately and included in the total.
 | `tools::text_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::trace_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::util` | 0 | 0 | 0 | 0 | 0 | 0 |
-| **total** | **549** | **549** | **37** | **37** | **62** | **648** |
+| **total** | **551** | **551** | **37** | **37** | **62** | **650** |

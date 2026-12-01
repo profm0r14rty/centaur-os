@@ -18,6 +18,7 @@
 //! | `nox2apic` | use memory-mapped xAPIC even when x2APIC is available |
 //! | `mitigations=off\|auto\|on` | parsed and reserved; no mitigations yet |
 //! | `fb-log` | 2x glyphs and white-on-black for a readable phone photo |
+//! | `splash=on\|off\|verbose` | boot splash policy (auto: on with a framebuffer, off in qtest) |
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -44,6 +45,22 @@ static NOX2APIC: AtomicBool = AtomicBool::new(false);
 static FB_LOG: AtomicBool = AtomicBool::new(false);
 /// Reserved mitigation policy: 0 auto, 1 off, 2 on.
 static MITIGATIONS: AtomicU8 = AtomicU8::new(0);
+/// Boot splash policy: 0 auto, 1 on, 2 off, 3 verbose (text console).
+static SPLASH: AtomicU8 = AtomicU8::new(0);
+
+/// How the boot splash should behave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplashMode {
+    /// Use a framebuffer splash unless this is a qtest build.
+    Auto,
+    /// Draw the splash even on a qtest build.
+    On,
+    /// Leave the text console visible from the first frame.
+    Off,
+    /// Same as [`SplashMode::Off`], but records that the user asked for
+    /// verbose text rather than disabling the splash explicitly.
+    Verbose,
+}
 
 /// Parse and apply the command line.
 ///
@@ -91,6 +108,22 @@ pub fn init(cmdline: &str) {
                 };
                 MITIGATIONS.store(policy, Ordering::Release);
                 crate::kprintln!("QTEST: option mitigations={value}");
+            }
+            ("splash", Some(value)) => {
+                let policy = match value {
+                    "on" => 1,
+                    "off" => 2,
+                    "verbose" => 3,
+                    _ => {
+                        crate::kprintln!("QTEST: option splash-unknown={value}");
+                        0
+                    }
+                };
+                SPLASH.store(policy, Ordering::Release);
+                crate::kprintln!("QTEST: option splash={value}");
+            }
+            ("splash", None) => {
+                crate::kprintln!("QTEST: option splash-missing-value");
             }
             ("root" | "snapshot", _) => {}
             _ => {}
@@ -192,4 +225,14 @@ pub fn mitigations() -> &'static str {
 /// Whether the photo-readable framebuffer log is on.
 pub fn fb_log() -> bool {
     FB_LOG.load(Ordering::Acquire)
+}
+
+/// The requested boot-splash policy.
+pub fn splash_mode() -> SplashMode {
+    match SPLASH.load(Ordering::Acquire) {
+        1 => SplashMode::On,
+        2 => SplashMode::Off,
+        3 => SplashMode::Verbose,
+        _ => SplashMode::Auto,
+    }
 }

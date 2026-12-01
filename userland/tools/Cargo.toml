@@ -89,6 +89,9 @@ path = "src/bin/centaurfetch.rs"
 name = "logd"
 path = "src/bin/logd.rs"
 [[bin]]
+name = "logcat"
+path = "src/bin/logcat.rs"
+[[bin]]
 name = "captest"
 path = "src/bin/captest.rs"
 [[bin]]

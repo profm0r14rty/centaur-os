@@ -154,6 +154,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "centaur-gfx"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "centaur-init"
 version = "0.1.0"
 dependencies = [
@@ -390,6 +397,7 @@ dependencies = [
  "centaur-elf",
  "centaur-font",
  "centaur-fs",
+ "centaur-gfx",
  "centaur-input",
  "centaur-ipc",
  "centaur-lock",
@@ -1018,5 +1026,6 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "centaur-fs",
+ "centaur-gfx",
  "centaur-vfs",
 ]

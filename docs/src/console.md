@@ -88,6 +88,28 @@ framebuffer both show coloured output.
 multiplexer; they are used for machine-readable markers such as
 `QTEST: boot ok`.
 
+## Kernel log ring and the splash
+
+The logger formats each record once into a fixed stack buffer. It copies the
+record into a bounded kernel ring (64 records, 224 bytes each) before handing it
+to the console. While the boot splash owns the framebuffer, the console skips
+only its framebuffer draw; serial and the ring still receive every record. A
+record longer than 224 bytes is truncated with `...`.
+
+The `logcat` utility reads the ring through `INFO_LOG_RING` and prints it, so
+records hidden by the splash (or any earlier line that scrolled away) are still
+available:
+
+```text
+centaur> logcat
+logcat: kernel log ring
+[    0.000000] INFO  boot: CentaurOS / Chiron kernel booting
+...
+```
+
+The ring is not the userland `logd` channel. `logd` forwards a channel of
+service messages; the ring is kernel-owned and exists before userland starts.
+
 ## Panic diagnostics
 
 `kernel/src/panic.rs` prints a red banner, the panic message, file/line/column,

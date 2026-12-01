@@ -31,6 +31,9 @@ fn panic(info: &PanicInfo) -> ! {
     }
 
     cpu::disable_interrupts();
+    // A splash must never hide the panic banner. This clears the mark, hands
+    // the framebuffer back to the console, and is a no-op when no splash ran.
+    crate::splash::abort();
     // Freeze the other CPUs before printing so their output (and their use of
     // shared state) cannot interleave with the dump. NMI is the only delivery
     // that reaches a CPU with interrupts disabled.
@@ -59,6 +62,11 @@ fn panic(info: &PanicInfo) -> ! {
     let mut writer = PanicWriter;
     let _ = hoofprint::dump_panic(&mut writer, 64);
     crate::crash::capture(info);
+
+    // Give the host monitor time to capture the panic screen in the
+    // `splash-panic` qtest. This is compiled out of every other build.
+    #[cfg(feature = "qtest-splash-panic")]
+    crate::splash::hold_ms(3_000);
 
     cpu::disable_interrupts();
     cpu::isa_debug_exit(cpu::QTEST_PANIC);

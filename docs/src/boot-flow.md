@@ -105,6 +105,52 @@ framebuffer. In order:
 12. Start the CentaurFS write-back thread, reset the PID counter, and spawn
     `/bin/init`.
 
+## 3a. The boot splash
+
+When a usable framebuffer exists, `kernel/src/splash.rs` draws the first frame
+immediately after the console and boot options are installed, then advances a
+fade-in from TSC reads at five milestones: memory, interrupts, drivers, fs
+mount, and userland start. The scene contains only the brand mark, centred, a
+deep-navy gradient (`#0E3248` to `#05141E`), and a thin rounded progress line
+beneath it. There is no text.
+
+![The splash at 1024x768](splash-1024x768.png)
+
+The mark asset is chosen from the smaller framebuffer dimension: 320 when it is
+at least 720, 192 when it is at least 480, and no splash below that. At 2160p
+and above the 320 mark is integer-doubled to 640. The pixel layout comes from
+Limine's masks; the splash rejects a framebuffer whose masks are missing,
+overlapping, or wider than eight bits instead of assuming BGR.
+
+While the splash owns the screen the framebuffer text sink does not draw. The
+logger still writes to serial and to a 64-record kernel ring, so a later
+`logcat` prints the records that were hidden:
+
+```text
+centaur> logcat
+logcat: kernel log ring
+[    0.000000] INFO  boot: CentaurOS / Chiron kernel booting
+...
+```
+
+PID 1 calls `INFO_SPLASH_DONE` when the interactive shell or login starts. The
+kernel fades out for about 150 ms, clears to the console background, and resets
+the console parser and cursor before the prompt is drawn. `splash=off`,
+`splash=verbose`, a qtest build without an explicit `splash=on`, or a missing
+framebuffer leaves the text console visible from the first frame.
+
+A panic always wins: the panic handler calls `splash::abort` before printing,
+which drops the suppression, removes the mark, and paints a dark red backdrop
+for the existing red banner and backtrace.
+
+![The console after handoff](splash-handoff.png)
+
+The render cost is printed as `QTEST: splash cost_ns=...`; under KVM at
+1024x768 it is about 2 ms, inside the 5 ms budget. `splash_start` and
+`splash_end` are Hoofprint events, and the `splash`/`splash-panic` qtest cases
+capture screen dumps through the QEMU monitor and compare them with the golden
+1024x768 render.
+
 ## 4. Spawning PID 1
 
 [`spawn_init_from_root`](https://github.com/profm0r14rty/centaur-os/blob/main/kernel/src/main.rs#L1055)

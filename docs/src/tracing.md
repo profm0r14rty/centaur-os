@@ -34,7 +34,8 @@ event is roughly two hundred, including `RDTSC` and the ring append.
 
 The ids are constants in `crates/centaur-trace/src/events.rs`: context switch,
 syscall enter/exit, IRQ, page fault, slab alloc/free, ring submit/complete,
-network receive/transmit, disk read/write, trace on/off, and panic. The matching
+network receive/transmit, disk read/write, trace on/off, panic, and the boot
+splash start/end markers. The matching
 names are emitted into a linker-preserved `.hoofprint` section. The kernel
 exports the section bounds from `kernel/linker.ld`, so `trace_ctl` can enumerate
 names without a runtime registry or an allocation.

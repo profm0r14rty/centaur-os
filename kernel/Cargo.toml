@@ -15,6 +15,7 @@ centaur-cpu = { path = "../crates/centaur-cpu" }
 centaur-elf = { path = "../crates/centaur-elf" }
 centaur-fs = { path = "../crates/centaur-fs" }
 centaur-font = { path = "../crates/centaur-font" }
+centaur-gfx = { path = "../crates/centaur-gfx" }
 centaur-input = { path = "../crates/centaur-input" }
 centaur-ipc = { path = "../crates/centaur-ipc" }
 centaur-lock = { path = "../crates/centaur-lock" }
@@ -102,6 +103,11 @@ qtest-bootprofile = []
 # R4.1/R4.2 userland FPU/SMP tests: retire only the faulting thread in the
 # multithreaded unmap-while-hammering probe.
 qtest-r4 = []
+# Force the splash on, hold the final frame for a host screenshot, hand off, and
+# exit (expected QEMU exit 73).
+qtest-splash = []
+# Force the splash on and panic while it owns the framebuffer (expected exit 35).
+qtest-splash-panic = []
 
 [lints]
 workspace = true

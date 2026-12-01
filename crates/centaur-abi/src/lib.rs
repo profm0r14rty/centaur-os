@@ -775,6 +775,16 @@ pub const INFO_VERSION: u64 = 4;
 pub const INFO_PROCESS_COUNT: u64 = 5;
 /// `Info` query: human-readable hardware report (UTF-8 text).
 pub const INFO_HWINFO: u64 = 6;
+/// `Info` query: tell the kernel that PID 1 reached the shell or login.
+///
+/// The kernel fades the boot splash out and hands the framebuffer to the text
+/// console. Returns zero; a second call is a no-op.
+pub const INFO_SPLASH_DONE: u64 = 7;
+/// `Info` query: copy the kernel log ring out as UTF-8 with ANSI SGR codes.
+///
+/// The ring holds the most recent records even while the splash owns the
+/// framebuffer. A buffer shorter than the ring returns `ERANGE`.
+pub const INFO_LOG_RING: u64 = 8;
 /// `Info` test hook: register a user address whose `#PF` exits only the
 /// faulting thread. Compiled only into `qtest-r4` kernels; every other kernel
 /// returns `EINVAL`.

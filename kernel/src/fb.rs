@@ -216,6 +216,24 @@ impl FbConsole {
         self.clear();
     }
 
+    /// Reset terminal state after another renderer owned the framebuffer.
+    ///
+    /// `clear` paints the console background and draws the cursor. The panic
+    /// path passes `false` so it can keep the red/dark backdrop the splash
+    /// already painted. Parsing state is always reset so a truncated ANSI
+    /// sequence cannot leak into the first visible line.
+    pub fn reset_view(&mut self, clear: bool) {
+        self.parser = Parser::new();
+        self.style = Style::default();
+        self.col = 0;
+        self.row = 0;
+        self.cursor_saved = false;
+        if clear {
+            self.clear();
+            self.draw_cursor();
+        }
+    }
+
     fn cell_width(&self) -> usize {
         self.font.width() * self.scale
     }

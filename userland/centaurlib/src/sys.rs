@@ -761,6 +761,15 @@ pub fn info(kind: u64, argument: u64, buffer: &mut [u8]) -> i64 {
     }
 }
 
+/// Tell the kernel that PID 1 reached the shell or login.
+///
+/// The kernel fades the boot splash out and hands the framebuffer to the text
+/// console. A second call is harmless.
+pub fn splash_done() -> i64 {
+    let mut empty = [0u8; 0];
+    info(centaur_abi::INFO_SPLASH_DONE, 0, &mut empty)
+}
+
 /// Read nanoseconds since boot.
 pub fn uptime_ns() -> i64 {
     let mut bytes = [0u8; 8];

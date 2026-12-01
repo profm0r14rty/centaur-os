@@ -77,11 +77,16 @@ pub const TRACE_ON: EventId = EventId::new(14);
 pub const TRACE_OFF: EventId = EventId::new(15);
 /// The panic path was entered. `a` = 1, `b` = 0, `c` = 0.
 pub const PANIC: EventId = EventId::new(16);
+/// The boot splash started drawing. `a` = TSC, `b` = width, `c` = height.
+pub const SPLASH_START: EventId = EventId::new(17);
+/// The boot splash finished its final milestone. `a` = TSC, `b` = measured
+/// draw cycles low word, `c` = milestone count.
+pub const SPLASH_END: EventId = EventId::new(18);
 
 /// Every registered event name, in `.hoofprint`.
 #[used]
 #[link_section = ".hoofprint"]
-pub static EVENT_TABLE: [EventMeta; 16] = [
+pub static EVENT_TABLE: [EventMeta; 18] = [
     EventMeta::new(CONTEXT_SWITCH, "context_switch"),
     EventMeta::new(SYSCALL_ENTER, "syscall_enter"),
     EventMeta::new(SYSCALL_EXIT, "syscall_exit"),
@@ -98,6 +103,8 @@ pub static EVENT_TABLE: [EventMeta; 16] = [
     EventMeta::new(TRACE_ON, "trace_on"),
     EventMeta::new(TRACE_OFF, "trace_off"),
     EventMeta::new(PANIC, "panic"),
+    EventMeta::new(SPLASH_START, "splash_start"),
+    EventMeta::new(SPLASH_END, "splash_end"),
 ];
 
 /// Resolve a numeric id to its registered name.

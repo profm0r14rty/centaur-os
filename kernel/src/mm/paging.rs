@@ -109,6 +109,8 @@ static ROOT: AtomicU64 = AtomicU64::new(0);
 static OLD_CR3: AtomicU64 = AtomicU64::new(0);
 /// Framebuffer virtual mapping size, zero when absent.
 static FB_MAPPED: AtomicU64 = AtomicU64::new(0);
+/// Offset of the framebuffer's first pixel inside the mapped page range.
+static FB_OFFSET: AtomicU64 = AtomicU64::new(0);
 
 extern "C" {
     static __text_start: u8;
@@ -478,6 +480,18 @@ pub fn framebuffer_size() -> u64 {
     FB_MAPPED.load(Ordering::Acquire)
 }
 
+/// Virtual address of the framebuffer's first pixel, or zero when unmapped.
+///
+/// Limine's physical framebuffer need not start on a page boundary. The mapping
+/// begins at [`FB_BASE`]; this accessor adds the offset that was present before
+/// the first mapped page.
+pub fn framebuffer_base() -> u64 {
+    if FB_MAPPED.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    FB_BASE + FB_OFFSET.load(Ordering::Acquire)
+}
+
 /// Allocate a fresh PML4 whose upper half shares the kernel's.
 ///
 /// Used by address spaces. The kernel half entries are copied; the lower half
@@ -716,6 +730,7 @@ fn map_framebuffer(table: &mut PageTable<KernelFrames>, framebuffer: Framebuffer
         )
         .ok()?;
     FB_MAPPED.store(pages as u64 * PAGE_SIZE, Ordering::Release);
+    FB_OFFSET.store(offset, Ordering::Release);
     info!(
         target: "paging",
         "framebuffer {:#x}-{:#x} -> {:#x} (WC, NX, {} pages)",

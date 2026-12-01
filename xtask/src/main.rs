@@ -58,6 +58,7 @@ const USER_BINS: &[&str] = &[
     "ed",
     "centaurfetch",
     "logd",
+    "logcat",
     "captest",
     "crasher",
     "shell",
@@ -501,6 +502,7 @@ fn ci_miri() -> Result<(), String> {
         "centaur-elf",
         "centaur-font",
         "centaur-fs",
+        "centaur-gfx",
         "centaur-input",
         "centaur-ipc",
         "centaur-log",
@@ -2100,6 +2102,12 @@ const DEFAULT_CASES: &[&str] = &[
     "nox2apic",
     "nomsi",
     "console-fb",
+    "splash",
+    "splash-panic",
+    "splash-off",
+    "splash-verbose",
+    "splash-shell",
+    "logcat",
 ];
 
 /// One qtest case function.
@@ -2164,6 +2172,12 @@ fn case_function(case: &str) -> Option<CaseFn> {
         "nox2apic" => nox2apic_case,
         "nomsi" => nomsi_case,
         "console-fb" => console_fb_case,
+        "splash" => splash_case,
+        "splash-panic" => splash_panic_case,
+        "splash-off" => splash_off_case,
+        "splash-verbose" => splash_verbose_case,
+        "splash-shell" => splash_shell_case,
+        "logcat" => logcat_case,
         _ => return None,
     };
     Some(function)
@@ -3936,7 +3950,13 @@ fn net_http_case_inner() -> Result<(), String> {
         "qtest case 'net-http' (headless UEFI, {}, cpu {cpu_label})",
         accel.label()
     ));
-    iso(&[])?;
+    // This case builds the ISO directly instead of going through
+    // `run_qtest_full`, so it does not get `qtest-checkpoints`. Keep the
+    // splash off explicitly: qtest output must never depend on it.
+    set_cmdline(Some("splash=off"));
+    let build = iso(&[]);
+    set_cmdline(None);
+    build?;
 
     // The guest fetches http://10.0.2.2:8090/hello, which slirp forwards to
     // this host-side server.
@@ -4422,6 +4442,84 @@ fn hwinfo_case() -> Result<(), String> {
     result
 }
 
+/// `splash=off` leaves the text console visible from the first frame.
+fn splash_off_case() -> Result<(), String> {
+    run_cmdline_case(
+        "splash-off",
+        "splash=off",
+        &[],
+        &["QTEST: option splash=off", "QTEST: boot ok"],
+        33,
+        &[],
+        None,
+        120,
+    )
+}
+
+/// `splash=verbose` is the explicit "show me the text" policy.
+fn splash_verbose_case() -> Result<(), String> {
+    run_cmdline_case(
+        "splash-verbose",
+        "splash=verbose",
+        &[],
+        &["QTEST: option splash=verbose", "QTEST: boot ok"],
+        33,
+        &[],
+        None,
+        120,
+    )
+}
+
+/// Boot with the splash on and let the interactive shell trigger the handoff.
+fn splash_shell_case() -> Result<(), String> {
+    INTERACTIVE_ISO.store(true, Ordering::Relaxed);
+    let commands = sendkeys("exit\n");
+    set_cmdline(Some("splash=on"));
+    let result = run_qtest_full(
+        "splash-shell",
+        &[],
+        &[
+            "QTEST: splash first-frame",
+            "QTEST: shell ready",
+            "QTEST: splash handoff",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        Some(("QTEST: shell ready", commands.as_slice())),
+        300,
+    );
+    set_cmdline(None);
+    INTERACTIVE_ISO.store(false, Ordering::Relaxed);
+    result
+}
+
+/// Run `logcat` in the shell and check that it printed the kernel ring header.
+fn logcat_case() -> Result<(), String> {
+    INTERACTIVE_ISO.store(true, Ordering::Relaxed);
+    let commands = sendkeys("logcat\n");
+    let result = run_qtest_full(
+        "logcat",
+        &[],
+        &[
+            "QTEST: shell ready",
+            "logcat: kernel log ring",
+            "CentaurOS / Chiron kernel booting",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        Some(("QTEST: shell ready", commands.as_slice())),
+        300,
+    );
+    INTERACTIVE_ISO.store(false, Ordering::Relaxed);
+    result
+}
+
 /// Parse and apply the documented flags in one boot.
 fn bootopts_case() -> Result<(), String> {
     run_cmdline_case(
@@ -4530,6 +4628,480 @@ fn bootprofile_case() -> Result<(), String> {
         &["BOOTPROFILE: hoofprint top events", "BOOTPROFILE: done"],
         63,
     )
+}
+
+/// The 1024x768 golden scene rendered by `centaur-gfx` itself.
+const SPLASH_GOLDEN: &[u8] =
+    include_bytes!("../../crates/centaur-gfx/tests/fixtures/splash-1024x768.ppm");
+
+/// One decoded PPM screen dump.
+struct Ppm {
+    width: u32,
+    height: u32,
+    pixels: Vec<[u8; 3]>,
+}
+
+impl Ppm {
+    fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
+        let index = (y as usize) * (self.width as usize) + x as usize;
+        self.pixels[index]
+    }
+}
+
+fn parse_ppm(bytes: &[u8]) -> Result<Ppm, String> {
+    fn token<'a>(bytes: &'a [u8], index: &mut usize) -> Result<&'a [u8], String> {
+        loop {
+            while *index < bytes.len() && bytes[*index].is_ascii_whitespace() {
+                *index += 1;
+            }
+            if bytes.get(*index) == Some(&b'#') {
+                while *index < bytes.len() && bytes[*index] != b'\n' {
+                    *index += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let start = *index;
+        while *index < bytes.len() && !bytes[*index].is_ascii_whitespace() {
+            *index += 1;
+        }
+        if start == *index {
+            return Err("truncated PPM token".to_string());
+        }
+        Ok(&bytes[start..*index])
+    }
+
+    let mut index = 0usize;
+    if token(bytes, &mut index)? != b"P6" {
+        return Err("screen dump is not a binary PPM (P6)".to_string());
+    }
+    let width: u32 = core::str::from_utf8(token(bytes, &mut index)?)
+        .map_err(|_| "PPM width is not ASCII")?
+        .parse()
+        .map_err(|_| "PPM width is not a number")?;
+    let height: u32 = core::str::from_utf8(token(bytes, &mut index)?)
+        .map_err(|_| "PPM height is not ASCII")?
+        .parse()
+        .map_err(|_| "PPM height is not a number")?;
+    let maxval: u32 = core::str::from_utf8(token(bytes, &mut index)?)
+        .map_err(|_| "PPM maxval is not ASCII")?
+        .parse()
+        .map_err(|_| "PPM maxval is not a number")?;
+    if maxval != 255 {
+        return Err(format!("PPM maxval {maxval} is not 255"));
+    }
+    // Exactly one whitespace byte follows the maxval token.
+    if index >= bytes.len() {
+        return Err("PPM has no pixel data".to_string());
+    }
+    index += 1;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or("PPM dimensions overflow")?;
+    let body = &bytes[index..];
+    if body.len() != expected {
+        return Err(format!(
+            "PPM body is {} bytes, expected {expected}",
+            body.len()
+        ));
+    }
+    let pixels = body
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect();
+    Ok(Ppm {
+        width,
+        height,
+        pixels,
+    })
+}
+
+fn brightness(pixel: [u8; 3]) -> u32 {
+    (u32::from(pixel[0]) * 3 + u32::from(pixel[1]) * 6 + u32::from(pixel[2])) / 10
+}
+
+fn close(pixel: [u8; 3], expected: centaur_gfx::Rgb, tolerance: i32) -> bool {
+    (i32::from(pixel[0]) - i32::from(expected.r)).abs() <= tolerance
+        && (i32::from(pixel[1]) - i32::from(expected.g)).abs() <= tolerance
+        && (i32::from(pixel[2]) - i32::from(expected.b)).abs() <= tolerance
+}
+
+fn wait_for_screendump(path: &Path, deadline: Instant, case: &str) -> Result<Ppm, String> {
+    let mut last = u64::MAX;
+    let mut stable = 0u32;
+    loop {
+        if let Ok(metadata) = fs::metadata(path) {
+            let length = metadata.len();
+            if length != 0 {
+                if length == last {
+                    stable += 1;
+                    if stable >= 2 {
+                        break;
+                    }
+                } else {
+                    last = length;
+                    stable = 0;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "qtest case '{case}': screen dump {} never appeared",
+                path.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("read screen dump: {e}"))?;
+    parse_ppm(&bytes)
+}
+
+fn drain_monitor(monitor: &mut UnixStream) {
+    let mut buffer = [0u8; 4096];
+    let _ = monitor.set_read_timeout(Some(Duration::from_millis(200)));
+    while let Ok(count) = monitor.read(&mut buffer) {
+        if count == 0 {
+            break;
+        }
+    }
+}
+
+fn monitor_command(monitor: &mut UnixStream, command: &str) -> Result<(), String> {
+    monitor
+        .write_all(command.as_bytes())
+        .map_err(|e| format!("write monitor command: {e}"))?;
+    monitor
+        .write_all(b"\n")
+        .map_err(|e| format!("write monitor newline: {e}"))?;
+    monitor
+        .flush()
+        .map_err(|e| format!("flush monitor command: {e}"))?;
+    let _ = monitor.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut buffer = [0u8; 4096];
+    let mut text = String::new();
+    loop {
+        match monitor.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                text.push_str(&String::from_utf8_lossy(&buffer[..count]));
+                if text.contains("(qemu)") {
+                    break;
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(error) => return Err(format!("read monitor response: {error}")),
+        }
+    }
+    if text.contains("Error")
+        || text.contains("unknown command")
+        || text.contains("could not")
+        || text.contains("Could not")
+    {
+        return Err(format!("monitor rejected `{command}`: {text}"));
+    }
+    Ok(())
+}
+
+fn verify_splash_scene(image: &Ppm) -> Result<(), String> {
+    if (image.width, image.height) != (1024, 768) {
+        return Err(format!(
+            "splash ran at {}x{}, expected 1024x768",
+            image.width, image.height
+        ));
+    }
+    let top = image.pixel(4, 4);
+    let bottom = image.pixel(4, image.height - 4);
+    if !close(top, centaur_gfx::scene::background_at(image.height, 4), 4) {
+        return Err(format!(
+            "top background is {top:?}, not the configured navy"
+        ));
+    }
+    if !close(
+        bottom,
+        centaur_gfx::scene::background_at(image.height, image.height - 4),
+        4,
+    ) {
+        return Err(format!(
+            "bottom background is {bottom:?}, not the configured navy"
+        ));
+    }
+
+    let layout =
+        centaur_gfx::scene::layout(1024, 768, 320, 320, 1).map_err(|e| e.message().to_string())?;
+    let mark = layout.mark;
+    let mut min_x = u32::MAX;
+    let mut max_x = 0u32;
+    let mut min_y = u32::MAX;
+    let mut max_y = 0u32;
+    let mut count = 0u32;
+    for y in mark.y.max(0) as u32..(mark.y + mark.height as i32).min(image.height as i32) as u32 {
+        let background = centaur_gfx::scene::background_at(image.height, y);
+        for x in mark.x.max(0) as u32..(mark.x + mark.width as i32).min(image.width as i32) as u32 {
+            let pixel = image.pixel(x, y);
+            if brightness(pixel) > brightness([background.r, background.g, background.b]) + 30 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                count += 1;
+            }
+        }
+    }
+    if count < 10_000 {
+        return Err(format!("splash mark has only {count} bright pixels"));
+    }
+    let center_x = (min_x + max_x) as i32 / 2;
+    let center_y = (min_y + max_y) as i32 / 2;
+    let expected_x = 1024 / 2;
+    let expected_y = 768 / 2;
+    if (center_x - expected_x).abs() > 2 || (center_y - expected_y).abs() > 2 {
+        return Err(format!(
+            "splash mark centre ({center_x},{center_y}) is not within 2 px of ({expected_x},{expected_y})"
+        ));
+    }
+
+    let golden = parse_ppm(SPLASH_GOLDEN)?;
+    if (golden.width, golden.height) != (image.width, image.height) {
+        return Err("splash golden has the wrong dimensions".to_string());
+    }
+    let mut over = 0usize;
+    let mut max_diff = 0u8;
+    for (actual, expected) in image.pixels.iter().zip(&golden.pixels) {
+        let diff = (0..3)
+            .map(|channel| actual[channel].abs_diff(expected[channel]))
+            .max()
+            .unwrap_or(0);
+        max_diff = max_diff.max(diff);
+        if diff > 3 {
+            over += 1;
+        }
+    }
+    if max_diff > 8 || over * 200 > image.pixels.len() {
+        return Err(format!(
+            "splash golden diff failed: max={max_diff}, pixels over tolerance={over}"
+        ));
+    }
+    println!("splash: mark pixels={count} centre=({center_x},{center_y}) golden_max_diff={max_diff} over={over}");
+    Ok(())
+}
+
+fn verify_console_after_handoff(image: &Ppm) -> Result<(), String> {
+    if (image.width, image.height) != (1024, 768) {
+        return Err("handoff screen dump has the wrong size".to_string());
+    }
+    let layout =
+        centaur_gfx::scene::layout(1024, 768, 320, 320, 1).map_err(|e| e.message().to_string())?;
+    let mark = layout.mark;
+    let mut bright = 0u32;
+    for y in mark.y as u32..(mark.y + mark.height as i32) as u32 {
+        for x in mark.x as u32..(mark.x + mark.width as i32) as u32 {
+            if brightness(image.pixel(x, y)) > 20 {
+                bright += 1;
+            }
+        }
+    }
+    if bright > 64 {
+        return Err(format!(
+            "handoff screen still has {bright} bright splash pixels"
+        ));
+    }
+    // The centre of the screen is far away from the first console line.
+    for y in 350..418 {
+        for x in 480..544 {
+            if brightness(image.pixel(x, y)) > 8 {
+                return Err(format!(
+                    "handoff screen is not clear at ({x},{y}): {:?}",
+                    image.pixel(x, y)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_panic_scene(image: &Ppm) -> Result<(), String> {
+    if (image.width, image.height) != (1024, 768) {
+        return Err("panic screen dump has the wrong size".to_string());
+    }
+    let layout =
+        centaur_gfx::scene::layout(1024, 768, 320, 320, 1).map_err(|e| e.message().to_string())?;
+    let mark = layout.mark;
+    let mut bright = 0u32;
+    for y in mark.y as u32..(mark.y + mark.height as i32) as u32 {
+        for x in mark.x as u32..(mark.x + mark.width as i32) as u32 {
+            if brightness(image.pixel(x, y)) > 40 {
+                bright += 1;
+            }
+        }
+    }
+    if bright > 500 {
+        return Err(format!(
+            "panic screen still has {bright} bright splash pixels"
+        ));
+    }
+    let red = [0x2A, 0x00, 0x00];
+    let mut red_pixels = 0usize;
+    for pixel in &image.pixels {
+        if close(*pixel, centaur_gfx::Rgb::new(red[0], red[1], red[2]), 6) {
+            red_pixels += 1;
+        }
+    }
+    if red_pixels < image.pixels.len() / 4 {
+        return Err(format!(
+            "panic backdrop is not red enough: {red_pixels} red pixels"
+        ));
+    }
+    Ok(())
+}
+
+fn splash_screenshot_case(panic: bool) -> Result<(), String> {
+    let name = if panic { "splash-panic" } else { "splash" };
+    let features: &[&str] = if panic {
+        &["qtest-splash-panic"]
+    } else {
+        &["qtest-splash"]
+    };
+    set_cmdline(Some("splash=on"));
+    let build = iso(&feature_args(features));
+    set_cmdline(None);
+    build?;
+
+    let accel = QTEST_ACCEL
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .unwrap_or_else(default_accel);
+    let cpu = QTEST_CPU.lock().ok().and_then(|guard| guard.clone());
+    let cpu_label = cpu
+        .clone()
+        .unwrap_or_else(|| "qemu64 (QEMU default)".to_string());
+    let smp = QTEST_SMP.load(Ordering::Relaxed);
+    remember_context(accel.label(), &cpu_label, smp);
+    step(&format!(
+        "qtest case '{name}' (headless UEFI, {}, cpu {cpu_label})",
+        accel.label()
+    ));
+    println!(
+        "xtask: qtest '{name}' accelerator={} cpu={}",
+        accel.label(),
+        cpu_label
+    );
+
+    let config = RunConfig {
+        bios: false,
+        headless: true,
+        gdb: false,
+        smp,
+        accel,
+        cpu: cpu.clone(),
+    };
+    let socket = root().join(format!("target/qtest-{name}.mon"));
+    let _ = fs::remove_file(&socket);
+    let monitor_arg = format!("unix:{},server,nowait", socket.display());
+    let mut cmd = qemu_command(&config, Some(&monitor_arg))?;
+    cmd.arg("-device")
+        .arg("isa-debug-exit,iobase=0xf4,iosize=0x04");
+    // Force the OVMF GOP to the resolution the golden scene was rendered at.
+    cmd.arg("-vga")
+        .arg("none")
+        .arg("-device")
+        .arg("VGA,edid=on,xres=1024,yres=768");
+    record_qemu_command(name, &cmd);
+
+    let log_dir = root().join("target");
+    fs::create_dir_all(&log_dir).map_err(|e| format!("create target dir: {e}"))?;
+    let log = log_dir.join(format!("qtest-{name}.log"));
+    let log_file = fs::File::create(&log).map_err(|e| format!("create qtest log: {e}"))?;
+    let mut child = cmd
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::inherit())
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn QEMU: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(150);
+    // QEMU's HMP `screendump` takes one filename and splits on whitespace. The
+    // workspace path contains a space, so pass a relative path; QEMU runs with
+    // the repository root as its working directory.
+    let before_relative = format!("target/qtest-{name}-before.ppm");
+    let after_relative = format!("target/qtest-{name}-after.ppm");
+    let before = log_dir.join(format!("qtest-{name}-before.ppm"));
+    let after = log_dir.join(format!("qtest-{name}-after.ppm"));
+    let _ = fs::remove_file(&before);
+    let _ = fs::remove_file(&after);
+
+    let result = (|| -> Result<(), String> {
+        wait_for_marker(
+            &log,
+            if panic {
+                "PANIC: qtest splash panic"
+            } else {
+                "QTEST: splash hold"
+            },
+            deadline,
+            name,
+        )?;
+        let mut monitor = connect_monitor(&socket, deadline, name)?;
+        drain_monitor(&mut monitor);
+        monitor_command(&mut monitor, &format!("screendump {before_relative}"))?;
+        let first = wait_for_screendump(&before, deadline, name)?;
+        if panic {
+            verify_panic_scene(&first)?;
+        } else {
+            verify_splash_scene(&first)?;
+            wait_for_marker(&log, "QTEST: splash handoff", deadline, name)?;
+            monitor_command(&mut monitor, &format!("screendump {after_relative}"))?;
+            let second = wait_for_screendump(&after, deadline, name)?;
+            verify_console_after_handoff(&second)?;
+        }
+        Ok(())
+    })();
+
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("wait QEMU: {e}"))? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_file(&socket);
+                    return Err(format!("qtest case '{name}' timed out after 150 s"));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    let _ = fs::remove_file(&socket);
+    result?;
+    let expected = if panic { 35 } else { 73 };
+    if status.code() != Some(expected) {
+        return Err(format!(
+            "qtest case '{name}': expected QEMU exit code {expected}, got {status}"
+        ));
+    }
+    println!(
+        "qtest case '{name}' passed: accelerator={} cpu={} screenshots verified, QEMU exited with code {expected}",
+        accel.label(),
+        cpu_label,
+    );
+    Ok(())
+}
+
+fn splash_case() -> Result<(), String> {
+    splash_screenshot_case(false)
+}
+
+fn splash_panic_case() -> Result<(), String> {
+    splash_screenshot_case(true)
 }
 
 /// Parse `--case <name>` from the qtest argument list.

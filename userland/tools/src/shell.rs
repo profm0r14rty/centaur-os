@@ -672,6 +672,9 @@ fn interactive() -> ! {
         cwd: host.cwd.clone(),
     };
     println!("QTEST: shell ready pid={}", sys::getpid());
+    // PID 1 has reached an interactive shell. The kernel can retire the boot
+    // splash now; if no splash ran this is a no-op.
+    let _ = sys::splash_done();
     util::out(&editor.render(PROMPT));
     let mut finished = false;
     while !finished {

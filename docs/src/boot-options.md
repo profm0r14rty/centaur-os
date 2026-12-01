@@ -19,6 +19,7 @@ typo cannot stop the boot.
 | `nox2apic` | use memory-mapped xAPIC even when CPUID advertises x2APIC |
 | `mitigations=off\|auto\|on` | parsed and reserved; no CPU mitigations are implemented yet |
 | `fb-log` | 2x glyphs and white-on-black for a readable phone photograph |
+| `splash=on\|off\|verbose` | boot splash policy; auto is on with a framebuffer and off in qtest |
 
 ## Sinks and photo mode
 
@@ -32,6 +33,24 @@ same text it always does, just larger.
 `quiet` sets the logger to `Warn`; `debug` sets it to `Debug` and takes
 precedence when both are present. The kernel prints the resulting level so a
 test can assert it.
+
+## Boot splash
+
+`splash=on` draws the centred brand mark, background gradient, and progress
+line even in a qtest build. `splash=off` leaves the text console visible from
+the first frame. `splash=verbose` is the explicit "show me text" spelling and
+behaves like `off`; it is useful when a photograph or a serial console is the
+only way to see a failure. The default is `auto`: on when Limine reports a
+usable framebuffer, off in `qtest-checkpoints` builds so test markers are never
+delayed by the splash.
+
+The framebuffer must be 32 bits per pixel, at least 640x480, and report
+non-overlapping RGB masks. A missing, malformed, or too-small framebuffer is
+not fatal: the kernel logs the warning and keeps the text console.
+
+`quiet` does not disable the splash. Logger records are still written to serial
+and to the kernel ring while the splash is active, so `logcat` can print them
+after handoff. See [Boot walkthrough](./boot-flow.md#3a-the-boot-splash).
 
 ## APIC and MSI fallbacks
 

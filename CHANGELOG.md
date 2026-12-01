@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - Phase R8
 
+### Boot splash (Phase B2)
+
+- New `centaur-gfx` `no_std` crate: mask-validated `PixelFormat`, rectangle,
+  vertical and radial gradient fills, alpha blending, 2x2 box downscale,
+  integer mask upscale, and a rounded progress bar. Golden PPM fixtures cover
+  the real 320 and 192 brand marks; property tests cover arbitrary sizes and
+  offsets. The crate forbids unsafe code and every operation clips.
+- `kernel/src/splash.rs` paints the mark on a `#0E3248` to `#05141E` gradient
+  with a `#FFFFFF` to `#C8D3DC` mark gradient, using the 320 asset at 720p,
+  the 192 asset at 480p, and a 2x upscale of the 320 asset at 2160p. It fades
+  in from TSC reads at five milestones and hands off when PID 1 reaches the
+  shell via `INFO_SPLASH_DONE`.
+- `splash=on|off|verbose` (auto: on with a framebuffer, off in qtest) and
+  `quiet` are documented; the text console is used immediately for `off`,
+  `verbose`, missing framebuffers, and every panic. Panics clear the splash and
+  paint a dark red backdrop before the red banner.
+- The framebuffer text sink is suppressed while the splash is active. Logger
+  records still go to serial and to a new bounded kernel ring; the `logcat`
+  utility prints it through `INFO_LOG_RING`.
+- New `splash_start` and `splash_end` Hoofprint events. The measured render
+  cost under KVM at 1024x768 is about 2 ms.
+- New qtest cases: `splash` and `splash-panic` capture QEMU screen dumps through
+  the monitor and verify logo pixels, 2 px centring, background colour, and a
+  golden diff at 1024x768; `splash-off`, `splash-verbose`, and `logcat` cover
+  the command-line and ring paths.
+
 ### Diagnostics and boot options (MG R8.5)
 
 - New `hwinfo` utility and `INFO_HWINFO` (ABI 15) query. The kernel renders

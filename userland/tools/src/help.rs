@@ -170,6 +170,13 @@ pub const TOOLS: &[Help] = &[
         summary: "Print CPU, memory, ACPI, PCI, storage, USB, and input details.",
         flags: "",
     },
+    Help {
+        name: "logcat",
+        category: "System",
+        usage: "logcat",
+        summary: "Print the kernel log ring, including records hidden by the boot splash.",
+        flags: "",
+    },
 ];
 
 /// Find help for `name`.

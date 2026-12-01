@@ -733,6 +733,31 @@ pub mod logd {
     }
 }
 
+/// Print the kernel log ring.
+///
+/// The ring keeps the newest logger records even while the boot splash owns the
+/// framebuffer, so a record that never appeared on screen is still available.
+pub mod logcat {
+    use super::*;
+
+    /// Entry point.
+    pub fn main() {
+        let mut buffer = alloc::vec![0u8; 16 * 1024];
+        let count = sys::info(centaur_abi::INFO_LOG_RING, 0, &mut buffer);
+        if count < 0 {
+            util::fail(&alloc::format!(
+                "logcat: cannot read kernel log ring: {}",
+                Error::from_ret(count)
+            ));
+        }
+        util::out("logcat: kernel log ring\n");
+        let text = core::str::from_utf8(&buffer[..count as usize])
+            .unwrap_or("logcat: ring contained invalid UTF-8\n");
+        util::out(text);
+        centaurlib::exit(0);
+    }
+}
+
 /// Capability-policy test application.
 pub mod captest {
     use super::*;

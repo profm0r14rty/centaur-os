@@ -228,6 +228,9 @@ pub const QTEST_USB_INPUT: u8 = 0x22;
 /// Exit code after the USB hub enumeration gate (QEMU exit 71).
 #[cfg(feature = "qtest-usb-hub")]
 pub const QTEST_USB_HUB: u8 = 0x23;
+/// The splash screenshot case drew, held, and handed off (exit 73).
+#[cfg(feature = "qtest-splash")]
+pub const QTEST_SPLASH: u8 = 0x24;
 
 /// Execute `CPUID` with the supplied leaf and subleaf.
 pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {

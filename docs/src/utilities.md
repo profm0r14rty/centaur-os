@@ -46,3 +46,4 @@ Every tool reads stdin when it is given no file arguments (or when its usage say
 | Command | Usage | Summary | Flags |
 |---|---|---|---|
 | `hwinfo` | `hwinfo` | Print CPU, memory, ACPI, PCI, storage, USB, and input details. |  |
+| `logcat` | `logcat` | Print the kernel log ring, including records hidden by the boot splash. |  |

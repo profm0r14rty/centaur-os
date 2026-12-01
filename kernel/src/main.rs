@@ -55,6 +55,7 @@ mod limits;
 #[allow(dead_code)]
 mod lockdep;
 mod log;
+mod logring;
 mod mm;
 mod mmio;
 // The receive path is exercised by the MG 11.2 service thread and the
@@ -83,6 +84,7 @@ mod signal;
 mod smp;
 mod socket;
 mod spawn;
+mod splash;
 mod stackprot;
 #[cfg(any(feature = "qtest-stress", feature = "qtest-soak"))]
 mod stress;
@@ -205,6 +207,18 @@ fn kmain() -> ! {
     console::init(boot_console);
     log::init();
 
+    // Boot options and Hoofprint come before the splash so `splash=`, `quiet`,
+    // and `trace` are already in effect when the first frame is painted.
+    let early_cmdline = CMDLINE
+        .response()
+        .map(|response| response.cmdline())
+        .unwrap_or("");
+    bootopts::init(early_cmdline);
+    if hoofprint::init(early_cmdline) {
+        info!(target: "hoofprint", "tracing enabled from the kernel command line");
+    }
+    splash::init();
+
     info!(target: "boot", "CentaurOS / Chiron kernel booting");
     if !BASE_REVISION.is_supported() {
         warn!(target: "boot", "unsupported Limine base revision");
@@ -271,6 +285,7 @@ fn kmain() -> ! {
         },
         None => warn!(target: "mm", "bootloader did not provide a memory map"),
     }
+    splash::step(1, splash::MILESTONES);
 
     // CPU protection features must be on before the new page tables use NX and
     // before the framebuffer alias is replaced.
@@ -325,14 +340,10 @@ extern "C" fn kmain_after_switch() -> ! {
     }
 
     // The early console rendered through Limine's HHDM alias. Rebuild it on the
-    // write-combining window now that our tables are active.
+    // write-combining window now that our tables are active, then point the
+    // splash at the same window.
     rebuild_framebuffer();
-
-    let cmdline = CMDLINE
-        .response()
-        .map(|response| response.cmdline())
-        .unwrap_or("");
-    bootopts::init(cmdline);
+    splash::rebase(crate::mm::paging::framebuffer_base() as usize);
 
     if !crate::mm::paging::self_test() {
         warn!(target: "paging", "page-table API self-test failed");
@@ -433,6 +444,7 @@ extern "C" fn kmain_after_switch() -> ! {
             warn!(target: "time", "timer self-test failed: {:?}", result);
         }
     }
+    splash::step(2, splash::MILESTONES);
 
     if !crate::mm::stack::self_test() {
         warn!(target: "stack", "guarded stack self-test failed");
@@ -536,14 +548,12 @@ extern "C" fn kmain_after_switch() -> ! {
         net::bring_up();
         let _ = block::init();
         let _ = hwinfo::self_test();
+        splash::step(3, splash::MILESTONES);
 
         let cmdline = CMDLINE
             .response()
             .map(|response| response.cmdline())
             .unwrap_or("");
-        if hoofprint::init(cmdline) {
-            info!(target: "hoofprint", "tracing enabled from the kernel command line");
-        }
         if let Some(device_name) = cmdline_value(cmdline, "root") {
             match block::by_name(device_name) {
                 Some(device) => {
@@ -578,6 +588,7 @@ extern "C" fn kmain_after_switch() -> ! {
         if !disk_root && !mount_initramfs() {
             warn!(target: "boot", "could not mount the initramfs");
         }
+        splash::step(4, splash::MILESTONES);
         // The full 10 000-iteration allocator stress is a test workload, not a
         // boot requirement. Keep a smoke run on ordinary boots and reserve the
         // exhaustive run for the stress/soak gates; this removes the single
@@ -828,6 +839,36 @@ extern "C" fn kmain_after_switch() -> ! {
         cpu::halt_loop();
     }
 
+    #[cfg(feature = "qtest-splash")]
+    {
+        if !splash::active() {
+            crate::kprintln!("QTEST: splash FAILED inactive");
+            cpu::isa_debug_exit(cpu::QTEST_PANIC);
+            cpu::halt_loop();
+        }
+        splash::step(splash::MILESTONES, splash::MILESTONES);
+        crate::kprintln!("QTEST: splash hold");
+        splash::hold_ms(5_000);
+        splash::handoff();
+        splash::hold_ms(1_500);
+        crate::kprintln!("QTEST: splash ok");
+        cpu::isa_debug_exit(cpu::QTEST_SPLASH);
+        cpu::halt_loop();
+    }
+
+    #[cfg(feature = "qtest-splash-panic")]
+    {
+        if !splash::active() {
+            crate::kprintln!("QTEST: splash panic FAILED inactive");
+            cpu::isa_debug_exit(cpu::QTEST_PANIC);
+            cpu::halt_loop();
+        }
+        splash::step(splash::MILESTONES, splash::MILESTONES);
+        crate::kprintln!("QTEST: splash panic active");
+        splash::hold_ms(500);
+        panic!("qtest splash panic");
+    }
+
     #[cfg(feature = "qtest-stack-overflow")]
     {
         crate::mm::stack::trigger_overflow();
@@ -875,7 +916,9 @@ extern "C" fn kmain_after_switch() -> ! {
         feature = "qtest-net-stack",
         feature = "qtest-net-tcp",
         feature = "qtest-negative",
-        feature = "qtest-crash"
+        feature = "qtest-crash",
+        feature = "qtest-splash",
+        feature = "qtest-splash-panic"
     )))]
     {
         // Kernel self-tests are finished; start userland now so its threads do
@@ -894,6 +937,7 @@ extern "C" fn kmain_after_switch() -> ! {
             process::reset_next_pid();
         }
         crate::kprintln!("BENCH: boot_to_init_ns={}", time::now_ns());
+        splash::step(5, splash::MILESTONES);
         init_started = spawn_init_from_root();
         if !init_started {
             warn!(target: "boot", "no usable /bin/init on the root filesystem");
@@ -1022,7 +1066,8 @@ fn rebuild_framebuffer() {
     if crate::mm::paging::framebuffer_size() == 0 {
         return;
     }
-    let Some(framebuffer) = attach_framebuffer_at(crate::mm::paging::FB_BASE as usize) else {
+    let base = crate::mm::paging::framebuffer_base();
+    let Some(framebuffer) = attach_framebuffer_at(base as usize) else {
         return;
     };
     console::with(|console| console.set_fb(Some(framebuffer)));

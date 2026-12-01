@@ -60,6 +60,16 @@ impl Console {
         }
     }
 
+    /// Hand the framebuffer back to the text console after a splash.
+    ///
+    /// `clear` selects the console background. The panic path keeps the
+    /// backdrop that the panic handler painted.
+    pub fn resume_from_splash(&mut self, clear: bool) {
+        if let Some(fb) = &mut self.fb {
+            fb.reset_view(clear);
+        }
+    }
+
     /// Borrow the serial port, for example to poll for received bytes.
     pub fn serial_mut(&mut self) -> &mut SerialPort {
         &mut self.serial
@@ -78,7 +88,10 @@ impl Console {
         if self.serial_enabled {
             let _ = self.serial.write_str(text);
         }
-        if self.fb_enabled {
+        // While the splash owns the screen the framebuffer stays untouched.
+        // The logger has already copied the record into the kernel ring, and
+        // serial is independent, so nothing is lost.
+        if self.fb_enabled && !crate::splash::fb_suppressed() {
             if let Some(fb) = &mut self.fb {
                 fb.write_str(text);
             }
@@ -97,7 +110,7 @@ impl Console {
                 self.serial.write_byte(byte);
             }
         }
-        if self.fb_enabled {
+        if self.fb_enabled && !crate::splash::fb_suppressed() {
             if let Some(fb) = &mut self.fb {
                 if let Ok(text) = core::str::from_utf8(bytes) {
                     fb.write_str(text);
