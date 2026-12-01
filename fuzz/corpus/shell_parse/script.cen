@@ -1,0 +1,11 @@
+let n = 0
+if test $n -eq 0 {
+  echo zero
+}
+for x in a b {
+  echo $x
+}
+def greet(name) {
+  echo hi $name
+}
+greet cen

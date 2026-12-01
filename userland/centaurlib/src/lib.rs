@@ -26,9 +26,11 @@ pub mod fs;
 pub mod heap;
 pub mod io;
 pub mod net;
+pub mod pipe;
 pub mod proc;
 pub mod ring;
 pub mod rt;
+pub mod stream;
 pub mod sync;
 pub mod sys;
 pub mod thread;
@@ -81,7 +83,7 @@ extern "C" fn start_rust(stack_pointer: u64) -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     use core::fmt::Write as _;
-    let _ = write!(&mut io::Console, "panic: {}\n", info);
+    let _ = writeln!(&mut io::Stderr, "panic: {}", info);
     exit(1)
 }
 

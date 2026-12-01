@@ -71,6 +71,7 @@ extern "C" fn user_main() {
     services_once(root);
     r4_once(root);
     r5_once(root);
+    r6_once(root);
     finish_boot(root);
 }
 
@@ -932,6 +933,38 @@ fn r5_once(root: u64) {
     }
 }
 
+/// Run the R6.1 pipe and structured-stream self-test.
+fn r6_once(root: u64) {
+    if !exists(root, "etc/r6pipe") {
+        return;
+    }
+    let spawn_cap = match acquire_spawn_cap(root, "bin/r6pipe") {
+        Some(cap) => cap,
+        None => {
+            println!("QTEST: r6 pipe FAILED no spawn capability");
+            return;
+        }
+    };
+    let caps = alloc::vec![
+        CapTransfer {
+            handle: root,
+            rights: RIGHT_READ | RIGHT_WRITE,
+        },
+        CapTransfer {
+            handle: spawn_cap,
+            rights: RIGHT_READ | centaur_abi::RIGHT_DUP,
+        },
+    ];
+    let env = [("CENTAUR_ROOT", "0"), ("CENTAUR_SPAWN", "1")];
+    match proc::spawn(root, "bin/r6pipe", &["r6pipe"], &env, &caps) {
+        Ok(child) => {
+            let status = child.wait().unwrap_or(-1);
+            println!("QTEST: r6 pipe status={status}");
+        }
+        Err(error) => println!("QTEST: r6 pipe FAILED spawn: {error}"),
+    }
+}
+
 /// Apply `/etc/policy.toml` to three manifests and spawn the allowed apps.
 fn policy_once(root: u64) {
     let Some(text) = read_text(root, "etc/policy.toml") else {
@@ -1283,8 +1316,8 @@ fn run_utility_script(root: u64, log: u64) {
     match spawn_service(
         root,
         log,
-        "bin/shell",
-        &["shell", "--script", "etc/utiltest.script"],
+        "bin/cen",
+        &["cen", "etc/utiltest.script"],
         &caps,
         &env,
     ) {

@@ -28,6 +28,8 @@ impl Error {
     pub const ENOSYS: Self = Self(38);
     /// End of stream (reported by a closed channel peer).
     pub const EPIPE: Self = Self(32);
+    /// The stream mode does not match the requested operation.
+    pub const EPROTO: Self = Self(71);
 
     /// Build an error from a negative syscall return value.
     ///
@@ -63,6 +65,7 @@ impl Error {
             28 => "no space left on device",
             32 => "broken pipe",
             34 => "result too large",
+            71 => "protocol error",
             38 => "not implemented",
             110 => "timed out",
             _ => "unknown error",

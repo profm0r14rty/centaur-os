@@ -120,6 +120,13 @@ name = "centaur-cpu"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-diff"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "centaur-elf"
 version = "0.1.0"
 dependencies = [
@@ -201,8 +208,22 @@ name = "centaur-pci"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-pipe"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "centaur-rand"
 version = "0.1.0"
+
+[[package]]
+name = "centaur-regex"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "centaur-ring"
@@ -231,6 +252,7 @@ dependencies = [
 name = "centaur-shell-core"
 version = "0.1.0"
 dependencies = [
+ "centaur-value",
  "proptest",
 ]
 
@@ -261,11 +283,20 @@ name = "centaur-utils"
 version = "0.1.0"
 dependencies = [
  "centaur-abi",
+ "centaur-diff",
  "centaur-input",
  "centaur-net",
+ "centaur-regex",
  "centaur-shell-core",
  "centaur-trace",
  "centaurlib",
+]
+
+[[package]]
+name = "centaur-value"
+version = "0.1.0"
+dependencies = [
+ "proptest",
 ]
 
 [[package]]
@@ -282,6 +313,14 @@ name = "centaur-virtio"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-wire"
+version = "0.1.0"
+dependencies = [
+ "centaur-value",
+ "proptest",
+]
+
+[[package]]
 name = "centaurlib"
 version = "0.1.0"
 dependencies = [
@@ -290,6 +329,8 @@ dependencies = [
  "centaur-async",
  "centaur-net",
  "centaur-ring",
+ "centaur-value",
+ "centaur-wire",
 ]
 
 [[package]]
@@ -335,6 +376,7 @@ dependencies = [
  "centaur-net",
  "centaur-nvme",
  "centaur-pci",
+ "centaur-pipe",
  "centaur-rand",
  "centaur-ring",
  "centaur-sched",

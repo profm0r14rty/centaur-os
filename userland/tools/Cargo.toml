@@ -12,7 +12,9 @@ path = "src/lib.rs"
 [dependencies]
 centaur-abi = { path = "../../crates/centaur-abi" }
 centaur-input = { path = "../../crates/centaur-input" }
+centaur-diff = { path = "../../crates/centaur-diff" }
 centaur-net = { path = "../../crates/centaur-net" }
+centaur-regex = { path = "../../crates/centaur-regex" }
 centaur-shell-core = { path = "../../crates/centaur-shell-core" }
 centaur-trace = { path = "../../crates/centaur-trace" }
 centaurlib = { path = "../centaurlib" }
@@ -94,6 +96,10 @@ name = "shell"
 path = "src/bin/shell.rs"
 
 [[bin]]
+name = "cen"
+path = "src/bin/cen.rs"
+
+[[bin]]
 name = "ping"
 path = "src/bin/ping.rs"
 
@@ -151,3 +157,91 @@ path = "src/bin/r4spin.rs"
 [[bin]]
 name = "r5test"
 path = "src/bin/r5test.rs"
+
+[[bin]]
+name = "r6pipe"
+path = "src/bin/r6pipe.rs"
+
+[[bin]]
+name = "grep"
+path = "src/bin/grep.rs"
+
+[[bin]]
+name = "sort"
+path = "src/bin/sort.rs"
+
+[[bin]]
+name = "uniq"
+path = "src/bin/uniq.rs"
+
+[[bin]]
+name = "wc"
+path = "src/bin/wc.rs"
+
+[[bin]]
+name = "head"
+path = "src/bin/head.rs"
+
+[[bin]]
+name = "tail"
+path = "src/bin/tail.rs"
+
+[[bin]]
+name = "cut"
+path = "src/bin/cut.rs"
+
+[[bin]]
+name = "tr"
+path = "src/bin/tr.rs"
+
+[[bin]]
+name = "diff"
+path = "src/bin/diff.rs"
+
+[[bin]]
+name = "find"
+path = "src/bin/find.rs"
+
+[[bin]]
+name = "tree"
+path = "src/bin/tree.rs"
+
+[[bin]]
+name = "du"
+path = "src/bin/du.rs"
+
+[[bin]]
+name = "df"
+path = "src/bin/df.rs"
+
+[[bin]]
+name = "which"
+path = "src/bin/which.rs"
+
+[[bin]]
+name = "less"
+path = "src/bin/less.rs"
+
+[[bin]]
+name = "env"
+path = "src/bin/env.rs"
+
+[[bin]]
+name = "sleep"
+path = "src/bin/sleep.rs"
+
+[[bin]]
+name = "kill"
+path = "src/bin/kill.rs"
+
+[[bin]]
+name = "watch"
+path = "src/bin/watch.rs"
+
+[[bin]]
+name = "carc"
+path = "src/bin/carc.rs"
+
+[[bin]]
+name = "ctop"
+path = "src/bin/ctop.rs"

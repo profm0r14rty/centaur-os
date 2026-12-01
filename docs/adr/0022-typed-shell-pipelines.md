@@ -1,5 +1,9 @@
 # ADR 0022: typed shell pipelines
 
+> Partially superseded by [ADR 0038](./0038-pipe-objects-and-stream-negotiation.md):
+> external output is captured through a pipe with a binary value framing, and
+> the tab-separated fallback remains only for text-only children.
+
 ## Context
 
 The flagship UX is a shell where `ls | where size > 1kb | sort-by name` works

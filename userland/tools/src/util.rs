@@ -8,6 +8,7 @@ use centaur_shell_core::value::{format_size, Value};
 use centaur_shell_core::{normalize_path, render_table, Table};
 use centaurlib::args;
 use centaurlib::fs::{Dir, Entry, File};
+use centaurlib::stream::{Mode, MAX_VALUES};
 use centaurlib::sys;
 use centaurlib::{println, Result};
 
@@ -112,6 +113,71 @@ pub fn kind_name(kind: u32) -> &'static str {
     }
 }
 
+/// Whether a producer piped data to this process.
+pub fn has_stdin() -> bool {
+    args::env_u64("CENTAUR_STDIN").is_some()
+}
+
+/// Read stdin as text.
+///
+/// A structured producer is rendered as plain TSV/display text so a text tool
+/// still sees a stable line-oriented view.
+pub fn stdin_text() -> String {
+    let mut stdin = centaurlib::io::stdin();
+    match stdin.mode() {
+        Ok(Mode::Structured) => {
+            let values = stdin.values(MAX_VALUES).unwrap_or_default();
+            render_values(&values)
+        }
+        _ => {
+            let bytes = stdin.read_to_end(MAX_FILE).unwrap_or_default();
+            String::from_utf8(bytes).unwrap_or_default()
+        }
+    }
+}
+
+/// Render a list of values as line-oriented text.
+pub fn render_values(values: &[Value]) -> String {
+    let mut out = String::new();
+    for value in values {
+        match value {
+            Value::Table(table) => out.push_str(&render_table(table, true)),
+            other => {
+                out.push_str(&other.display());
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Read stdin as lines.
+pub fn stdin_lines() -> Vec<String> {
+    stdin_text().lines().map(String::from).collect()
+}
+
+/// Emit a value: structured on a pipe, rendered text otherwise.
+pub fn emit_value(value: Value) {
+    if structured() {
+        let _ = centaurlib::io::emit(&value);
+        return;
+    }
+    let text = match &value {
+        Value::Table(table) => render_table(table, false),
+        other => other.display(),
+    };
+    out(&text);
+    if !text.ends_with('\n') {
+        out("\n");
+    }
+}
+
+/// Emit a typed table.
+pub fn emit_rows(columns: &[&str], rows: Vec<Vec<Value>>) {
+    let columns: Vec<String> = columns.iter().map(|column| column.to_string()).collect();
+    emit_value(Value::Table(Table::new(columns, rows)));
+}
+
 /// A row for a directory entry, statting it for its size.
 pub fn entry_row(dir: u64, entry: &Entry) -> Vec<String> {
     let size = File::open_at(
@@ -138,6 +204,17 @@ pub fn fail(message: &str) -> ! {
         message
     );
     centaurlib::exit(1)
+}
+
+/// Print `name`'s help and exit when `--help`/`-h` was requested.
+pub fn maybe_help(name: &str) {
+    if args()
+        .iter()
+        .any(|argument| argument == "--help" || argument == "-h")
+    {
+        let _ = crate::help::print(name);
+        centaurlib::exit(0);
+    }
 }
 
 /// Validate that `count` arguments were supplied.

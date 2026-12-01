@@ -11,6 +11,7 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &str| {
     if let Ok(tokens) = centaur_shell_core::lexer::lex(data) {
         let _ = centaur_shell_core::parser::parse(&tokens);
+        let _ = centaur_shell_core::parser::parse_script(&tokens);
     }
     // The line editor is on the interactive input path too.
     let mut editor = centaur_shell_core::LineEditor::new();

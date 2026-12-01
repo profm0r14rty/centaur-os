@@ -6,6 +6,7 @@ license.workspace = true
 description = "CentaurOS shell: lexer, parser, typed evaluator, and line editor"
 
 [dependencies]
+centaur-value = { path = "../centaur-value" }
 
 [dev-dependencies]
 proptest = "1"

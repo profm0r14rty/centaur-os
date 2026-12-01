@@ -618,12 +618,9 @@ pub mod ed {
         }
         let absolute = util::resolve(path);
         let rel = util::relative(&absolute);
-        match File::create(util::root(), &rel) {
-            Ok(file) => {
-                let _ = sys::seek(file.handle(), 0, centaur_abi::SEEK_SET);
-                let _ = file.write_all(text.as_bytes());
-            }
-            Err(_) => {}
+        if let Ok(file) = File::create(util::root(), &rel) {
+            let _ = sys::seek(file.handle(), 0, centaur_abi::SEEK_SET);
+            let _ = file.write_all(text.as_bytes());
         }
     }
 }

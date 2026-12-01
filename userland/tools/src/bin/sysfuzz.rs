@@ -87,7 +87,7 @@ impl Random {
             // honours a large length could legitimately write past our local
             // buffer and corrupt the fuzzer itself. Barriers are reached with
             // invalid pointers, which is exactly the hostile path under test.
-            0 | 1 | 2 => HOSTILE[(self.next() as usize) % HOSTILE.len()],
+            0..=2 => HOSTILE[(self.next() as usize) % HOSTILE.len()],
             3 => self.next() % 4096,
             4 => self.next() % 1_000_000,
             _ => self.next(),

@@ -60,6 +60,7 @@ const USER_BINS: &[&str] = &[
     "captest",
     "crasher",
     "shell",
+    "cen",
     "ping",
     "ifconfig",
     "fetch",
@@ -75,6 +76,28 @@ const USER_BINS: &[&str] = &[
     "r4kill",
     "r4spin",
     "r5test",
+    "r6pipe",
+    "grep",
+    "sort",
+    "uniq",
+    "wc",
+    "head",
+    "tail",
+    "cut",
+    "tr",
+    "diff",
+    "find",
+    "tree",
+    "du",
+    "df",
+    "which",
+    "less",
+    "env",
+    "sleep",
+    "kill",
+    "watch",
+    "carc",
+    "ctop",
 ];
 
 /// Include `/etc/interactive`, so init starts the shell service.
@@ -101,6 +124,8 @@ static R4SMP_ISO: AtomicBool = AtomicBool::new(false);
 static R4KILL_ISO: AtomicBool = AtomicBool::new(false);
 /// Include `/etc/r5`, so init runs the subtree/revocation/scope suite.
 static R5_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/r6pipe`, so init runs the pipe/structured-stream suite.
+static R6PIPE_ISO: AtomicBool = AtomicBool::new(false);
 /// CPU count for the next `qtest` case (`qtest --smp N`).
 static QTEST_SMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 /// Whether `--smp` was supplied explicitly (so a case default cannot override it).
@@ -335,13 +360,14 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("bench") => bench(&args[1..]),
         Some("symbolize") => symbolize(&args[1..]),
         Some("gen-syscall-docs") => gen_syscall_docs(&args[1..]),
+        Some("gen-utility-docs") => gen_utility_docs(&args[1..]),
         Some("docs") => docs(&args[1..]),
         Some("linkcheck") => linkcheck(),
         Some("brand-check") => brand_check(),
         Some("release") => release(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|fmt|clippy|test|check|ci-check|ci-qtest|ci-miri|ci-supply-chain|ci-docs|ci-fuzz-smoke|ci-bench|ci-release-dry-run|iso|run|qtest|loom|disk|mkdisk|bench|crash-loop|symbolize|gen-syscall-docs|docs|linkcheck|brand-check|release>"
+                "usage: cargo xtask <build|fmt|clippy|test|check|ci-check|ci-qtest|ci-miri|ci-supply-chain|ci-docs|ci-fuzz-smoke|ci-bench|ci-release-dry-run|iso|run|qtest|loom|disk|mkdisk|bench|crash-loop|symbolize|gen-syscall-docs|gen-utility-docs|docs|linkcheck|brand-check|release>"
             );
             Err("unknown or missing subcommand".to_string())
         }
@@ -447,7 +473,9 @@ fn check() -> Result<(), String> {
 fn ci_check() -> Result<(), String> {
     check()?;
     step("syscall docs check");
-    gen_syscall_docs(&["--check".to_string()])
+    gen_syscall_docs(&["--check".to_string()])?;
+    step("utility docs check");
+    gen_utility_docs(&["--check".to_string()])
 }
 
 /// `ci-qtest` — boot every default qtest case, exactly as CI does.
@@ -544,6 +572,8 @@ fn ci_fuzz_smoke(args: &[String]) -> Result<(), String> {
         "tcp_segment",
         "shell_parse",
         "ring_sqe",
+        "value_wire",
+        "regex_parse",
     ];
     let fuzz = root().join("fuzz");
     for target in TARGETS {
@@ -1488,6 +1518,82 @@ cat etc/hello.txt\n\
 expect hello from userland\n\
 hexdump etc/hello.txt\n\
 expect 00000000\n\
+true && echo and-ok\n\
+expect and-ok\n\
+false || echo or-ok\n\
+expect or-ok\n\
+false\n\
+echo $?\n\
+expect 1\n\
+let n = 2 + 3\n\
+echo $n\n\
+expect 5\n\
+if test $n -eq 5 {\n\
+  echo if-ok\n\
+}\n\
+expect if-ok\n\
+for x in a b {\n\
+  echo $x\n\
+}\n\
+expect b\n\
+def greet(name) {\n\
+  echo hi $name\n\
+}\n\
+greet cen\n\
+expect hi cen\n\
+echo <<< value\n\
+expect value\n\
+echo redirected > etc/redirect.txt\n\
+cat etc/redirect.txt\n\
+expect redirected\n\
+echo hello | grep hello\n\
+expect hello\n\
+echo b > etc/sort.txt\n\
+echo a >> etc/sort.txt\n\
+cat etc/sort.txt | sort\n\
+expect a\n\
+cat etc/sort.txt | uniq\n\
+expect a\n\
+cat etc/sort.txt | wc\n\
+expect 2\n\
+head -n 1 etc/hello.txt\n\
+expect hello\n\
+echo appended >> etc/hello.txt\n\
+tail -n 1 etc/hello.txt\n\
+expect appended\n\
+echo alpha:beta | cut -d : -f 2\n\
+expect beta\n\
+echo abc | tr a-z A-Z\n\
+expect ABC\n\
+echo one > etc/one.txt\n\
+echo two > etc/two.txt\n\
+diff etc/one.txt etc/two.txt\n\
+expect two\n\
+find etc -name hello.txt\n\
+expect hello.txt\n\
+tree etc\n\
+expect hello.txt\n\
+du etc\n\
+expect etc\n\
+df\n\
+expect initramfs\n\
+which ls\n\
+expect /bin/ls\n\
+env\n\
+expect CENTAUR\n\
+sleep 0\n\
+cat etc/hello.txt | less --cat\n\
+expect hello from userland\n\
+carc create etc/test.carc etc/hello.txt\n\
+carc list etc/test.carc\n\
+expect hello.txt\n\
+carc extract etc/test.carc etc/carcout\n\
+cat etc/carcout/etc/hello.txt\n\
+expect hello from userland\n\
+ctop --once\n\
+expect pid\n\
+watch -n 0 -c 1 echo watched\n\
+expect Every\n\
 ps\n\
 expect init\n\
 free\n\
@@ -1561,6 +1667,9 @@ expect 20\n";
     }
     if R5_ISO.load(Ordering::Relaxed) {
         files.push(file("etc/r5", b"1\n", false));
+    }
+    if R6PIPE_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/r6pipe", b"1\n", false));
     }
 
     let entries: Vec<centaur_vfs::cpio::Entry<'_>> = files
@@ -1973,6 +2082,7 @@ fn case_function(case: &str) -> Option<CaseFn> {
         "r4-smp" => r4_smp_case,
         "r4-kill" => r4_kill_case,
         "r5" => r5_case,
+        "r6-pipe" => r6_pipe_case,
         "stress" => stress_case,
         "soak" => soak_case,
         "trace" => trace_case,
@@ -2957,6 +3067,7 @@ fn shell_case() -> Result<(), String> {
             "QTEST: shell pipeline ok rows=2",
             "big.log",
             "wide.dat",
+            "QTEST: utilities ok",
             "QTEST: init exit",
         ],
         33,
@@ -3120,6 +3231,28 @@ fn r5_case() -> Result<(), String> {
         420,
     );
     R5_ISO.store(false, Ordering::Relaxed);
+    result
+}
+
+/// R6.1: pipes carry raw bytes and typed frames, with EOF and EPIPE.
+fn r6_pipe_case() -> Result<(), String> {
+    R6PIPE_ISO.store(true, Ordering::Relaxed);
+    let result = run_qtest_full(
+        "r6-pipe",
+        &[],
+        &[
+            "QTEST: r6 pipe ok",
+            "QTEST: r6 pipe status=0",
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        300,
+    );
+    R6PIPE_ISO.store(false, Ordering::Relaxed);
     result
 }
 
@@ -5081,6 +5214,92 @@ fn gen_syscall_docs(args: &[String]) -> Result<(), String> {
         println!("wrote {}", target.display());
     }
     Ok(())
+}
+
+/// `gen-utility-docs [--check]` — render the utilities reference from the
+/// `Help` table in `userland/tools/src/help.rs`.
+fn gen_utility_docs(args: &[String]) -> Result<(), String> {
+    let check = args.iter().any(|arg| arg == "--check");
+    let source_path = root().join("userland/tools/src/help.rs");
+    let source = fs::read_to_string(&source_path)
+        .map_err(|e| format!("read {}: {e}", source_path.display()))?;
+    let rendered = render_utility_reference(&source)?;
+    let target = root().join("docs/src/utilities.md");
+    if check {
+        let current = fs::read_to_string(&target).unwrap_or_default();
+        if current != rendered {
+            return Err(
+                "docs/src/utilities.md is stale; run `cargo xtask gen-utility-docs`".to_string(),
+            );
+        }
+        println!("utility reference is up to date");
+    } else {
+        fs::write(&target, rendered).map_err(|e| format!("write {}: {e}", target.display()))?;
+        println!("wrote {}", target.display());
+    }
+    Ok(())
+}
+
+/// Render the utilities reference from the help table.
+fn render_utility_reference(source: &str) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    writeln!(out, "# Utilities reference\n").map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "Generated by `cargo xtask gen-utility-docs` from \
+         `userland/tools/src/help.rs`. Do not edit by hand.\n"
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "Every tool reads stdin when it is given no file arguments (or when its \
+         usage says so) and emits a typed table when its output is piped.\n"
+    )
+    .map_err(|e| e.to_string())?;
+    let mut category = String::new();
+    for block in source.split("    Help {").skip(1) {
+        let body = block.split("},").next().unwrap_or(block);
+        let name = quoted_field(body, "name")?;
+        let tool_category = quoted_field(body, "category")?;
+        let usage = quoted_field(body, "usage")?;
+        let summary = quoted_field(body, "summary")?;
+        let flags = quoted_field(body, "flags").unwrap_or_default();
+        if tool_category != category {
+            writeln!(out, "\n## {tool_category}\n").map_err(|e| e.to_string())?;
+            writeln!(out, "| Command | Usage | Summary | Flags |").map_err(|e| e.to_string())?;
+            writeln!(out, "|---|---|---|---|").map_err(|e| e.to_string())?;
+            category = tool_category;
+        }
+        let escape = |text: &str| text.replace('|', "\\|");
+        writeln!(
+            out,
+            "| `{}` | `{}` | {} | {} |",
+            name,
+            escape(&usage),
+            escape(&summary),
+            escape(&flags)
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+/// Read a `field: "value"` string literal from a help record.
+fn quoted_field(block: &str, field: &str) -> Result<String, String> {
+    let marker = format!("{field}:");
+    let start = block
+        .find(&marker)
+        .ok_or_else(|| format!("help record is missing `{field}`"))?;
+    let rest = &block[start + marker.len()..];
+    let open = rest
+        .find('"')
+        .ok_or_else(|| format!("help field `{field}` has no string"))?;
+    let after = &rest[open + 1..];
+    let close = after
+        .find('"')
+        .ok_or_else(|| format!("help field `{field}` has an unterminated string"))?;
+    Ok(after[..close].to_string())
 }
 
 /// Render the syscall reference from ABI source text.

@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - Phase R6
+
+### Pipes and structured streams
+
+- New `pipe_create` syscall (68, ABI 13) returns read and write capability
+  ends over a 64 KiB kernel ring. `read`/`write` accept pipe handles; the fourth
+  argument is reserved as `flags`. A zombie closes its pipe ends at last-thread
+  exit, so a blocked reader observes EOF without waiting for `wait`.
+- New `centaur-pipe` (host-tested ring), `centaur-value` (shared `Value` and
+  `Table`, with the ragged/non-ASCII rendering panics fixed), and
+  `centaur-wire` (`no_std`, `forbid(unsafe_code)`: mode byte, length-prefixed
+  frames for all eleven value kinds, node/depth/size budgets, fuzzed).
+- `centaurlib` gains `stdin()`, `stdout()`, `stderr()`, `emit(value)`,
+  `read_values()`, handle-bound `StreamReader`/`StreamWriter`, and
+  `proc::spawn_with_stdio`. Spawn advertises pipe ends as `CENTAUR_STDIN`,
+  `CENTAUR_STDOUT`, and `CENTAUR_STDERR`.
+- The shell captures external stdout through a pipe and decodes structured
+  output directly; text-only children keep the TSV fallback. stderr is a
+  separate raw sink so a panic cannot corrupt a structured stream.
+- New ADR-0038, IPC/userland/syscall docs, and the KVM qtest `r6-pipe`
+  (structured, raw, stdin/EOF, `EPIPE`, 128 KiB backpressure, stderr).
+
 ## [Unreleased] - Phase R5
 
 ### Capabilities and policy

@@ -121,11 +121,11 @@ extern "C" fn hammer_3() {
 }
 
 fn sleep_ms(milliseconds: u64) {
-    let mut timespec = centaur_abi::Timespec {
+    let timespec = centaur_abi::Timespec {
         sec: milliseconds / 1000,
         nsec: (milliseconds % 1000) * 1_000_000,
     };
-    let _ = sys::nanosleep(&mut timespec);
+    let _ = sys::nanosleep(&timespec);
 }
 
 fn wait_for(counter: &AtomicU64, target: u64) {

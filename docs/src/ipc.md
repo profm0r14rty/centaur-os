@@ -41,6 +41,40 @@ and both endpoints' waiters are woken. A receiver drains queued messages and
 then gets end-of-stream (`0`); a sender that was blocked on a full queue gets
 `EPIPE`. Closing is therefore observable, not a silent black hole.
 
+## Pipes and structured streams
+
+A pipe is a kernel object with two capability ends over one 64 KiB byte ring.
+`pipe_create` writes `[read, write]` handles to user memory; the read end
+carries `READ|DUP|TRANSFER`, the write end `WRITE|DUP|TRANSFER`. There is no
+separate read/write syscall: `read`/`write` dispatch on the handle kind, and
+their fourth argument is reserved as `flags` (zero today).
+
+A read returns one available chunk (at most 4 KiB), not a full caller buffer. A
+write blocks while the ring is full. If the peer closes, a writer gets `EPIPE`;
+when the last write end is dropped, a reader drains the ring and then gets
+end-of-stream (`0`). Pipe ends are released when the last thread of a process
+retires, before the zombie is reaped, so a blocked reader sees EOF without
+waiting for `wait`.
+
+The first byte of a stream negotiates its interpretation:
+
+| byte | meaning |
+| ---- | ------- |
+| `0x00` | raw bytes |
+| `0x01` | length-prefixed typed frames |
+
+Raw producers keep working in text pipelines: a consumer strips the mode byte
+and reads the rest verbatim. Structured frames live in `centaur-wire` and carry
+`Int`, `Float`, `Bool`, `String`, `Path`, `Bytes`, `Duration`, `Size`, `List`,
+`Record`, and `Table`. Decoding enforces a 1 MiB frame, a 65 536-value node
+budget, depth 32, and bounded item/column/text counts; it never panics on
+untrusted bytes. `centaurlib` exposes `stdin()`, `stdout()`, `emit(value)`,
+`read_values()`, and handle-bound `StreamReader`/`StreamWriter`.
+
+A child receives pipe ends as capability indices in `CENTAUR_STDIN`,
+`CENTAUR_STDOUT`, and `CENTAUR_STDERR`; stderr is always raw. See
+[ADR-0038](./../adr/0038-pipe-objects-and-stream-negotiation.md).
+
 ## Signals
 
 A signal is a manual-reset event object. `signal_set` sets the flag and wakes

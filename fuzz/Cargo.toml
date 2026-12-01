@@ -21,6 +21,9 @@ centaur-manifest = { path = "../crates/centaur-manifest" }
 centaur-net = { path = "../crates/centaur-net" }
 centaur-ring = { path = "../crates/centaur-ring" }
 centaur-shell-core = { path = "../crates/centaur-shell-core" }
+centaur-regex = { path = "../crates/centaur-regex" }
+centaur-value = { path = "../crates/centaur-value" }
+centaur-wire = { path = "../crates/centaur-wire" }
 
 [[bin]]
 name = "elf_parse"
@@ -60,6 +63,20 @@ bench = false
 [[bin]]
 name = "shell_parse"
 path = "fuzz_targets/shell_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "regex_parse"
+path = "fuzz_targets/regex_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "value_wire"
+path = "fuzz_targets/value_wire.rs"
 test = false
 doc = false
 bench = false

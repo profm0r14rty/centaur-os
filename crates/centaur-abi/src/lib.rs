@@ -17,7 +17,7 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 12;
+pub const ABI_VERSION: u32 = 13;
 
 /// Human-readable kernel and ABI version returned by [`INFO_VERSION`].
 pub const VERSION_STRING: &str = "CentaurOS 0.1.0 (Chiron) x86_64";
@@ -166,11 +166,13 @@ pub enum Syscall {
     CapRevoke = 66,
     /// Acquire a program-spawn allowlist capability (PID 1 only).
     SpawnAcquire = 67,
+    /// Create a byte-stream pipe and write both endpoint handles.
+    PipeCreate = 68,
 }
 
 impl Syscall {
     /// Total number of syscalls in this ABI revision (numbers 0..COUNT-1).
-    pub const COUNT: u64 = 68;
+    pub const COUNT: u64 = 69;
 
     /// Decode a raw syscall number, or `None` when it is not a known syscall.
     pub const fn from_u64(number: u64) -> Option<Self> {
@@ -243,6 +245,7 @@ impl Syscall {
             65 => Some(Self::Link),
             66 => Some(Self::CapRevoke),
             67 => Some(Self::SpawnAcquire),
+            68 => Some(Self::PipeCreate),
             _ => None,
         }
     }
@@ -473,6 +476,8 @@ pub const KIND_SOCKET: u32 = 9;
 pub const KIND_TRACE: u32 = 10;
 /// Object kind: a program-spawn allowlist.
 pub const KIND_SPAWN: u32 = 11;
+/// Object kind: one end of a byte-stream pipe.
+pub const KIND_PIPE: u32 = 12;
 /// Socket kind: a TCP stream.
 pub const SOCKET_KIND_TCP: u32 = 0;
 
@@ -888,7 +893,8 @@ mod tests {
         assert_eq!(Syscall::from_u64(65), Some(Syscall::Link));
         assert_eq!(Syscall::from_u64(66), Some(Syscall::CapRevoke));
         assert_eq!(Syscall::from_u64(67), Some(Syscall::SpawnAcquire));
-        assert_eq!(Syscall::from_u64(68), None);
+        assert_eq!(Syscall::from_u64(68), Some(Syscall::PipeCreate));
+        assert_eq!(Syscall::from_u64(69), None);
         assert_eq!(Syscall::from_u64(u64::MAX), None);
     }
 

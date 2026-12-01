@@ -22,6 +22,7 @@ centaur-mm = { path = "../crates/centaur-mm" }
 centaur-net = { path = "../crates/centaur-net" }
 centaur-nvme = { path = "../crates/centaur-nvme" }
 centaur-pci = { path = "../crates/centaur-pci" }
+centaur-pipe = { path = "../crates/centaur-pipe" }
 centaur-rand = { path = "../crates/centaur-rand" }
 centaur-ring = { path = "../crates/centaur-ring" }
 centaur-sched = { path = "../crates/centaur-sched" }

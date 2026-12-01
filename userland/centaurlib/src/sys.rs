@@ -354,6 +354,17 @@ pub fn cap_dup(handle: u64, rights: u64) -> i64 {
     unsafe { syscall(Syscall::CapDup.number(), [handle, rights, 0, 0, 0, 0]) as i64 }
 }
 
+/// Create a pipe and fill `handles` with `[read, write]`.
+pub fn pipe_create(handles: &mut [u64; 2]) -> i64 {
+    // SAFETY: the kernel writes exactly two handles.
+    unsafe {
+        syscall(
+            Syscall::PipeCreate.number(),
+            [handles.as_mut_ptr() as u64, 0, 0, 0, 0, 0],
+        ) as i64
+    }
+}
+
 /// Create a channel and fill `handles` with both endpoints.
 pub fn channel_create(handles: &mut [u64; 2]) -> i64 {
     // SAFETY: the kernel writes exactly two handles.

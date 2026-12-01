@@ -15,5 +15,9 @@ pub const MAX_VMO_BYTES_PER_PROCESS: u64 = 64 * 1024 * 1024;
 pub const MAX_MAPPED_BYTES_PER_PROCESS: u64 = 256 * 1024 * 1024;
 /// Maximum channel endpoints held by one process.
 pub const MAX_CHANNELS_PER_PROCESS: usize = 32;
+/// Maximum pipe endpoints held by one process.
+pub const MAX_PIPES_PER_PROCESS: usize = 32;
+/// Maximum bytes of pipe rings kept alive by one process.
+pub const MAX_PIPE_BYTES_PER_PROCESS: u64 = 1024 * 1024;
 /// Maximum sockets held by one process.
 pub const MAX_SOCKETS_PER_PROCESS: usize = 16;

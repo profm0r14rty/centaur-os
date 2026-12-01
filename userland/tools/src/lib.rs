@@ -11,11 +11,17 @@
 extern crate alloc;
 
 pub mod bench_cmds;
+pub mod carc;
 pub mod cmds;
 pub mod crash_cmds;
+pub mod ctop;
+pub mod fs_cmds;
+pub mod help;
 pub mod keys;
+pub mod misc_cmds;
 pub mod net_cmds;
 pub mod shell;
+pub mod text_cmds;
 pub mod trace_cmds;
 pub mod util;
 

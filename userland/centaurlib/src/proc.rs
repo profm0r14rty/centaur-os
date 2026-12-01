@@ -4,6 +4,7 @@
 //! copies it into a VMO, and passes a [`SpawnInfo`] record with arguments,
 //! environment variables, and explicitly transferred capabilities.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -161,6 +162,98 @@ pub fn spawn_with_cap(
     let _ = sys::cap_drop(vmo);
     let pid = check(result)? as u64;
     Ok(Child { pid, handle })
+}
+
+/// Optional pipe ends a child should see as stdin/stdout/stderr.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stdio {
+    /// Read end advertised as `CENTAUR_STDIN`.
+    pub stdin: Option<u64>,
+    /// Write end advertised as `CENTAUR_STDOUT`.
+    pub stdout: Option<u64>,
+    /// Write end advertised as `CENTAUR_STDERR`.
+    pub stderr: Option<u64>,
+}
+
+/// Spawn with `spawn_with_cap`, adding pipe ends and their environment
+/// variables.
+///
+/// The argument list mirrors `spawn_with_cap` plus the stdio record; a builder
+/// type would add indirection for the shell's single call site.
+#[allow(clippy::too_many_arguments)]
+///
+/// Each end must be a pipe handle with the matching right. The caps are copied
+/// into the child (they are not moved), so the caller still owns its handles and
+/// must drop its copy of a write end to let the child see EOF.
+pub fn spawn_with_stdio(
+    root: u64,
+    path: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    caps: &[CapTransfer],
+    spawn_cap: u64,
+    program: &str,
+    stdio: Stdio,
+) -> Result<Child> {
+    let mut all_caps: Vec<CapTransfer> = caps.to_vec();
+    let mut extra: Vec<(&'static str, String)> = Vec::new();
+    append_end(
+        &mut all_caps,
+        &mut extra,
+        stdio.stdin,
+        centaur_abi::RIGHT_READ,
+        "CENTAUR_STDIN",
+    )?;
+    append_end(
+        &mut all_caps,
+        &mut extra,
+        stdio.stdout,
+        centaur_abi::RIGHT_WRITE,
+        "CENTAUR_STDOUT",
+    )?;
+    append_end(
+        &mut all_caps,
+        &mut extra,
+        stdio.stderr,
+        centaur_abi::RIGHT_WRITE,
+        "CENTAUR_STDERR",
+    )?;
+
+    let mut all_env: Vec<(&str, &str)> = env.to_vec();
+    for (name, value) in &extra {
+        all_env.push((name, value.as_str()));
+    }
+    spawn_with_cap(root, path, args, &all_env, &all_caps, spawn_cap, program)
+}
+
+/// Validate one stdio end and append it to the child's capability vector.
+fn append_end(
+    caps: &mut Vec<CapTransfer>,
+    names: &mut Vec<(&'static str, String)>,
+    handle: Option<u64>,
+    required: u64,
+    name: &'static str,
+) -> Result<()> {
+    let Some(handle) = handle else {
+        return Ok(());
+    };
+    let info = sys::cap_info(handle);
+    if info < 0 {
+        return Err(Error::from_ret(info));
+    }
+    let info = info as u64;
+    let kind = (info & 0xffff_ffff) as u32;
+    let rights = info >> 32;
+    if kind != centaur_abi::KIND_PIPE || rights & required == 0 {
+        return Err(Error::EINVAL);
+    }
+    let index = caps.len() as u64;
+    caps.push(CapTransfer {
+        handle,
+        rights: required | centaur_abi::RIGHT_TRANSFER,
+    });
+    names.push((name, format!("{index}")));
+    Ok(())
 }
 
 /// Spawn a program from the process root.

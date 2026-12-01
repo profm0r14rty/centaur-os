@@ -172,8 +172,20 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             frame.r10,
             frame.r8,
         ),
-        Some(Syscall::Read) => file_read(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
-        Some(Syscall::Write) => file_write(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
+        Some(Syscall::Read) => file_read(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
+        Some(Syscall::Write) => file_write(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
         Some(Syscall::Seek) => file_seek(
             cap::current_process(),
             frame.rdi,
@@ -356,6 +368,7 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         Some(Syscall::CrashRead) => {
             crash_read(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
         }
+        Some(Syscall::PipeCreate) => pipe_create(cap::current_process(), frame.rdi),
         None => Err(Error::Enosys),
     };
     let encoded = encode(result);
@@ -536,6 +549,27 @@ fn resolve_file(
         return Err(Error::Einval);
     };
     Ok((file, rights))
+}
+
+/// A handle that provides a byte stream for `read`/`write`.
+enum IoObject {
+    /// A file or directory handle.
+    File(alloc::sync::Arc<FileHandle>),
+    /// One end of a pipe.
+    Pipe(alloc::sync::Arc<crate::pipe::PipeEnd>),
+}
+
+/// Resolve a handle to a byte-stream object and the rights of the table entry.
+fn resolve_io(
+    process: *mut process::Process,
+    handle_raw: u64,
+) -> Result<(IoObject, Rights), Error> {
+    let (object, rights) = resolve_object(process, handle_raw)?;
+    match object {
+        crate::kobject::KernelObject::File(file) => Ok((IoObject::File(file), rights)),
+        crate::kobject::KernelObject::Pipe(pipe) => Ok((IoObject::Pipe(pipe), rights)),
+        _ => Err(Error::Einval),
+    }
 }
 
 /// Maximum bytes in a path passed to `open_at`.
@@ -775,61 +809,124 @@ fn file_read(
     handle_raw: u64,
     buffer: u64,
     len: u64,
+    flags: u64,
 ) -> Result<u64, Error> {
-    let (file, rights) = resolve_file(process, handle_raw)?;
+    if flags != 0 {
+        return Err(Error::Einval);
+    }
+    let (object, rights) = resolve_io(process, handle_raw)?;
     if !rights.contains(Rights::READ) {
         return Err(Error::Eperm);
     }
-    let mut remaining = usize::try_from(len).map_err(|_| Error::Einval)?;
-    let mut offset = 0u64;
-    let mut scratch = [0u8; FILE_IO_CHUNK];
-    let mut total = 0usize;
-    while remaining > 0 {
-        let chunk = remaining.min(FILE_IO_CHUNK);
-        let count = file.read(&mut scratch[..chunk]).map_err(fs::map_error)?;
-        if count == 0 {
-            break;
+    let len = usize::try_from(len).map_err(|_| Error::Einval)?;
+    match object {
+        IoObject::File(file) => {
+            let mut remaining = len;
+            let mut offset = 0u64;
+            let mut scratch = [0u8; FILE_IO_CHUNK];
+            let mut total = 0usize;
+            while remaining > 0 {
+                let chunk = remaining.min(FILE_IO_CHUNK);
+                let count = file.read(&mut scratch[..chunk]).map_err(fs::map_error)?;
+                if count == 0 {
+                    break;
+                }
+                let destination = buffer.checked_add(offset).ok_or(Error::Efault)?;
+                mm::usercopy::copy_to_user(destination, &scratch[..count])
+                    .map_err(|_| Error::Efault)?;
+                offset += count as u64;
+                total += count;
+                remaining -= count;
+                if count < chunk {
+                    break;
+                }
+            }
+            Ok(total as u64)
         }
-        let destination = buffer.checked_add(offset).ok_or(Error::Efault)?;
-        mm::usercopy::copy_to_user(destination, &scratch[..count]).map_err(|_| Error::Efault)?;
-        offset += count as u64;
-        total += count;
-        remaining -= count;
-        if count < chunk {
-            break;
+        IoObject::Pipe(pipe) => {
+            // A pipe read returns one available chunk; the caller loops. The
+            // copy runs inside the pipe's read serialisation so a fault can
+            // never consume bytes.
+            let want = len.min(FILE_IO_CHUNK);
+            if want == 0 {
+                return Ok(0);
+            }
+            pipe.read_into(want, |bytes| {
+                mm::usercopy::copy_to_user(buffer, bytes).map_err(|_| Error::Efault)
+            })
+            .map(|count| count as u64)
         }
     }
-    Ok(total as u64)
 }
 
-/// `write(handle, buffer, len)`: copy user bytes into a file.
+/// `write(handle, buffer, len)`: copy user bytes into a file or pipe.
 fn file_write(
     process: *mut process::Process,
     handle_raw: u64,
     buffer: u64,
     len: u64,
+    flags: u64,
 ) -> Result<u64, Error> {
-    let (file, rights) = resolve_file(process, handle_raw)?;
+    if flags != 0 {
+        return Err(Error::Einval);
+    }
+    let (object, rights) = resolve_io(process, handle_raw)?;
     if !rights.contains(Rights::WRITE) {
         return Err(Error::Eperm);
     }
-    let mut remaining = usize::try_from(len).map_err(|_| Error::Einval)?;
-    let mut offset = 0u64;
-    let mut scratch = [0u8; FILE_IO_CHUNK];
-    let mut total = 0usize;
-    while remaining > 0 {
-        let chunk = remaining.min(FILE_IO_CHUNK);
-        let source = buffer.checked_add(offset).ok_or(Error::Efault)?;
-        mm::usercopy::copy_from_user(&mut scratch[..chunk], source).map_err(|_| Error::Efault)?;
-        let count = file.write(&scratch[..chunk]).map_err(fs::map_error)?;
-        offset += count as u64;
-        total += count;
-        remaining -= count;
-        if count < chunk {
-            break;
+    let len = usize::try_from(len).map_err(|_| Error::Einval)?;
+    match object {
+        IoObject::File(file) => {
+            let mut remaining = len;
+            let mut offset = 0u64;
+            let mut scratch = [0u8; FILE_IO_CHUNK];
+            let mut total = 0usize;
+            while remaining > 0 {
+                let chunk = remaining.min(FILE_IO_CHUNK);
+                let source = buffer.checked_add(offset).ok_or(Error::Efault)?;
+                mm::usercopy::copy_from_user(&mut scratch[..chunk], source)
+                    .map_err(|_| Error::Efault)?;
+                let count = file.write(&scratch[..chunk]).map_err(fs::map_error)?;
+                offset += count as u64;
+                total += count;
+                remaining -= count;
+                if count < chunk {
+                    break;
+                }
+            }
+            Ok(total as u64)
+        }
+        IoObject::Pipe(pipe) => {
+            let mut total = 0usize;
+            let mut scratch = [0u8; FILE_IO_CHUNK];
+            while total < len {
+                let chunk = (len - total).min(FILE_IO_CHUNK);
+                let source = buffer.checked_add(total as u64).ok_or(Error::Efault)?;
+                if mm::usercopy::copy_from_user(&mut scratch[..chunk], source).is_err() {
+                    return if total > 0 {
+                        Ok(total as u64)
+                    } else {
+                        Err(Error::Efault)
+                    };
+                }
+                let count = match pipe.write(&scratch[..chunk]) {
+                    Ok(count) => count,
+                    Err(error) => {
+                        return if total > 0 {
+                            Ok(total as u64)
+                        } else {
+                            Err(error)
+                        };
+                    }
+                };
+                total += count;
+                if count < chunk {
+                    break;
+                }
+            }
+            Ok(total as u64)
         }
     }
-    Ok(total as u64)
 }
 
 /// `seek(handle, offset, whence)`: reposition a file handle.
@@ -1063,6 +1160,66 @@ fn resolve_vmo(
         crate::kobject::KernelObject::Vmo(vmo) => Ok((vmo, rights)),
         _ => Err(Error::Einval),
     }
+}
+
+/// `pipe_create(out_ptr)`: create a pipe and write both endpoint handles.
+///
+/// The output is `[read handle u64 LE][write handle u64 LE]`. The read end
+/// carries `READ|DUP|TRANSFER`; the write end carries `WRITE|DUP|TRANSFER`.
+fn pipe_create(process: *mut process::Process, out_pointer: u64) -> Result<u64, Error> {
+    let process = ensure_process(process)?;
+    // SAFETY: `process` is the live process of the calling thread.
+    let used = unsafe { process::count_handles_of_kind(process, crate::kobject::KIND_PIPE) };
+    // SAFETY: as above.
+    let handles = unsafe { process::handle_count(process) };
+    if used + 2 > crate::limits::MAX_PIPES_PER_PROCESS
+        || handles + 2 > crate::limits::MAX_HANDLES_PER_PROCESS
+    {
+        return Err(Error::Enomem);
+    }
+    // SAFETY: as above.
+    let accounted = unsafe { process::accounted_pipe_bytes(process) };
+    if accounted + centaur_pipe::PIPE_CAPACITY as u64 > crate::limits::MAX_PIPE_BYTES_PER_PROCESS {
+        return Err(Error::Enomem);
+    }
+
+    let (read_end, write_end) = crate::pipe::Pipe::create();
+    // SAFETY: `process` is live and insert_handle serialises the table.
+    let read_handle = unsafe {
+        process::insert_handle(
+            process,
+            crate::kobject::KernelObject::Pipe(read_end),
+            Rights::READ | Rights::DUP | Rights::TRANSFER,
+        )?
+    };
+    // SAFETY: as above.
+    let write_handle = match unsafe {
+        process::insert_handle(
+            process,
+            crate::kobject::KernelObject::Pipe(write_end),
+            Rights::WRITE | Rights::DUP | Rights::TRANSFER,
+        )
+    } {
+        Ok(handle) => handle,
+        Err(error) => {
+            // SAFETY: the read handle has not escaped to userland.
+            unsafe { process::drop_handle_locked(process, read_handle) };
+            return Err(error);
+        }
+    };
+
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&read_handle.to_raw().to_le_bytes());
+    bytes[8..16].copy_from_slice(&write_handle.to_raw().to_le_bytes());
+    if mm::usercopy::copy_to_user(out_pointer, &bytes).is_err() {
+        // SAFETY: neither handle has escaped to userland; drop both.
+        unsafe {
+            process::drop_handle_locked(process, read_handle);
+            process::drop_handle_locked(process, write_handle);
+        }
+        return Err(Error::Efault);
+    }
+    Ok(0)
 }
 
 /// `channel_create(out_ptr)`: create a channel and write both endpoint handles.

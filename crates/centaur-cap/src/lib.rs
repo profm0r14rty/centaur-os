@@ -470,6 +470,34 @@ impl<T: Clone> HandleTable<T> {
         true
     }
 
+    /// Remove every live object matching `predicate` and return them.
+    ///
+    /// Matching slots are cleared, their delegation tokens dropped, and their
+    /// generations bumped, so any outstanding raw handle becomes stale. The
+    /// caller decides where to drop the returned objects; this is how a
+    /// process releases its pipe ends at exit without holding the table lock
+    /// while the ring is freed.
+    pub fn drain_where<F>(&mut self, mut predicate: F) -> Vec<T>
+    where
+        F: FnMut(&T) -> bool,
+    {
+        let mut drained = Vec::new();
+        for slot in &mut self.slots {
+            let Some(object) = slot.object.take() else {
+                continue;
+            };
+            if predicate(&object) {
+                slot.rights = Rights::empty();
+                slot.token = None;
+                slot.generation = slot.generation.wrapping_add(1);
+                drained.push(object);
+            } else {
+                slot.object = Some(object);
+            }
+        }
+        drained
+    }
+
     /// Iterate over the live objects in slot order.
     pub fn values(&self) -> impl Iterator<Item = &T> {
         self.slots.iter().filter_map(|slot| slot.object.as_ref())
@@ -509,6 +537,20 @@ mod tests {
         let handle = table.insert(Mock(7), Rights::READ | Rights::DUP);
         assert_eq!(table.get(handle), Some(&Mock(7)));
         assert_eq!(table.rights(handle), Some(Rights::READ | Rights::DUP));
+    }
+
+    #[test]
+    fn drain_where_removes_only_matching_handles() {
+        let mut table = HandleTable::new();
+        let pipe_a = table.insert(Mock(1), Rights::READ);
+        let other = table.insert(Mock(2), Rights::WRITE);
+        let pipe_b = table.insert(Mock(3), Rights::READ);
+        let drained = table.drain_where(|object| object.0 % 2 == 1);
+        assert_eq!(drained, alloc::vec![Mock(1), Mock(3)]);
+        assert_eq!(table.get(pipe_a), None);
+        assert_eq!(table.get(pipe_b), None);
+        assert_eq!(table.get(other), Some(&Mock(2)));
+        assert_eq!(table.len(), 1);
     }
 
     #[test]

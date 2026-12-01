@@ -18,5 +18,5 @@ pub mod parser;
 pub mod value;
 
 pub use editor::{Action, Completer, Key, LineEditor, NoCompleter};
-pub use eval::{normalize_path, render_value, Host, Shell};
+pub use eval::{normalize_path, render_value, Exec, Host, Shell};
 pub use value::{render_table, Table, Value};

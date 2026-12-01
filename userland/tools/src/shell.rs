@@ -4,36 +4,48 @@
 //! editor. Script mode executes a file and supports `expect TEXT` lines, which
 //! makes the utility regression script self-checking.
 //!
-//! External programs are spawned with a private log-channel endpoint in
-//! `CENTAUR_LOG`, so the shell captures their output, and with the root
-//! directory in `CENTAUR_ROOT`. Structured output (tab-separated with a header)
-//! is parsed back into a table, which is what lets `/bin/ls / | where ...`
-//! remain typed.
+//! External programs receive a stdin pipe when a stage feeds them and a stdout
+//! pipe for capture, advertised as `CENTAUR_STDIN`/`CENTAUR_STDOUT`; their
+//! stderr falls back to the shell's log sink. Structured output is decoded into
+//! values directly, while raw text keeps the tab-separated fallback.
 
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use centaur_abi::{CapTransfer, InputEvent, RIGHT_READ, RIGHT_WRITE};
 use centaur_shell_core::value::{parse_size, Value};
-use centaur_shell_core::{render_value, Completer, Host, LineEditor, Shell, Table};
+use centaur_shell_core::{render_value, Completer, Exec, Host, LineEditor, Shell, Table};
 use centaurlib::fs::{Dir, File};
-use centaurlib::{println, proc, sys};
+use centaurlib::stream::{Mode, StreamReader, StreamWriter, MAX_VALUES};
+use centaurlib::sync::SpinLock;
+use centaurlib::{println, sys};
 
 use crate::keys::KeyMapper;
 use crate::util;
 
-/// Maximum bytes captured from one external command.
-const MAX_CAPTURE: usize = 256 * 1024;
+/// Maximum raw bytes captured from one external command.
+const MAX_CAPTURE: usize = 4 * 1024 * 1024;
 
 /// The interactive prompt, coloured with the console's ANSI SGR support.
 const PROMPT: &str = "\x1b[1;36mcentaur\x1b[0m> ";
+
+/// One host-owned background job.
+struct JobEntry {
+    status: Arc<SpinLock<Option<i32>>>,
+    foreground: Arc<SpinLock<Option<u64>>>,
+}
 
 /// The capability-backed host.
 struct RealHost {
     root: u64,
     cwd: String,
     spawn_cap: u64,
+    foreground: Arc<SpinLock<Option<u64>>>,
+    jobs: BTreeMap<u32, JobEntry>,
+    next_job: u32,
 }
 
 impl RealHost {
@@ -42,6 +54,25 @@ impl RealHost {
             root: util::root(),
             cwd: util::cwd(),
             spawn_cap: centaurlib::args::env_u64("CENTAUR_SPAWN").unwrap_or(0),
+            foreground: Arc::new(SpinLock::new(None)),
+            jobs: BTreeMap::new(),
+            next_job: 1,
+        }
+    }
+
+    fn nested(
+        root: u64,
+        cwd: String,
+        spawn_cap: u64,
+        foreground: Arc<SpinLock<Option<u64>>>,
+    ) -> Self {
+        Self {
+            root,
+            cwd,
+            spawn_cap,
+            foreground,
+            jobs: BTreeMap::new(),
+            next_job: 1,
         }
     }
 
@@ -83,7 +114,7 @@ impl RealHost {
         ))
     }
 
-    /// Parse captured output into a table when it looks structured.
+    /// Parse captured text into a table when it looks structured.
     fn parse_output(captured: &[u8]) -> Value {
         let Ok(text) = core::str::from_utf8(captured) else {
             return Value::Bytes(captured.to_vec());
@@ -121,6 +152,28 @@ impl RealHost {
         }
         Value::Table(Table::new(columns, rows))
     }
+
+    fn job_entry(&self, id: u32) -> Option<&JobEntry> {
+        self.jobs.get(&id)
+    }
+}
+
+/// Capture a child's stdout: decoded values when structured, text otherwise.
+fn capture(reader: &mut StreamReader) -> centaurlib::Result<Value> {
+    match reader.mode()? {
+        Mode::Structured => {
+            let mut values = reader.values(MAX_VALUES)?;
+            Ok(match values.len() {
+                0 => Value::Str(String::new()),
+                1 => values.remove(0),
+                _ => Value::List(values),
+            })
+        }
+        Mode::Raw => {
+            let bytes = reader.read_to_end(MAX_CAPTURE)?;
+            Ok(RealHost::parse_output(&bytes))
+        }
+    }
 }
 
 impl Host for RealHost {
@@ -132,28 +185,27 @@ impl Host for RealHost {
         &mut self,
         name: &str,
         args: &[String],
-        _input: Option<Value>,
-    ) -> Result<Value, String> {
+        input: Option<Value>,
+    ) -> Result<Exec, String> {
         let program = if name.starts_with('/') {
             name.to_string()
         } else {
             alloc::format!("bin/{name}")
         };
-        let mut endpoints = [0u64; 2];
-        if sys::channel_create(&mut endpoints) < 0 {
-            return Err(String::from("cannot create capture channel"));
-        }
-        let (child_end, parent_end) = (endpoints[0], endpoints[1]);
-        let mut caps = alloc::vec![
-            CapTransfer {
-                handle: child_end,
-                rights: RIGHT_READ | RIGHT_WRITE,
-            },
-            CapTransfer {
-                handle: self.root,
-                rights: RIGHT_READ | RIGHT_WRITE,
-            },
-        ];
+        let output = centaurlib::pipe::create()
+            .map_err(|error| alloc::format!("{name}: cannot create pipe: {error}"))?;
+        let input_pipe = if input.is_some() {
+            Some(
+                centaurlib::pipe::create()
+                    .map_err(|error| alloc::format!("{name}: cannot create stdin pipe: {error}"))?,
+            )
+        } else {
+            None
+        };
+        let mut caps = alloc::vec![CapTransfer {
+            handle: self.root,
+            rights: RIGHT_READ | RIGHT_WRITE,
+        }];
         let spawn_index = caps.len() as u64;
         if self.spawn_cap != 0 {
             caps.push(CapTransfer {
@@ -161,12 +213,10 @@ impl Host for RealHost {
                 rights: RIGHT_READ | centaur_abi::RIGHT_DUP,
             });
         }
-        let log_value = util::decimal(0);
-        let root_value = util::decimal(1);
+        let root_value = util::decimal(0);
         let spawn_value = util::decimal(spawn_index);
         let cwd = self.cwd.clone();
         let mut env = alloc::vec![
-            ("CENTAUR_LOG", log_value.as_str()),
             ("CENTAUR_ROOT", root_value.as_str()),
             ("CENTAUR_PIPE", "1"),
             ("CENTAUR_STRUCTURED", "1"),
@@ -177,7 +227,12 @@ impl Host for RealHost {
         }
         let mut child_args: Vec<&str> = vec![name];
         child_args.extend(args.iter().map(String::as_str));
-        let child = match centaurlib::proc::spawn_with_cap(
+        let stdio = centaurlib::proc::Stdio {
+            stdin: input_pipe.as_ref().map(|pair| pair.read),
+            stdout: Some(output.write),
+            stderr: None,
+        };
+        let child = match centaurlib::proc::spawn_with_stdio(
             self.root,
             &program,
             &child_args,
@@ -185,62 +240,51 @@ impl Host for RealHost {
             &caps,
             self.spawn_cap,
             &program,
+            stdio,
         ) {
             Ok(child) => child,
             Err(error) => {
-                let _ = sys::cap_drop(child_end);
-                let _ = sys::cap_drop(parent_end);
+                let _ = sys::cap_drop(output.read);
+                let _ = sys::cap_drop(output.write);
+                if let Some(pair) = &input_pipe {
+                    let _ = sys::cap_drop(pair.read);
+                    let _ = sys::cap_drop(pair.write);
+                }
                 return Err(alloc::format!("{name}: {error}"));
             }
         };
-        // The child owns a duplicate of `child_end`; closing ours makes the
-        // capture channel report end-of-stream when the child exits.
-        let _ = sys::cap_drop(child_end);
-        let mut captured = Vec::new();
-        let mut buffer = [0u8; 2048];
-        let mut handles = [0u64; 8];
-        loop {
-            let count = sys::channel_recv(
-                parent_end,
-                &mut buffer,
-                &mut handles,
-                centaur_abi::CHANNEL_NONBLOCK,
-            );
-            if count > 0 {
-                if captured.len() + count as usize > MAX_CAPTURE {
-                    break;
-                }
-                captured.extend_from_slice(&buffer[..count as usize]);
-                continue;
-            }
-            if proc::is_zombie(child.pid) {
-                // The child's handles (and its channel end) are released when
-                // `wait` reaps it, so drain what is already queued first.
-                loop {
-                    let count = sys::channel_recv(
-                        parent_end,
-                        &mut buffer,
-                        &mut handles,
-                        centaur_abi::CHANNEL_NONBLOCK,
-                    );
-                    if count <= 0 {
-                        break;
-                    }
-                    captured.extend_from_slice(&buffer[..count as usize]);
-                }
-                break;
-            }
-            if count != -11 && count != 0 {
-                break;
-            }
-            sys::sleep_ns(1_000_000);
+        let _ = sys::cap_drop(output.write);
+        if let Some(pair) = &input_pipe {
+            let _ = sys::cap_drop(pair.read);
         }
-        let _ = sys::cap_drop(parent_end);
+        if let (Some(value), Some(pair)) = (input, &input_pipe) {
+            let mut writer = StreamWriter::new(pair.write);
+            let result = match &value {
+                Value::Str(_) | Value::Path(_) | Value::Bytes(_) => writer.write(&value.to_bytes()),
+                other => writer.emit(other),
+            };
+            if let Err(error) = result {
+                let _ = sys::cap_drop(pair.write);
+                let _ = sys::cap_drop(output.read);
+                let _ = child.kill();
+                return Err(alloc::format!("{name}: write stdin: {error}"));
+            }
+        }
+        if let Some(pair) = &input_pipe {
+            let _ = sys::cap_drop(pair.write);
+        }
+        // Spawn copies the capability. Closing the parent's copy is what lets
+        // the read end observe EOF when the child exits.
+        *self.foreground.lock() = Some(child.handle);
+        let mut reader = StreamReader::new(output.read);
+        let captured = capture(&mut reader);
+        let _ = sys::cap_drop(output.read);
         let status = child.wait().unwrap_or(-1);
-        if status != 0 {
-            return Err(alloc::format!("{name}: exited with status {status}"));
-        }
-        Ok(RealHost::parse_output(&captured))
+        *self.foreground.lock() = None;
+        Ok(Exec {
+            value: captured.map_err(|error| alloc::format!("{name}: {error}"))?,
+            status,
+        })
     }
 
     fn write_file(&mut self, path: &str, data: &[u8], append: bool) -> Result<(), String> {
@@ -248,8 +292,12 @@ impl Host for RealHost {
         let rel = self.relative(&absolute);
         let file = File::create(self.root, &rel).map_err(|error| error.to_string())?;
         if append {
-            let size = file.size().unwrap_or(0);
-            let _ = sys::seek(file.handle(), size as i64, centaur_abi::SEEK_SET);
+            // `File::create` holds only WRITE, so `stat` would be denied; seek
+            // to the end instead, which needs no extra right.
+            let end = sys::seek(file.handle(), 0, centaur_abi::SEEK_END);
+            if end < 0 {
+                return Err(String::from("cannot seek to the end of the file"));
+            }
         }
         file.write_all(data).map_err(|error| error.to_string())
     }
@@ -261,22 +309,77 @@ impl Host for RealHost {
         Some(absolute)
     }
 
-    fn spawn_background(&mut self, line: &str) -> Result<(), String> {
-        let line = line.to_string();
+    fn file_kind(&mut self, path: &str) -> Option<bool> {
+        let absolute = centaur_shell_core::normalize_path(path);
+        let rel = util::relative(&absolute);
+        if Dir::open(self.root, &rel).is_ok() {
+            return Some(false);
+        }
+        if File::open(self.root, &rel).is_ok() {
+            return Some(true);
+        }
+        None
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        let file = util::open(path).map_err(|error| error.to_string())?;
+        file.read_to_end(util::MAX_FILE)
+            .map_err(|error| error.to_string())
+    }
+
+    fn spawn_job(&mut self, line: &str) -> Result<u32, String> {
+        let id = self.next_job;
+        self.next_job = self.next_job.wrapping_add(1).max(1);
+        let status = Arc::new(SpinLock::new(None));
+        let foreground = Arc::new(SpinLock::new(None));
         let root = self.root;
         let cwd = self.cwd.clone();
         let spawn_cap = self.spawn_cap;
-        let spawn = centaurlib::rt::spawn_thread(move |_runtime| async move {
-            let mut host = RealHost {
-                root,
-                cwd: cwd.clone(),
-                spawn_cap,
-            };
+        let line = String::from(line);
+        let thread_status = Arc::clone(&status);
+        let thread_foreground = Arc::clone(&foreground);
+        let job_cwd = cwd.clone();
+        centaurlib::rt::spawn_thread(move |_runtime| async move {
+            let mut host = RealHost::nested(root, job_cwd.clone(), spawn_cap, thread_foreground);
             let mut shell = Shell::new();
-            shell.cwd = cwd;
+            shell.cwd = job_cwd;
             let _ = shell.execute(&line, &mut host);
-        });
-        spawn.map(|_| ()).map_err(|error| error.to_string())
+            *thread_status.lock() = Some(shell.last_status);
+        })
+        .map_err(|error| error.to_string())?;
+        self.jobs.insert(id, JobEntry { status, foreground });
+        Ok(id)
+    }
+
+    fn job_state(&mut self, id: u32) -> Option<i32> {
+        self.job_entry(id).and_then(|entry| *entry.status.lock())
+    }
+
+    fn wait_job(&mut self, id: u32) -> Option<i32> {
+        loop {
+            if let Some(status) = self.job_state(id) {
+                return Some(status);
+            }
+            sys::sleep_ns(10_000_000);
+        }
+    }
+
+    fn kill_job(&mut self, id: u32) -> Result<(), String> {
+        let entry = self
+            .jobs
+            .get(&id)
+            .ok_or_else(|| String::from("no such job"))?;
+        if let Some(handle) = *entry.foreground.lock() {
+            let _ = sys::kill(handle);
+        }
+        Ok(())
+    }
+
+    fn kill_foreground(&mut self) -> Result<(), String> {
+        if let Some(handle) = *self.foreground.lock() {
+            let _ = sys::kill(handle);
+        }
+        Ok(())
     }
 
     fn glob(&mut self, pattern: &str) -> Vec<String> {
@@ -306,6 +409,11 @@ impl Host for RealHost {
 
     fn environment(&mut self) -> Vec<(String, String)> {
         centaurlib::args::env_all()
+    }
+
+    fn report(&mut self, message: &str) {
+        let line = alloc::format!("{message}\n");
+        centaurlib::io::write_stderr_bytes(line.as_bytes());
     }
 }
 
@@ -432,7 +540,66 @@ pub fn main() {
         };
         run_script(path);
     }
+    if argv.get(1).map(String::as_str) == Some("-c") {
+        let Some(line) = argv.get(2) else {
+            util::fail("usage: cen -c COMMAND");
+        };
+        run_command_line(line);
+    }
+    if let Some(path) = argv.get(1) {
+        // `cen script.cen` runs a script; a bare `shell` stays interactive.
+        run_script(path);
+    }
     interactive();
+}
+
+/// Execute one command line in a fresh shell, for `watch` and scripts.
+fn run_command_line(line: &str) -> ! {
+    let mut host = RealHost::new();
+    let mut shell = Shell::new();
+    shell.cwd = host.cwd.clone();
+    match shell.execute(line, &mut host) {
+        Ok(Some(value)) => {
+            let rendered = render_value(&value);
+            util::out(&rendered);
+            if !rendered.ends_with('\n') {
+                util::out("\n");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => println!("{error}"),
+    }
+    centaurlib::exit(shell.last_status)
+}
+
+/// Execute buffered script lines and remember the last rendered value.
+fn run_buffer(
+    shell: &mut Shell,
+    host: &mut RealHost,
+    buffer: &mut String,
+    last: &mut String,
+    failures: &mut usize,
+) {
+    if buffer.trim().is_empty() {
+        buffer.clear();
+        return;
+    }
+    let text = core::mem::take(buffer);
+    match shell.execute_script(&text, host) {
+        Ok(Some(value)) => {
+            *last = render_value(&value);
+            util::out(last);
+            if !last.ends_with('\n') {
+                util::out("\n");
+            }
+        }
+        Ok(None) => last.clear(),
+        Err(error) => {
+            *failures += 1;
+            println!("ERROR: {error}");
+            last.clear();
+        }
+    }
 }
 
 /// Execute a script, honouring `expect TEXT` assertions.
@@ -453,12 +620,14 @@ fn run_script(path: &str) -> ! {
     let mut checks = 0usize;
     let mut failures = 0usize;
     let mut last = String::new();
+    let mut buffer = String::new();
     for (index, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if let Some(expected) = line.strip_prefix("expect ") {
+            run_buffer(&mut shell, &mut host, &mut buffer, &mut last, &mut failures);
             checks += 1;
             if last.contains(expected) {
                 println!("CHECK ok: {expected}");
@@ -473,22 +642,10 @@ fn run_script(path: &str) -> ! {
             }
             continue;
         }
-        match shell.execute(line, &mut host) {
-            Ok(Some(value)) => {
-                last = render_value(&value);
-                util::out(&last);
-                if !last.ends_with('\n') {
-                    util::out("\n");
-                }
-            }
-            Ok(None) => last.clear(),
-            Err(error) => {
-                failures += 1;
-                println!("ERROR line {}: {line}: {error}", index + 1);
-                last.clear();
-            }
-        }
+        buffer.push_str(raw);
+        buffer.push('\n');
     }
+    run_buffer(&mut shell, &mut host, &mut buffer, &mut last, &mut failures);
     if failures == 0 {
         println!("QTEST: utilities ok checks={checks}");
         centaurlib::exit(0);
@@ -533,6 +690,7 @@ fn interactive() -> ! {
                     util::out(&editor.render(PROMPT));
                 }
                 centaur_shell_core::Action::Cancel => {
+                    shell.cancel_foreground(&mut host);
                     util::out("\n");
                     util::out(PROMPT);
                 }

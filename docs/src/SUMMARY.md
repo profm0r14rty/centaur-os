@@ -29,6 +29,10 @@
 # Userland
 
 - [Userland and the shell](./userland.md)
+- [Shell reference](./shell.md)
+- [Scripting guide](./scripting.md)
+- [Pipe protocol](./pipe-protocol.md)
+- [Utilities reference](./utilities.md)
 - [Manifest and policy reference](./manifests.md)
 
 # Security

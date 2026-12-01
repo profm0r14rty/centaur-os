@@ -1,0 +1,15 @@
+[package]
+name = "centaur-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CentaurOS stream negotiation and typed value framing"
+
+[dependencies]
+centaur-value = { path = "../centaur-value" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

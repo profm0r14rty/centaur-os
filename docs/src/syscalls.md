@@ -89,6 +89,14 @@ See [CentaurFS](./centaurfs.md).
 
 ### Channels, signals, futexes, and VMOs
 
+`pipe_create(out)` writes `[read, write]` handles to the 16-byte user buffer.
+The read end carries `READ|DUP|TRANSFER`; the write end carries
+`WRITE|DUP|TRANSFER`. `read(handle, buffer, len, flags)` and
+`write(handle, buffer, len, flags)` accept either a file or a pipe; `flags`
+must be zero today. A pipe read returns one available chunk (at most 4 KiB) and
+zero at EOF; a pipe write blocks while the ring is full and returns `EPIPE`
+after the last read end closes. See [IPC](./ipc.md#pipes-and-structured-streams).
+
 `channel_create(out)` writes two endpoint handles to the 16-byte user buffer.
 `channel_send(end, data, len, handles, count, flags)` copies at most 4 KiB and
 moves up to eight `ChannelHandle { handle, rights }` entries out of the sender's
@@ -190,7 +198,17 @@ Four calls were appended for Phase R5:
 
 `NetAcquire` now accepts optional remote and listen strings, producing a
 scoped `Net` capability. `ProcSpawn` gained `spawn_cap`, `program`, and
-`program_len` fields at the end of `SpawnInfo`; the ABI version is 12.
+`program_len` fields at the end of `SpawnInfo`; the ABI version was 12.
+
+## Pipes and structured streams (ABI v13)
+
+`pipe_create(out)` (68) creates a byte-stream pipe and writes both capability
+handles. `read`/`write` gained a `flags` argument (zero in v13) and accept a
+pipe handle as well as a file. A process's pipe ends close when its last thread
+retires, so a reader observes EOF without the writer being reaped first. The
+wire format and `CENTAUR_STD*` convention are described in
+[IPC](./ipc.md#pipes-and-structured-streams) and
+[ADR-0038](./../adr/0038-pipe-objects-and-stream-negotiation.md).
 
 ### Error convention
 

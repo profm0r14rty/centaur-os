@@ -11,6 +11,7 @@ use centaur_vfs::FileHandle;
 
 use crate::channel::ChannelEnd;
 use crate::input::InputDevice;
+use crate::pipe::PipeEnd;
 use crate::process::Process;
 use crate::ring::Ring;
 use crate::signal::Signal;
@@ -43,6 +44,8 @@ pub const KIND_SOCKET: u32 = 9;
 pub const KIND_TRACE: u32 = 10;
 /// Object kind: a bounded program-spawn allowlist.
 pub const KIND_SPAWN: u32 = 11;
+/// Object kind: one end of a byte-stream pipe.
+pub const KIND_PIPE: u32 = 12;
 
 /// A marker object granting the tracing capability.
 ///
@@ -84,6 +87,8 @@ pub enum KernelObject {
     Trace(Arc<TraceCap>),
     /// A bounded program-spawn allowlist.
     Spawn(Arc<SpawnCap>),
+    /// One end of a byte-stream pipe.
+    Pipe(Arc<PipeEnd>),
 }
 
 // SAFETY: each variant is an `Arc` whose pointee has a matching `unsafe impl`
@@ -98,6 +103,7 @@ impl KernelObject {
         match self {
             KernelObject::Vmo(vmo) => vmo.size(),
             KernelObject::Ring(ring) => ring.vmo().size(),
+            KernelObject::Pipe(pipe) => pipe.accounted_bytes(),
             _ => 0,
         }
     }
@@ -117,6 +123,7 @@ impl KernelObject {
             KernelObject::Socket(_) => KIND_SOCKET,
             KernelObject::Trace(_) => KIND_TRACE,
             KernelObject::Spawn(_) => KIND_SPAWN,
+            KernelObject::Pipe(_) => KIND_PIPE,
         }
     }
 }

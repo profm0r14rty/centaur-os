@@ -65,6 +65,7 @@ mod panic;
 mod pci;
 mod percpu;
 mod phase4;
+mod pipe;
 mod power;
 mod process;
 #[cfg(feature = "qtest-r4")]

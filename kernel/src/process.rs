@@ -342,19 +342,28 @@ pub fn on_thread_retired(thread: *mut Thread) {
     if process.is_null() || unsafe { (*thread).exit_accounted.swap(true, Ordering::AcqRel) } {
         return;
     }
-    // SAFETY: `process` is kept alive by the registry until every thread has
-    // retired and the parent reaps it.
-    let process_ref = unsafe { &*process };
     // SAFETY: the scheduler passes a live thread object.
     let id = unsafe { (*thread).id };
     crate::futex::remove_thread(id);
-    {
-        let _guard = process_ref.threads_lock.lock();
-        // SAFETY: the lock serialises the list; the process is live.
-        unsafe { (*process).threads.retain(|queued| *queued != id) };
-    }
-    let remaining = process_ref.live_threads.fetch_sub(1, Ordering::AcqRel) - 1;
+    let remaining = {
+        // SAFETY: `process` is kept alive by the registry until every thread
+        // has retired and the parent reaps it.
+        let process_ref = unsafe { &*process };
+        {
+            let _guard = process_ref.threads_lock.lock();
+            // SAFETY: the lock serialises the list; the process is live.
+            unsafe { (*process).threads.retain(|queued| *queued != id) };
+        }
+        process_ref.live_threads.fetch_sub(1, Ordering::AcqRel) - 1
+    };
     if remaining == 0 {
+        // A zombie must not keep a pipe write end open, or a parent blocked in
+        // a pipe read could never observe EOF and never reach `wait`. Release
+        // pipe ends here, before the process is reaped. Other object kinds keep
+        // their existing reap-time lifetime.
+        release_pipe_ends(process);
+        // SAFETY: `process` is still a live registry entry.
+        let process_ref = unsafe { &*process };
         if process_ref
             .state
             .compare_exchange(
@@ -370,6 +379,26 @@ pub fn on_thread_retired(thread: *mut Thread) {
         }
         process_ref.exited.wake_all();
     }
+}
+
+/// Drop this process's pipe ends now that no thread can use them.
+///
+/// The table is drained under its lock, but the objects (and their 64 KiB
+/// rings) are dropped after the lock is released.
+fn release_pipe_ends(process: *mut Process) {
+    if process.is_null() {
+        return;
+    }
+    let drained = {
+        // SAFETY: the caller guarantees `process` is a live registry entry and
+        // all threads have retired, so no other user of its handle table runs.
+        let process_ref = unsafe { &mut *process };
+        let _guard = process_ref.handles_lock.lock();
+        process_ref
+            .handles
+            .drain_where(|object| matches!(object, KernelObject::Pipe(_)))
+    };
+    drop(drained);
 }
 
 /// Whether the current process has a pending kill.
@@ -693,6 +722,24 @@ pub unsafe fn accounted_vmo_bytes(process: *mut Process) -> u64 {
     process_ref
         .handles
         .values()
+        .filter(|object| matches!(object, KernelObject::Vmo(_) | KernelObject::Ring(_)))
+        .map(KernelObject::accounted_bytes)
+        .sum()
+}
+
+/// Bytes of pipe-ring storage referenced by the handle table.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn accounted_pipe_bytes(process: *mut Process) -> u64 {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &*process };
+    let _guard = process_ref.handles_lock.lock();
+    process_ref
+        .handles
+        .values()
+        .filter(|object| matches!(object, KernelObject::Pipe(_)))
         .map(KernelObject::accounted_bytes)
         .sum()
 }

@@ -88,9 +88,18 @@ cursor movement, history (`Up`/`Down`), `Ctrl-A`/`Ctrl-E`, `Ctrl-K`/`Ctrl-U`/
 `reboot`, and a small full-screen editor `ed` live in `/bin`. `centaurfetch`
 prints a system summary.
 
-When output is piped, utilities emit tab-separated rows with a header. The
-shell parses that back into a table, which is how `/bin/ls / | where size > 1kb`
-stays typed even though `ls` is a separate process.
+Phase R6 adds `grep` (linear-time Thompson NFA), `find`, `sort`, `uniq`, `wc`,
+`head`, `tail`, `cut`, `tr`, `diff` (Myers), `tree`, `less`, `which`, `env`,
+`sleep`, `kill`, `df`, `du`, `watch`, the `carc` archiver, and the `ctop`
+process view. `cen FILE` runs a script; `cen -c 'COMMAND'` runs one line. See
+the [Shell reference](./shell.md), [Scripting guide](./scripting.md), and
+generated [Utilities reference](./utilities.md).
+
+When output is piped, the producer negotiates raw or structured mode on the
+first byte. A structured producer emits binary frames that `centaurlib` decodes
+directly into typed values, so `/bin/ls / | where size > 1kb` keeps `size` a
+`Size` across a process boundary. A text-only producer still works: the shell
+strips the raw mode byte and parses the tab-separated text as before.
 
 ```text
 centaur> /bin/ls / | where size > 1kb | sort-by name
@@ -120,14 +129,17 @@ service on a normal boot.
 
 The shell's own capabilities come from init: a log endpoint, the root
 directory, and — for the interactive shell — the input device and a completion
-signal. External programs receive only the log endpoint and the root directory.
+signal. External programs receive the root directory and, per command, a pipe
+write end as `CENTAUR_STDOUT`. stderr falls back to the inherited log sink, so
+raw error text cannot corrupt a structured stdout stream.
 
 ## Log service
 
 Every service writes formatted output to the endpoint in `CENTAUR_LOG`.
-`/bin/logd` reads those messages and forwards them to the kernel console. The
-same mechanism gives the shell a private output channel for each external
-command, which is what makes structured pipelines possible.
+`/bin/logd` reads those messages and forwards them to the kernel console. A
+process that has a `CENTAUR_STDOUT` pipe writes there instead; `emit(value)`
+sends typed frames and `println!` sends raw text. Mixing the two is `EPROTO`.
+See [IPC and shared memory](./ipc.md#pipes-and-structured-streams).
 
 ## Shutting down
 

@@ -1,0 +1,12 @@
+[package]
+name = "centaur-regex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CentaurOS linear-time Thompson NFA regular expressions"
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true
