@@ -24,6 +24,7 @@ extern crate alloc;
 #[macro_use]
 mod bootmark;
 mod acpi;
+mod ahci;
 mod apic;
 mod bench;
 mod block;
@@ -519,6 +520,7 @@ extern "C" fn kmain_after_switch() -> ! {
         }
         pci::register_driver(virtio_blk::driver());
         pci::register_driver(nvme::driver());
+        pci::register_driver(ahci::driver());
         pci::register_driver(virtio_net::driver());
         let attached = pci::probe_drivers();
         info!(target: "driver", "{} PCI driver(s) attached", attached);
@@ -704,6 +706,15 @@ extern "C" fn kmain_after_switch() -> ! {
             cpu::halt_loop();
         }
         warn!(target: "nvme", "qtest NVMe self-test failed");
+    }
+
+    #[cfg(feature = "qtest-ahci")]
+    {
+        if ahci::self_test() {
+            cpu::isa_debug_exit(cpu::QTEST_AHCI);
+            cpu::halt_loop();
+        }
+        warn!(target: "ahci", "qtest AHCI self-test failed");
     }
 
     #[cfg(any(

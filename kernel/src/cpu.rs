@@ -217,6 +217,10 @@ pub const QTEST_NEGATIVE: u8 = 0x1D;
 #[cfg(feature = "qtest-pat")]
 pub const QTEST_PAT: u8 = 0x20;
 
+/// Exit code after the AHCI/SATA self-test (QEMU exit 67).
+#[cfg(feature = "qtest-ahci")]
+pub const QTEST_AHCI: u8 = 0x21;
+
 /// Execute `CPUID` with the supplied leaf and subleaf.
 pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
     let eax: u32;

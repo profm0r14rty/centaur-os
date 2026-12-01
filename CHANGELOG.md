@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - Phase R8
 
+### AHCI / SATA storage (MG R8.3)
+
+- New `centaur-ahci` crate: host-testable host/port register offsets and field
+  decoding, the 32-byte command header, the 20-byte H2D FIS, PRDT entries
+  (`bytes - 1` encoding, interrupt bit on the last entry), and IDENTIFY parsing
+  (model words, LBA28/48 capacity, 4 KiB logical sectors).
+- `kernel/src/ahci.rs` resets the HBA, enumerates ports, waits for the first
+  D2H FIS before trusting `PxSIG`, skips ATAPI, issues IDENTIFY, and implements
+  `BlockDevice` with `READ DMA EXT`/`WRITE DMA EXT`/`FLUSH CACHE EXT` using a
+  32 KiB bounce buffer and up to eight PRDT entries. MSI wakes the completion
+  poll; polling is the fallback.
+- Block registry: `root=ahci` (alias `sata`), and a `cfs-ahci` boot mounts a
+  CentaurFS image from the AHCI disk.
+- New qtest cases: `ahci` (explicit `-device ich9-ahci`, IDENTIFY, multi-entry
+  PRDT, 1000 random sectors), `ahci-poll` (same workload with MSI compiled out),
+  and `cfs-ahci` (`root=ahci`).
+
 ### ACPI and timer robustness (MG R8.2)
 
 - The FADT parser now exposes the DSDT address (`X_DSDT` preferred). A minimal

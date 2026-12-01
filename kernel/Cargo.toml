@@ -7,6 +7,7 @@ description = "The Chiron kernel for CentaurOS"
 
 [dependencies]
 centaur-abi = { path = "../crates/centaur-abi" }
+centaur-ahci = { path = "../crates/centaur-ahci" }
 centaur-acpi = { path = "../crates/centaur-acpi" }
 centaur-block = { path = "../crates/centaur-block" }
 centaur-cap = { path = "../crates/centaur-cap" }
@@ -60,6 +61,10 @@ qtest-input = []
 qtest-virtio-blk = []
 # Exercise the NVMe controller with interrupt-driven I/O (exit 49).
 qtest-nvme = []
+# Exercise the AHCI/SATA driver with 1000 random sectors (exit 67).
+qtest-ahci = []
+# Same AHCI run with MSI disabled, forcing the completion-poll fallback.
+qtest-ahci-poll = ["qtest-ahci"]
 # Power off through ACPI and expect QEMU to exit cleanly (exit 0).
 qtest-shutdown = []
 # Exercise the SMP scheduler, IPIs, and TLB shootdown on 4 CPUs.

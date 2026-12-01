@@ -20,6 +20,7 @@ they are listed separately and included in the total.
 | `centaur-acpi::madt` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-acpi::mcfg` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-acpi::sdt` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-ahci` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-alloc` | 24 | 24 | 5 | 5 | 2 | 31 |
 | `centaur-async` | 12 | 12 | 2 | 2 | 4 | 18 |
 | `centaur-async::timer` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -138,6 +139,7 @@ they are listed separately and included in the total.
 | `init::build` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::acpi` | 1 | 1 | 0 | 0 | 0 | 1 |
+| `kernel::ahci` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::apic` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::bench` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::block` | 0 | 0 | 0 | 0 | 0 | 0 |

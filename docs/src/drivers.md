@@ -14,7 +14,8 @@ userland
 kernel input capability ── PS/2 controller ── 8042 / IRQ1
   │
   ├── block registry ── virtio-blk ── modern virtio-pci ── split virtqueue
-  │                  └─ nvme       ── NVMe queues      ── PRP lists
+  │                  ├─ nvme       ── NVMe queues      ── PRP lists
+  │                  └─ ahci       ── AHCI HBA/ports   ── command list + PRDT
   │
   └── PCI bus ── ECAM (MCFG) or legacy 0xCF8/0xCFC
                  │
@@ -257,6 +258,46 @@ subtle and are covered by host tests:
 
 The driver exercises both the two-page and PRP-list paths in its self-test.
 
+## AHCI / SATA
+
+An AHCI function is matched by class `0x01`, subclass `0x06`, programming
+interface `0x01`, so ICH9 and third-party HBAs bind without a vendor table. The
+driver maps BAR5 (ABAR) with the guarded MMIO allocator and resets the HBA
+through `GHC.HR`, leaving `GHC.AE` set.
+
+Port enumeration reads `PxSSTS`: a port is a candidate when detection is `3`
+and power management is `1`. The signature is **not** read yet: `PxSIG` is
+undefined until the FIS receive engine has seen the device's first D2H FIS.
+The driver therefore allocates the command list (32 headers), FIS receive area
+(256 bytes), command table (128 bytes + PRDT), and a 32 KiB bounce buffer, sets
+`PxCLB`/`PxFB`, enables `FRE` and then `ST`, and waits for `PxIS.DHRS` or a
+non-`0xFFFFFFFF` signature. A port whose signature is not ATA (for example the
+q35 CD-ROM on ATAPI) is stopped and skipped, so an empty built-in controller
+does not stop a second controller with a disk from binding.
+
+Commands use slot 0 only:
+
+1. clear `PxIS`,
+2. zero the 32-byte header and the command table,
+3. write a 20-byte H2D register FIS (`IDENTIFY DEVICE`, `READ DMA EXT`,
+   `WRITE DMA EXT`, or `FLUSH CACHE EXT`),
+4. build a PRDT over the bounce buffer in 4 KiB segments (one entry for
+   IDENTIFY, up to eight for a 32 KiB transfer) with the interrupt bit on the
+   last entry,
+5. write the header (`CFL = 5`, `W` for writes, PRDT length, table address),
+6. set `PxCI` bit 0 and poll it with a 2 s deadline.
+
+`PxCI` polling is the fallback; when MSI is available the handler clears
+`PxIS` and wakes the waiter, so completion is observed immediately. NCQ is not
+used: one command in flight keeps the port state machine and the error paths
+simple. The structures and IDENTIFY decoding live in `centaur-ahci` with host
+tests, including the PRDT `bytes - 1` encoding.
+
+The `BlockDevice` implementation exposes 512-byte sectors and is selected with
+`root=ahci` (alias `sata`). The qtest case attaches a disk to an explicit
+`-device ich9-ahci` controller; `cfs-ahci` formats a CentaurFS image on that
+disk and boots with `root=ahci`.
+
 ## Block devices
 
 `centaur-block` defines the synchronous, object-safe interface:
@@ -272,8 +313,10 @@ pub trait BlockDevice: Send + Sync {
 ```
 
 `checked_range` rejects misaligned lengths and out-of-range LBAs before any
-hardware is touched. virtio-blk and NVMe both implement the trait; the kernel's
-block registry is the single place a future file system will consult.
+hardware is touched. virtio-blk, NVMe, and AHCI all implement the trait; the
+kernel's block registry is the single place the file system consults. The
+command-line names are `virtio`, `nvme`, and `ahci` (`sata`), with `disk` as
+the virtio-blk alias.
 
 ## RTC and power
 
@@ -282,11 +325,11 @@ required. `centaur_time::rtc` decodes BCD/binary and 12/24-hour fields, uses the
 FADT century register when present, and validates the calendar. The kernel
 exposes `time::wall_clock()`.
 
-Shutdown writes `SLP_TYP | SLP_EN` to the FADT PM1a/PM1b control blocks and
-falls back to QEMU's `0x604` port. Firmware AML is not parsed, so both the
-conventional S5 type (5) and QEMU's type (0) are attempted; a successful write
-powers off before the next one executes. Reset uses the FADT reset register,
-then the 8042 reset pulse, then a triple fault.
+Shutdown writes `SLP_TYP | SLP_EN` to the FADT PM1a/PM1b control blocks. The
+preferred values come from the DSDT `_S5` package found by the minimal scanner;
+a missing package falls back to the conventional type 5 and then to QEMU's 0.
+A successful write powers off before the next candidate executes. Reset uses
+the FADT reset register, then the 8042 reset pulse, then a triple fault.
 
 ## Testing
 
@@ -299,4 +342,9 @@ then the 8042 reset pulse, then a triple fault.
   - keys injected with the QEMU monitor `sendkey` command,
   - 1000 random sectors written, read back, and verified on virtio-blk,
   - interrupt-driven NVMe I/O including PRP lists,
+  - an AHCI disk on an explicit `-device ich9-ahci`: IDENTIFY, a multi-entry
+    PRDT transfer, and 1000 random sectors,
+  - the same AHCI workload with MSI compiled out (`ahci-poll`), forcing the
+    `PxCI` polling fallback,
+  - a CentaurFS image mounted with `root=ahci`,
   - an ACPI shutdown that exits QEMU with status 0.

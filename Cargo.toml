@@ -4,6 +4,7 @@ members = [
     "kernel",
     "tools",
     "crates/centaur-abi",
+    "crates/centaur-ahci",
     "crates/centaur-async",
     "crates/centaur-alloc",
     "crates/centaur-manifest",
@@ -46,6 +47,7 @@ members = [
 default-members = [
     "tools",
     "crates/centaur-abi",
+    "crates/centaur-ahci",
     "crates/centaur-async",
     "crates/centaur-alloc",
     "crates/centaur-manifest",

@@ -114,6 +114,8 @@ static TRACETEST_ISO: AtomicBool = AtomicBool::new(false);
 static BENCH_ISO: AtomicBool = AtomicBool::new(false);
 /// Make the snapshot-rollback entry the default Limine entry.
 static ROLLBACK_ISO: AtomicBool = AtomicBool::new(false);
+/// Boot the default entry with `root=ahci` (the CentaurFS-on-AHCI case).
+static AHCI_ROOT_ISO: AtomicBool = AtomicBool::new(false);
 /// Include `/etc/r4fpu`, so init runs the x87/SSE interleave test.
 static R4FPU_ISO: AtomicBool = AtomicBool::new(false);
 /// Include `/etc/r4fpu-avx`, so init runs the AVX variant.
@@ -1689,7 +1691,25 @@ expect 20\n";
         entries.len()
     );
 
-    if ROLLBACK_ISO.load(Ordering::Relaxed) {
+    if AHCI_ROOT_ISO.load(Ordering::Relaxed) {
+        let config = "timeout: 0\n\
+\n\
+/CentaurOS (AHCI root)\n\
+    protocol: limine\n\
+    kaslr: yes\n\
+    kernel_path: boot():/boot/chiron\n\
+    module_path: boot():/boot/initramfs.cpio\n\
+    cmdline: root=ahci\n\
+\n\
+/CentaurOS (Chiron)\n\
+    protocol: limine\n\
+    kaslr: yes\n\
+    kernel_path: boot():/boot/chiron\n\
+    module_path: boot():/boot/initramfs.cpio\n\
+    cmdline: root=virtio\n";
+        fs::write(iso_root.join("boot/limine.conf"), config)
+            .map_err(|e| format!("write AHCI-root limine.conf: {e}"))?;
+    } else if ROLLBACK_ISO.load(Ordering::Relaxed) {
         // The rollback entry becomes entry 0, which Limine boots by default.
         let config = "timeout: 0\n\
 \n\
@@ -2028,6 +2048,9 @@ const DEFAULT_CASES: &[&str] = &[
     "input",
     "virtio-blk",
     "nvme",
+    "ahci",
+    "ahci-poll",
+    "cfs-ahci",
     "net-arp",
     "net-stack",
     "net-tcp",
@@ -2069,6 +2092,9 @@ fn case_function(case: &str) -> Option<CaseFn> {
         "input" => input_case,
         "virtio-blk" => virtio_blk_case,
         "nvme" => nvme_case,
+        "ahci" => ahci_case,
+        "ahci-poll" => ahci_poll_case,
+        "cfs-ahci" => cfs_ahci_case,
         "net-arp" => net_arp_case,
         "net-stack" => net_stack_case,
         "net-tcp" => net_tcp_case,
@@ -2492,6 +2518,9 @@ const MATRIX_CASES: &[&str] = &[
     "input",
     "virtio-blk",
     "nvme",
+    "ahci",
+    "ahci-poll",
+    "cfs-ahci",
     "net-arp",
     "net-stack",
     "net-tcp",
@@ -2868,6 +2897,96 @@ fn nvme_case() -> Result<(), String> {
         None,
         120,
     )
+}
+
+/// Exercise the AHCI driver against an explicit ICH9 AHCI controller.
+///
+/// q35 already contains an AHCI function; a second controller is added with
+/// `-device ich9-ahci` and the disk is attached to its port 0. The driver must
+/// skip the empty built-in controller and bind the one with a drive.
+fn ahci_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-ahci.img");
+    create_disk(&disk, 8)?;
+    let extra = vec![
+        "-device".to_string(),
+        "ich9-ahci,id=ahci1".to_string(),
+        "-drive".to_string(),
+        format!("if=none,id=ah0,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "ide-hd,bus=ahci1.0,drive=ah0".to_string(),
+    ];
+    run_qtest_full(
+        "ahci",
+        &["qtest-ahci"],
+        &["QTEST: ahci ready blocks=", "QTEST: ahci ok sectors=1000"],
+        67,
+        None,
+        &extra,
+        true,
+        None,
+        240,
+    )
+}
+
+/// The same AHCI workload with MSI compiled out, exercising polling.
+fn ahci_poll_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-ahci-poll.img");
+    create_disk(&disk, 8)?;
+    let extra = vec![
+        "-device".to_string(),
+        "ich9-ahci,id=ahci1".to_string(),
+        "-drive".to_string(),
+        format!("if=none,id=ahp0,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "ide-hd,bus=ahci1.0,drive=ahp0".to_string(),
+    ];
+    run_qtest_full(
+        "ahci-poll",
+        &["qtest-ahci-poll"],
+        &["QTEST: ahci ready blocks=", "QTEST: ahci ok sectors=1000"],
+        67,
+        None,
+        &extra,
+        true,
+        None,
+        240,
+    )
+}
+
+/// Mount CentaurFS from the AHCI disk (`root=ahci`).
+fn cfs_ahci_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-cfs-ahci.img");
+    let _ = fs::remove_file(&disk);
+    mkdisk(&[
+        "--path".to_string(),
+        disk.display().to_string(),
+        "--size-mb".to_string(),
+        "16".to_string(),
+    ])?;
+    // The explicit controller stays empty; the disk is on the built-in q35
+    // controller, so the empty controller is skipped during probe.
+    let extra = vec![
+        "-device".to_string(),
+        "ich9-ahci,id=ahci1".to_string(),
+        "-drive".to_string(),
+        format!("if=none,id=ahcfs,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "ide-hd,bus=ide.0,drive=ahcfs".to_string(),
+    ];
+    AHCI_ROOT_ISO.store(true, Ordering::Relaxed);
+    let result = run_qtest_full(
+        "cfs-ahci",
+        &[],
+        &["QTEST: centaurfs mounted", "QTEST: boot ok"],
+        33,
+        None,
+        &extra,
+        true,
+        None,
+        300,
+    );
+    AHCI_ROOT_ISO.store(false, Ordering::Relaxed);
+    result
 }
 
 /// Boot twice on the same CentaurFS image and exercise persistence/rollback.

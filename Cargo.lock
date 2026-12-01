@@ -91,6 +91,10 @@ name = "centaur-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-ahci"
+version = "0.1.0"
+
+[[package]]
 name = "centaur-alloc"
 version = "0.1.0"
 dependencies = [
@@ -372,6 +376,7 @@ version = "0.1.0"
 dependencies = [
  "centaur-abi",
  "centaur-acpi",
+ "centaur-ahci",
  "centaur-block",
  "centaur-cap",
  "centaur-cpu",
