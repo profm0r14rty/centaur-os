@@ -20,6 +20,8 @@ use crate::{cpu, sched, thread, timer};
 pub struct Signal {
     signaled: AtomicBool,
     waiters: IrqSpinLock<WaitQueueState>,
+    /// Ring operations waiting for the signal to be set.
+    ops: crate::opwait::OpWaiters,
 }
 
 impl Signal {
@@ -28,6 +30,7 @@ impl Signal {
         Self {
             signaled: AtomicBool::new(false),
             waiters: IrqSpinLock::new(WaitQueueState::new()),
+            ops: crate::opwait::OpWaiters::new(),
         }
     }
 
@@ -40,7 +43,23 @@ impl Signal {
         for id in waiters {
             sched::wake(id);
         }
+        self.ops.wake_all();
         cpu::write_flags(flags);
+    }
+
+    /// Register a thread for a multi-object wait.
+    pub fn register_waiter(&self, id: u64) {
+        self.waiters.lock().push(id);
+    }
+
+    /// Remove a thread registered by [`Signal::register_waiter`].
+    pub fn unregister_waiter(&self, id: u64) {
+        let _ = self.waiters.lock().remove(id);
+    }
+
+    /// Ring operations waiting for this signal.
+    pub fn ops(&self) -> &crate::opwait::OpWaiters {
+        &self.ops
     }
 
     /// Clear the signal.

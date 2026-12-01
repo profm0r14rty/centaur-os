@@ -17,7 +17,7 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 13;
+pub const ABI_VERSION: u32 = 14;
 
 /// Human-readable kernel and ABI version returned by [`INFO_VERSION`].
 pub const VERSION_STRING: &str = "CentaurOS 0.1.0 (Chiron) x86_64";
@@ -168,11 +168,15 @@ pub enum Syscall {
     SpawnAcquire = 67,
     /// Create a byte-stream pipe and write both endpoint handles.
     PipeCreate = 68,
+    /// Wait for ring completions without submitting new work.
+    RingWait = 69,
+    /// Acquire a submission-queue poll grant (PID 1 only).
+    RingPollAcquire = 70,
 }
 
 impl Syscall {
     /// Total number of syscalls in this ABI revision (numbers 0..COUNT-1).
-    pub const COUNT: u64 = 69;
+    pub const COUNT: u64 = 71;
 
     /// Decode a raw syscall number, or `None` when it is not a known syscall.
     pub const fn from_u64(number: u64) -> Option<Self> {
@@ -246,6 +250,8 @@ impl Syscall {
             66 => Some(Self::CapRevoke),
             67 => Some(Self::SpawnAcquire),
             68 => Some(Self::PipeCreate),
+            69 => Some(Self::RingWait),
+            70 => Some(Self::RingPollAcquire),
             _ => None,
         }
     }
@@ -329,6 +335,12 @@ pub enum Error {
     Enotsup = 95,
     /// Timed out.
     Etimeout = 110,
+    /// Timer expired (a linked chain's deadline).
+    Etime = 62,
+    /// Operation already in progress; too late to cancel.
+    Ealready = 114,
+    /// Operation cancelled.
+    Ecanceled = 125,
 }
 
 impl Error {
@@ -378,6 +390,9 @@ impl Error {
             75 => Some(Self::Eoverflow),
             95 => Some(Self::Enotsup),
             110 => Some(Self::Etimeout),
+            62 => Some(Self::Etime),
+            114 => Some(Self::Ealready),
+            125 => Some(Self::Ecanceled),
             _ => None,
         }
     }
@@ -567,6 +582,59 @@ pub const RING_OP_TIMEOUT: u8 = 5;
 pub const RING_OP_FUTEX_WAIT: u8 = 6;
 /// Ring opcode: wait for a signal.
 pub const RING_OP_WAIT_SIGNAL: u8 = 7;
+/// Ring opcode: connect a TCP socket.
+pub const RING_OP_SOCKET_CONNECT: u8 = 8;
+/// Ring opcode: accept a TCP connection.
+pub const RING_OP_SOCKET_ACCEPT: u8 = 9;
+/// Ring opcode: send on a TCP socket.
+pub const RING_OP_SOCKET_SEND: u8 = 10;
+/// Ring opcode: receive from a TCP socket.
+pub const RING_OP_SOCKET_RECV: u8 = 11;
+/// Ring opcode: cancel pending operations by `user_data`.
+pub const RING_OP_CANCEL: u8 = 12;
+/// Ring opcode: arm a deadline for the rest of a linked chain.
+pub const RING_OP_LINK_TIMEOUT: u8 = 13;
+
+/// SQE flag: the next SQE is a linked successor.
+pub const RING_SQE_F_LINK: u8 = 1 << 0;
+/// SQE flag: `handle` is an index into the registered-file table.
+pub const RING_SQE_F_FIXED_FILE: u8 = 1 << 7;
+
+/// `ring_setup` flag: run a kernel thread that owns the submission queue.
+pub const RING_SETUP_SQPOLL: u32 = 1 << 0;
+/// `ring_enter` flag: poke the submission-queue poll thread.
+pub const RING_ENTER_WAKE: u32 = 1 << 0;
+/// Header flag: a poll thread owns the submission queue.
+pub const RING_HDR_SQPOLL: u32 = 1 << 0;
+
+/// `ring_setup` output flag: linked SQEs are supported.
+pub const RING_FEATURE_LINK: u32 = 1 << 0;
+/// `ring_setup` output flag: `CANCEL` is supported.
+pub const RING_FEATURE_CANCEL: u32 = 1 << 1;
+/// `ring_setup` output flag: registered buffers are supported.
+pub const RING_FEATURE_FIXED_BUFFERS: u32 = 1 << 2;
+/// `ring_setup` output flag: registered files are supported.
+pub const RING_FEATURE_FIXED_FILES: u32 = 1 << 3;
+/// `ring_setup` output flag: a submission-queue poll thread is available.
+pub const RING_FEATURE_SQPOLL: u32 = 1 << 4;
+/// `ring_setup` output flag: `ring_wait` blocks on the completion queue.
+pub const RING_FEATURE_WAIT: u32 = 1 << 5;
+
+/// `ring_register` kind: pin registered buffers.
+pub const RING_REGISTER_BUFFERS: u32 = 0;
+/// `ring_register` kind: register fixed files.
+pub const RING_REGISTER_FILES: u32 = 1;
+/// `ring_register` kind: unregister every buffer.
+pub const RING_REGISTER_UNREGISTER_BUFFERS: u32 = 2;
+/// `ring_register` kind: unregister every fixed file.
+pub const RING_REGISTER_UNREGISTER_FILES: u32 = 3;
+
+/// Largest number of concurrently pending operations one ring may own.
+pub const RING_MAX_PENDING: u32 = 16_384;
+/// Default pending-operation capacity when `ring_setup` passes zero.
+pub const RING_DEFAULT_PENDING: u32 = 256;
+/// Largest number of fixed files one ring may register.
+pub const RING_MAX_FIXED_FILES: u32 = 256;
 
 /// The setup record written by `ring_setup`.
 #[repr(C)]
@@ -894,7 +962,9 @@ mod tests {
         assert_eq!(Syscall::from_u64(66), Some(Syscall::CapRevoke));
         assert_eq!(Syscall::from_u64(67), Some(Syscall::SpawnAcquire));
         assert_eq!(Syscall::from_u64(68), Some(Syscall::PipeCreate));
-        assert_eq!(Syscall::from_u64(69), None);
+        assert_eq!(Syscall::from_u64(69), Some(Syscall::RingWait));
+        assert_eq!(Syscall::from_u64(70), Some(Syscall::RingPollAcquire));
+        assert_eq!(Syscall::from_u64(71), None);
         assert_eq!(Syscall::from_u64(u64::MAX), None);
     }
 

@@ -534,6 +534,16 @@ pub fn vmo_write(handle: u64, offset: u64, data: &[u8]) -> i64 {
 
 /// Create a ring and receive its mapping.
 pub fn ring_setup(sq_entries: u32, cq_entries: u32, setup: &mut RingSetup) -> i64 {
+    ring_setup_with_pending(sq_entries, cq_entries, 0, setup)
+}
+
+/// Create a ring with an explicit pending-operation capacity.
+pub fn ring_setup_with_pending(
+    sq_entries: u32,
+    cq_entries: u32,
+    pending_cap: u32,
+    setup: &mut RingSetup,
+) -> i64 {
     // SAFETY: the kernel writes exactly one `RingSetup`.
     unsafe {
         syscall(
@@ -543,9 +553,49 @@ pub fn ring_setup(sq_entries: u32, cq_entries: u32, setup: &mut RingSetup) -> i6
                 cq_entries as u64,
                 0,
                 setup as *mut RingSetup as u64,
-                0,
+                pending_cap as u64,
                 0,
             ],
+        ) as i64
+    }
+}
+
+/// Ask for a submission-queue poll thread. Requires a `RingPoll` capability.
+pub fn ring_setup_sqpoll(
+    sq_entries: u32,
+    cq_entries: u32,
+    poll_cap: u64,
+    setup: &mut RingSetup,
+) -> i64 {
+    // SAFETY: the kernel writes exactly one `RingSetup`.
+    unsafe {
+        syscall(
+            Syscall::RingSetup.number(),
+            [
+                sq_entries as u64,
+                cq_entries as u64,
+                centaur_abi::RING_SETUP_SQPOLL as u64,
+                setup as *mut RingSetup as u64,
+                0,
+                poll_cap,
+            ],
+        ) as i64
+    }
+}
+
+/// Acquire a submission-queue poll grant (PID 1 only).
+pub fn ring_poll_acquire() -> i64 {
+    // SAFETY: the syscall is safe to issue.
+    unsafe { syscall(Syscall::RingPollAcquire.number(), [0; 6]) as i64 }
+}
+
+/// Wait for ring completions without submitting new work.
+pub fn ring_wait(handle: u64, min_complete: u64, timeout_ns: u64) -> i64 {
+    // SAFETY: the syscall is safe to issue.
+    unsafe {
+        syscall(
+            Syscall::RingWait.number(),
+            [handle, min_complete, timeout_ns, 0, 0, 0],
         ) as i64
     }
 }
@@ -563,18 +613,36 @@ pub fn ring_enter(handle: u64, to_submit: u64, min_complete: u64, flags: u64) ->
 
 /// Register pinned buffers with a ring.
 pub fn ring_register(handle: u64, buffers: &[RingBuffer]) -> i64 {
-    // SAFETY: the kernel validates the descriptors.
+    ring_register_kind(
+        handle,
+        centaur_abi::RING_REGISTER_BUFFERS,
+        buffers.as_ptr() as u64,
+        buffers.len() as u64,
+    )
+}
+
+/// Register fixed files with a ring.
+pub fn ring_register_files(handle: u64, handles: &[u64]) -> i64 {
+    ring_register_kind(
+        handle,
+        centaur_abi::RING_REGISTER_FILES,
+        handles.as_ptr() as u64,
+        handles.len() as u64,
+    )
+}
+
+/// Release every registered buffer or fixed file.
+pub fn ring_unregister(handle: u64, kind: u32) -> i64 {
+    ring_register_kind(handle, kind, 0, 0)
+}
+
+/// The shared `ring_register` entry point.
+pub fn ring_register_kind(handle: u64, kind: u32, items: u64, count: u64) -> i64 {
+    // SAFETY: the kernel validates the descriptors and the count.
     unsafe {
         syscall(
             Syscall::RingRegister.number(),
-            [
-                handle,
-                buffers.as_ptr() as u64,
-                buffers.len() as u64,
-                0,
-                0,
-                0,
-            ],
+            [handle, kind as u64, items, count, 0, 0],
         ) as i64
     }
 }

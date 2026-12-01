@@ -152,6 +152,8 @@ pub fn ap_reload() -> Option<u32> {
 /// Increment the tick counter. Called from the trap dispatcher on the BSP.
 pub fn on_tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
+    // Ring deadlines are decided here and finalised by a thread.
+    crate::ring::on_tick();
 }
 
 /// Return the number of periodic ticks since boot.

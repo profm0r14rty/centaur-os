@@ -150,3 +150,144 @@ fn loom_cq_overflow_is_counted() {
         assert_eq!(queue.overflow.load(Ordering::Acquire), 1);
     });
 }
+
+// --- Models for the asynchronous execution path ---------------------------
+
+/// Model of the kernel's `(begin, complete)` versus `cancel` race.
+///
+/// The state byte starts at `Waiting`. One thread begins the operation and
+/// completes it; the other cancels it. Exactly one of them must reach a terminal
+/// state, and exactly one completion may be posted. This is the invariant that
+/// keeps a cancelled operation from also completing.
+struct OpStateModel {
+    state: AtomicUsize,
+    completions: AtomicUsize,
+}
+
+const WAITING: usize = 1;
+const RUNNING: usize = 2;
+const COMPLETED: usize = 3;
+const CANCELLED: usize = 4;
+
+impl OpStateModel {
+    fn new() -> Self {
+        Self {
+            state: AtomicUsize::new(WAITING),
+            completions: AtomicUsize::new(0),
+        }
+    }
+
+    fn compare_and_swap(&self, from: usize, to: usize) -> bool {
+        self.state
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// `Waiting | Pending -> Running`.
+    fn begin(&self) -> bool {
+        self.compare_and_swap(WAITING, RUNNING)
+    }
+
+    /// `Running -> Completed`, posting one completion on success.
+    fn complete(&self) -> bool {
+        if self.compare_and_swap(RUNNING, COMPLETED) {
+            self.completions.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+
+    /// `Waiting -> Cancelled`, posting one completion on success.
+    fn cancel(&self) -> bool {
+        if self.compare_and_swap(WAITING, CANCELLED) {
+            self.completions.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+}
+
+#[test]
+fn loom_cancel_and_complete_have_exactly_one_winner() {
+    loom::model(|| {
+        let model = Arc::new(OpStateModel::new());
+        let completer = {
+            let model = Arc::clone(&model);
+            loom::thread::spawn(move || {
+                if model.begin() {
+                    let _ = model.complete();
+                }
+            })
+        };
+        let canceller = {
+            let model = Arc::clone(&model);
+            loom::thread::spawn(move || {
+                let _ = model.cancel();
+            })
+        };
+        completer.join().expect("completer");
+        canceller.join().expect("canceller");
+
+        let state = model.state.load(Ordering::Acquire);
+        assert!(state == COMPLETED || state == CANCELLED, "state {state}");
+        assert_eq!(model.completions.load(Ordering::Acquire), 1);
+        // Once terminal, nothing else may transition.
+        assert!(!model.begin());
+        assert!(!model.complete());
+        assert!(!model.cancel());
+        assert_eq!(model.completions.load(Ordering::Acquire), 1);
+    });
+}
+
+/// Model of the bounded completion stash with two producers.
+///
+/// Loom checks that concurrent pushes never exceed the bound and that every
+/// accepted completion is drained exactly once.
+#[test]
+fn loom_stash_two_producers_bound_is_never_exceeded() {
+    loom::model(|| {
+        let stash = Arc::new(loom::sync::Mutex::new(alloc::collections::VecDeque::new()));
+        let capacity = 2usize;
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for producer in 0..2usize {
+            let stash = Arc::clone(&stash);
+            let accepted = Arc::clone(&accepted);
+            let dropped = Arc::clone(&dropped);
+            handles.push(loom::thread::spawn(move || {
+                for value in 0..2usize {
+                    let mut queue = stash.lock().unwrap();
+                    if queue.len() < capacity {
+                        queue.push_back(producer * 2 + value);
+                        drop(queue);
+                        accepted.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        drop(queue);
+                        dropped.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("producer");
+        }
+
+        let mut queue = stash.lock().unwrap();
+        assert!(queue.len() <= capacity);
+        let drained = queue.len();
+        let mut seen = Vec::new();
+        while let Some(value) = queue.pop_front() {
+            assert!(!seen.contains(&value), "duplicate {value}");
+            seen.push(value);
+        }
+        drop(queue);
+
+        assert_eq!(
+            accepted.load(Ordering::Acquire) + dropped.load(Ordering::Acquire),
+            4
+        );
+        assert_eq!(drained, accepted.load(Ordering::Acquire));
+    });
+}

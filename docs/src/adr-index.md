@@ -44,6 +44,7 @@ they change; a later ADR supersedes an earlier one.
 | 0036 | [Manifest v2 grants with scoped network and spawn capabilities](./../adr/0036-scoped-net-and-spawn-grants.md) | accepted |
 | 0037 | [Revocable capability delegation trees](./../adr/0037-revocable-capability-trees.md) | accepted |
 | 0038 | [Pipe objects and stream negotiation](./../adr/0038-pipe-objects-and-stream-negotiation.md) | accepted |
+| 0039 | [Kernel-owned pending ring operations](./../adr/0039-async-ring-operations.md) | proposed |
 
 ## Adding an ADR
 

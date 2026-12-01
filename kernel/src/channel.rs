@@ -58,6 +58,8 @@ struct Endpoint {
     incoming: IrqSpinLock<BoundedQueue<Message>>,
     /// Senders blocked on a full queue and receivers blocked on an empty one.
     waiters: IrqSpinLock<WaitQueueState>,
+    /// Ring operations waiting for the same state change.
+    ops: crate::opwait::OpWaiters,
     /// Set when the last handle to this endpoint is dropped.
     closed: AtomicBool,
 }
@@ -81,11 +83,13 @@ impl Channel {
                 Endpoint {
                     incoming: IrqSpinLock::new(BoundedQueue::new(CHANNEL_CAPACITY)),
                     waiters: IrqSpinLock::new(WaitQueueState::new()),
+                    ops: crate::opwait::OpWaiters::new(),
                     closed: AtomicBool::new(false),
                 },
                 Endpoint {
                     incoming: IrqSpinLock::new(BoundedQueue::new(CHANNEL_CAPACITY)),
                     waiters: IrqSpinLock::new(WaitQueueState::new()),
+                    ops: crate::opwait::OpWaiters::new(),
                     closed: AtomicBool::new(false),
                 },
             ],
@@ -114,6 +118,8 @@ impl Endpoint {
         let waiter = self.waiters.lock().pop();
         if let Some(id) = waiter {
             sched::wake(id);
+        } else {
+            self.ops.wake_one();
         }
     }
 
@@ -123,10 +129,31 @@ impl Endpoint {
         for id in waiters {
             sched::wake(id);
         }
+        self.ops.wake_all();
     }
 }
 
 impl ChannelEnd {
+    /// Register a thread for a multi-object wait on this end.
+    pub fn register_waiter(&self, id: u64) {
+        self.channel.endpoint(self.side).waiters.lock().push(id);
+    }
+
+    /// Remove a thread registered by [`ChannelEnd::register_waiter`].
+    pub fn unregister_waiter(&self, id: u64) {
+        let _ = self.channel.endpoint(self.side).waiters.lock().remove(id);
+    }
+
+    /// Ring operations waiting to receive on this end.
+    pub fn ops(&self) -> &crate::opwait::OpWaiters {
+        &self.channel.endpoint(self.side).ops
+    }
+
+    /// Ring operations waiting to send on this end.
+    pub fn peer_ops(&self) -> &crate::opwait::OpWaiters {
+        &self.channel.peer(self.side).ops
+    }
+
     /// Whether the peer side has no handles left.
     pub fn peer_closed(&self) -> bool {
         self.channel

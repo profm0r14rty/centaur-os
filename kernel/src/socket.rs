@@ -79,8 +79,13 @@ impl NetCap {
 pub struct SocketEntry {
     core: Mutex<Socket>,
     waiters: WaitQueue,
+    /// Ring operations waiting for this socket to change state.
+    ops: crate::opwait::OpWaiters,
     progress: AtomicU64,
     scope: Arc<NetCap>,
+    /// Set once a non-blocking connect has started, so a reset is reported as
+    /// `ECONNREFUSED` instead of restarting the handshake.
+    connect_started: core::sync::atomic::AtomicBool,
 }
 
 impl SocketEntry {
@@ -88,8 +93,10 @@ impl SocketEntry {
         Arc::new(Self {
             core: Mutex::new(core),
             waiters: WaitQueue::new(),
+            ops: crate::opwait::OpWaiters::new(),
             progress: AtomicU64::new(0),
             scope,
+            connect_started: core::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -111,6 +118,12 @@ impl SocketEntry {
     fn wake(&self) {
         self.progress.fetch_add(1, Ordering::Release);
         self.waiters.wake_all();
+        self.ops.wake_all();
+    }
+
+    /// Ring operations waiting for this socket.
+    pub fn ops(&self) -> &crate::opwait::OpWaiters {
+        &self.ops
     }
 
     fn wait_slice(&self) {
@@ -277,28 +290,43 @@ pub fn handle_tcp(packet: &centaur_net::ipv4::Packet<'_>) {
     }
 }
 
-/// Make a socket a TCP client connected to `remote`.
-pub fn connect(entry: &Arc<SocketEntry>, remote: Endpoint) -> Result<(), Error> {
+/// One non-blocking step of connecting a socket to `remote`.
+///
+/// Returns `Ok(true)` once the connection is established and `Ok(false)` while
+/// the handshake is still in flight. The first call starts the handshake.
+pub fn try_connect(entry: &Arc<SocketEntry>, remote: Endpoint) -> Result<bool, Error> {
     if !entry.scope.allows_connect(remote.address, remote.port) {
         return Err(Error::Eperm);
     }
+    start_service();
+    let mut core = entry.core.lock();
+    match core.state() {
+        State::Established => return Ok(true),
+        State::Listen => return Err(Error::Einval),
+        State::Closed => {
+            if entry.connect_started.swap(true, Ordering::AcqRel) {
+                return Err(Error::Econnrefused);
+            }
+        }
+        _ => return Ok(false),
+    }
     let local = Endpoint::new(local_ip(), entry.port());
-    let socket = Socket::new_active(
+    *core = Socket::new_active(
         SocketEntry::config(),
         local,
         remote,
         random_iss(),
         net::now_us(),
     );
-    *entry.core.lock() = socket;
-    start_service();
+    Ok(false)
+}
+
+/// Make a socket a TCP client connected to `remote`.
+pub fn connect(entry: &Arc<SocketEntry>, remote: Endpoint) -> Result<(), Error> {
     let deadline = timer::ticks().saturating_add(CONNECT_TIMEOUT_MS);
     loop {
-        let state = entry.core.lock().state();
-        match state {
-            State::Established => return Ok(()),
-            State::Closed | State::Listen => return Err(Error::Econnrefused),
-            _ => {}
+        if try_connect(entry, remote)? {
+            return Ok(());
         }
         if timer::ticks() >= deadline {
             entry.core.lock().abort();
@@ -347,46 +375,77 @@ pub fn listen(entry: &Arc<SocketEntry>) -> Result<(), Error> {
     }
 }
 
+/// One non-blocking step of accepting a connection.
+pub fn try_accept(entry: &Arc<SocketEntry>) -> Result<Option<Arc<SocketEntry>>, Error> {
+    start_service();
+    let core = entry.core.lock();
+    let state = core.state();
+    if state == State::Listen {
+        return Ok(None);
+    }
+    if state == State::Closed {
+        drop(core);
+        *entry.core.lock() = Socket::new_passive(
+            SocketEntry::config(),
+            Endpoint::new(local_ip(), entry.port()),
+            random_iss(),
+        );
+        return Ok(None);
+    }
+    if !(state.is_synchronized() || state == State::CloseWait) {
+        return Ok(None);
+    }
+    drop(core);
+    let mut core = entry.core.lock();
+    let connected = core::mem::replace(
+        &mut *core,
+        Socket::new_passive(
+            SocketEntry::config(),
+            Endpoint::new(local_ip(), entry.port()),
+            random_iss(),
+        ),
+    );
+    let child = SocketEntry::new(connected, Arc::clone(&entry.scope));
+    // Insert while the listener lock is held so the service thread cannot route
+    // the host's first data segment to the fresh passive socket and answer it
+    // with RST.
+    if !insert(Arc::clone(&child)) {
+        drop(core);
+        return Err(Error::Enfile);
+    }
+    drop(core);
+    entry.wake();
+    Ok(Some(child))
+}
+
 /// Wait for a connection and return a new connected socket.
 pub fn accept(entry: &Arc<SocketEntry>) -> Result<Arc<SocketEntry>, Error> {
-    start_service();
     loop {
-        {
-            let core = entry.core.lock();
-            if core.state() == State::Listen {
-                // Not yet.
-            } else if core.state().is_synchronized() || core.state() == State::CloseWait {
-                drop(core);
-                let mut core = entry.core.lock();
-                let connected = core::mem::replace(
-                    &mut *core,
-                    Socket::new_passive(
-                        SocketEntry::config(),
-                        Endpoint::new(local_ip(), entry.port()),
-                        random_iss(),
-                    ),
-                );
-                let child = SocketEntry::new(connected, Arc::clone(&entry.scope));
-                // Insert while the listener lock is held so the service thread
-                // cannot route the host's first data segment to the fresh
-                // passive socket and answer it with RST.
-                if !insert(Arc::clone(&child)) {
-                    drop(core);
-                    return Err(Error::Enfile);
-                }
-                drop(core);
-                entry.wake();
-                return Ok(child);
-            } else if core.state() == State::Closed {
-                drop(core);
-                *entry.core.lock() = Socket::new_passive(
-                    SocketEntry::config(),
-                    Endpoint::new(local_ip(), entry.port()),
-                    random_iss(),
-                );
-            }
+        if let Some(child) = try_accept(entry)? {
+            return Ok(child);
         }
         entry.wait_slice();
+    }
+}
+
+/// One non-blocking step of sending bytes.
+pub fn try_send(entry: &Arc<SocketEntry>, bytes: &[u8]) -> Result<Option<usize>, Error> {
+    let mut core = entry.core.lock();
+    match core.error() {
+        Some(centaur_net::NetError::Reset) => return Err(Error::Econnreset),
+        Some(_) => return Err(Error::Eio),
+        None => {}
+    }
+    if matches!(core.state(), State::Closed | State::Listen) {
+        return Err(Error::Enotconn);
+    }
+    let accepted = core.send(bytes);
+    drop(core);
+    if accepted > 0 {
+        entry.wake();
+        Ok(Some(accepted))
+    } else {
+        Ok(None)
     }
 }
 
@@ -394,54 +453,46 @@ pub fn accept(entry: &Arc<SocketEntry>) -> Result<Arc<SocketEntry>, Error> {
 pub fn send(entry: &Arc<SocketEntry>, bytes: &[u8]) -> Result<usize, Error> {
     let deadline = timer::ticks().saturating_add(30_000);
     loop {
-        let mut core = entry.core.lock();
-        match core.error() {
-            Some(centaur_net::NetError::Reset) => return Err(Error::Econnreset),
-            Some(_) => return Err(Error::Eio),
-            None => {}
+        if let Some(count) = try_send(entry, bytes)? {
+            return Ok(count);
         }
-        if matches!(core.state(), State::Closed | State::Listen) {
-            return Err(Error::Enotconn);
-        }
-        let accepted = core.send(bytes);
-        if accepted > 0 {
-            drop(core);
-            entry.wake();
-            return Ok(accepted);
-        }
-        drop(core);
         if timer::ticks() >= deadline {
             return Err(Error::Etimeout);
         }
-        entry.wake();
         entry.wait_slice();
     }
+}
+
+/// One non-blocking step of receiving bytes.
+pub fn try_recv(entry: &Arc<SocketEntry>, out: &mut [u8]) -> Result<Option<usize>, Error> {
+    let mut core = entry.core.lock();
+    match core.error() {
+        Some(centaur_net::NetError::Reset) => return Err(Error::Econnreset),
+        Some(_) => return Err(Error::Eio),
+        None => {}
+    }
+    let count = core.recv(out);
+    if count > 0 {
+        drop(core);
+        entry.wake();
+        return Ok(Some(count));
+    }
+    if core.is_eof() && core.recv_pending() == 0 {
+        return Ok(Some(0));
+    }
+    Ok(None)
 }
 
 /// Read received bytes, blocking until data or EOF.
 pub fn recv(entry: &Arc<SocketEntry>, out: &mut [u8]) -> Result<usize, Error> {
     let deadline = timer::ticks().saturating_add(30_000);
     loop {
-        let mut core = entry.core.lock();
-        match core.error() {
-            Some(centaur_net::NetError::Reset) => return Err(Error::Econnreset),
-            Some(_) => return Err(Error::Eio),
-            None => {}
-        }
-        let count = core.recv(out);
-        if count > 0 {
-            drop(core);
-            entry.wake();
+        if let Some(count) = try_recv(entry, out)? {
             return Ok(count);
         }
-        if core.is_eof() && core.recv_pending() == 0 {
-            return Ok(0);
-        }
-        drop(core);
         if timer::ticks() >= deadline {
             return Err(Error::Etimeout);
         }
-        entry.wake();
         entry.wait_slice();
     }
 }

@@ -24,6 +24,53 @@ use crate::{cpu, sched, thread, timer};
 /// The global futex bucket table.
 static FUTEX: IrqSpinLock<FutexTable> = IrqSpinLock::new(FutexTable::new());
 
+/// Ring operations waiting on a futex key.
+static FUTEX_OPS: IrqSpinLock<alloc::collections::BTreeMap<u64, alloc::vec::Vec<u64>>> =
+    IrqSpinLock::new(alloc::collections::BTreeMap::new());
+
+/// Physical key for a user address in `space`, used to share wakeups between
+/// processes that mapped the same page at different addresses.
+pub fn key_for(space: &crate::mm::address_space::AddressSpace, address: u64) -> Option<u64> {
+    let virtual_address = VirtAddr::try_new(address)?;
+    space
+        .translate(virtual_address)
+        .map(|translation| translation.physical.get())
+}
+
+/// Register a ring operation on a futex key.
+pub fn register_op(key: u64, token: u64) {
+    let mut table = FUTEX_OPS.lock();
+    let waiters = table.entry(key).or_default();
+    if !waiters.contains(&token) {
+        waiters.push(token);
+    }
+}
+
+/// Remove a ring operation from a futex key.
+pub fn remove_op(key: u64, token: u64) {
+    let mut table = FUTEX_OPS.lock();
+    if let Some(waiters) = table.get_mut(&key) {
+        waiters.retain(|&candidate| candidate != token);
+        if waiters.is_empty() {
+            table.remove(&key);
+        }
+    }
+}
+
+/// Take up to `count` ring operations waiting on `key`.
+fn take_ops(key: u64, count: usize) -> alloc::vec::Vec<u64> {
+    let mut table = FUTEX_OPS.lock();
+    let mut taken = alloc::vec::Vec::new();
+    if let Some(waiters) = table.get_mut(&key) {
+        let take = count.min(waiters.len());
+        taken.extend(waiters.drain(..take));
+        if waiters.is_empty() {
+            table.remove(&key);
+        }
+    }
+    taken
+}
+
 /// Convert a nanosecond timeout into an absolute tick deadline.
 ///
 /// `IPC_INFINITE` has no deadline. Zero means "poll once": the caller still
@@ -89,16 +136,25 @@ pub fn remove_thread(id: u64) {
 }
 
 /// Wake up to `count` waiters on `key` in FIFO order. Returns the number woken.
+///
+/// Threads and ring operations share the key: a `futex_wake` releases both, so a
+/// userland lock serves blocked threads and asynchronous waits alike.
 pub fn wake_key(key: u64, count: usize) -> usize {
     let flags = cpu::read_flags();
     cpu::disable_interrupts();
     let woken = FUTEX.lock().wake(key, count);
+    let queued = take_ops(key, count);
     cpu::write_flags(flags);
-    let count = woken.len();
+    let threads = woken.len();
     for id in woken {
         sched::wake(id);
     }
-    count
+    let operations = queued.len();
+    // Driven after interrupts are restored: a completion may allocate.
+    for token in queued {
+        crate::ring::op_ready(token);
+    }
+    threads + operations
 }
 
 /// `wait_on(address, expected, timeout_ns)`: sleep while the word is unchanged.

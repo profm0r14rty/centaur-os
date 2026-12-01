@@ -260,9 +260,64 @@ impl WaitQueue {
         cpu::disable_interrupts();
         let queued = self.state.lock().push(id);
         sched::sleep_until(deadline);
-        let timed_out = queued && self.state.lock().remove(id);
+        // A stale timer entry can wake the thread before the deadline; that is
+        // not a timeout.
+        let timed_out = queued && self.state.lock().remove(id) && sched::now_ticks() >= deadline;
         cpu::write_flags(flags);
         timed_out
+    }
+
+    /// Add `id` to the queue without sleeping. Used by multi-object waits that
+    /// register on several queues and then block once.
+    pub fn register(&self, id: u64) -> bool {
+        let flags = cpu::read_flags();
+        cpu::disable_interrupts();
+        let queued = self.state.lock().push(id);
+        cpu::write_flags(flags);
+        queued
+    }
+
+    /// Remove `id` from the queue after a multi-object wait.
+    pub fn unregister(&self, id: u64) {
+        let flags = cpu::read_flags();
+        cpu::disable_interrupts();
+        let _ = self.state.lock().remove(id);
+        cpu::write_flags(flags);
+    }
+
+    /// Block until `predicate` is true or `deadline` passes.
+    ///
+    /// The waiter is queued before the predicate is evaluated, so a completion
+    /// that lands between the caller's own check and this call either satisfies
+    /// the predicate here or wakes the thread afterwards. Returns `true` when the
+    /// predicate held, `false` on the deadline.
+    pub fn wait_for(&self, deadline: u64, predicate: &dyn Fn() -> bool) -> bool {
+        let id = thread::current_id();
+        let flags = cpu::read_flags();
+        cpu::disable_interrupts();
+        loop {
+            let queued = self.state.lock().push(id);
+            if predicate() {
+                if queued {
+                    self.state.lock().remove(id);
+                }
+                cpu::write_flags(flags);
+                return true;
+            }
+            sched::sleep_until(deadline);
+            // A thread can be woken by a stale timer entry left behind by an
+            // earlier wait (the scheduler does not remove an entry when a wait
+            // ends early). Only report a timeout when the deadline really
+            // passed; otherwise treat the wakeup as spurious and re-check.
+            let timed_out =
+                queued && self.state.lock().remove(id) && sched::now_ticks() >= deadline;
+            cpu::write_flags(flags);
+            if timed_out {
+                return predicate();
+            }
+            // Woken by a completion: loop and re-check.
+            cpu::disable_interrupts();
+        }
     }
 
     /// Wake the oldest waiter.

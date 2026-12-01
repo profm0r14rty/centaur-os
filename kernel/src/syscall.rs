@@ -269,6 +269,8 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             frame.rsi,
             frame.rdx,
             frame.r10,
+            frame.r8,
+            frame.r9,
         ),
         Some(Syscall::RingEnter) => ring_enter(
             cap::current_process(),
@@ -277,9 +279,21 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             frame.rdx,
             frame.r10,
         ),
-        Some(Syscall::RingRegister) => {
-            ring_register(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
-        }
+        Some(Syscall::RingPollAcquire) => ring_poll_acquire(cap::current_process()),
+        Some(Syscall::RingWait) => ring_wait(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
+        Some(Syscall::RingRegister) => ring_register(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
         Some(Syscall::Nop) => Ok(0),
         Some(Syscall::WaitMany) => wait_many_call(
             cap::current_process(),
@@ -1704,18 +1718,66 @@ fn allocate_ring_address(size: u64) -> Option<u64> {
     }
 }
 
-/// `ring_setup(sq_entries, cq_entries, flags, out)`.
+/// `ring_poll_acquire()`: create a submission-queue poll grant for PID 1.
+///
+/// A poll thread is kernel work created on behalf of one process, so the right
+/// is a capability: the grant is delegated like any other, one ring per grant.
+fn ring_poll_acquire(process: *mut process::Process) -> Result<u64, Error> {
+    use alloc::sync::Arc;
+
+    use crate::kobject::{KernelObject, RingPollCap};
+
+    let process = ensure_process(process)?;
+    // SAFETY: the syscall runs on behalf of this live process.
+    if unsafe { (*process).pid } != 1 {
+        return Err(Error::Eperm);
+    }
+    // SAFETY: PID 1 owns the handle table and insert_handle serialises it.
+    let handle = unsafe {
+        process::insert_handle(
+            process,
+            KernelObject::RingPoll(Arc::new(RingPollCap)),
+            Rights::READ | Rights::DUP | Rights::TRANSFER,
+        )?
+    };
+    Ok(handle.to_raw())
+}
+
+/// `ring_setup(sq_entries, cq_entries, flags, out, pending_cap, poll_cap)`.
 fn ring_setup(
     process: *mut process::Process,
     sq_entries: u64,
     cq_entries: u64,
     flags: u64,
     out_pointer: u64,
+    pending_cap: u64,
+    poll_cap: u64,
 ) -> Result<u64, Error> {
     let process = ensure_process(process)?;
-    if flags != 0 {
+    let flags = u32::try_from(flags).map_err(|_| Error::Einval)?;
+    if flags & !centaur_abi::RING_SETUP_SQPOLL != 0 {
         return Err(Error::Einval);
     }
+    // A submission-queue poll thread needs a grant, and the grant is consumed so
+    // one capability authorises one ring.
+    let poll_requested = flags & centaur_abi::RING_SETUP_SQPOLL != 0;
+    if poll_requested {
+        let (object, rights) = resolve_object(process, poll_cap)?;
+        if !rights.contains(Rights::READ) {
+            return Err(Error::Eperm);
+        }
+        if !matches!(object, crate::kobject::KernelObject::RingPoll(_)) {
+            return Err(Error::Einval);
+        }
+        // SAFETY: the syscall runs on behalf of this live process.
+        if !unsafe { process::drop_handle_locked(process, centaur_cap::Handle::from_raw(poll_cap)) }
+        {
+            return Err(Error::Ebadf);
+        }
+    } else if poll_cap != 0 {
+        return Err(Error::Einval);
+    }
+    let pending_cap = u32::try_from(pending_cap).map_err(|_| Error::Einval)?;
     let sq_entries = u32::try_from(sq_entries).map_err(|_| Error::Einval)?;
     let cq_entries = u32::try_from(cq_entries).map_err(|_| Error::Einval)?;
     let layout = RingLayout::new(sq_entries, cq_entries).map_err(|_| Error::Einval)?;
@@ -1728,7 +1790,10 @@ fn ring_setup(
     {
         return Err(Error::Enomem);
     }
-    let object = ring::Ring::create(sq_entries, cq_entries)?;
+    let object = ring::Ring::create(sq_entries, cq_entries, pending_cap)?;
+    if let Some(owner) = process::clone_current_process() {
+        object.set_owner(&owner);
+    }
 
     let mut base = None;
     let mut mapped = false;
@@ -1759,6 +1824,16 @@ fn ring_setup(
         return Err(Error::Enomem);
     }
     let base = base.ok_or(Error::Enomem)?;
+    if poll_requested && ring::poll::spawn(&object).is_err() {
+        // SAFETY: the mapping belongs to this process and the handle never
+        // escaped.
+        unsafe {
+            if let Some(address) = VirtAddr::try_new(base) {
+                let _ = (*process).address_space.unmap(address, layout.size);
+            }
+        }
+        return Err(Error::Enomem);
+    }
 
     let rights =
         Rights::READ | Rights::WRITE | Rights::MAP | Rights::WAIT | Rights::DUP | Rights::TRANSFER;
@@ -1777,7 +1852,12 @@ fn ring_setup(
         sq_offset: layout.sq_offset as u32,
         cq_offset: layout.cq_offset as u32,
         header_offset: layout.header_offset as u32,
-        flags: 0,
+        flags: centaur_abi::RING_FEATURE_LINK
+            | centaur_abi::RING_FEATURE_CANCEL
+            | centaur_abi::RING_FEATURE_FIXED_BUFFERS
+            | centaur_abi::RING_FEATURE_FIXED_FILES
+            | centaur_abi::RING_FEATURE_SQPOLL
+            | centaur_abi::RING_FEATURE_WAIT,
     };
     let mut bytes = [0u8; 40];
     bytes[0..8].copy_from_slice(&setup.handle.to_le_bytes());
@@ -1817,14 +1897,39 @@ fn ring_enter(
     let crate::kobject::KernelObject::Ring(ring) = object else {
         return Err(Error::Einval);
     };
-    ring.enter(process, to_submit, min_complete, flags)
+    // The ring already holds a weak reference to its owning process: upgrading it
+    // avoids a registry lock and scan on every submission.
+    let owner = ring.owner().ok_or(Error::Eperm)?;
+    ring.enter(owner, to_submit, min_complete, flags)
 }
 
-/// `ring_register(handle, buffers, count)`.
+/// `ring_wait(handle, min_complete, timeout_ns, flags)`.
+fn ring_wait(
+    process: *mut process::Process,
+    handle_raw: u64,
+    min_complete: u64,
+    timeout_ns: u64,
+    flags: u64,
+) -> Result<u64, Error> {
+    let (object, rights) = resolve_object(process, handle_raw)?;
+    if !rights.contains(Rights::READ) || !rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    let crate::kobject::KernelObject::Ring(ring) = object else {
+        return Err(Error::Einval);
+    };
+    if flags != 0 {
+        return Err(Error::Einval);
+    }
+    ring.wait(min_complete, timeout_ns)
+}
+
+/// `ring_register(handle, kind, items, count)`.
 fn ring_register(
     process: *mut process::Process,
     handle_raw: u64,
-    buffers_pointer: u64,
+    kind: u64,
+    items_pointer: u64,
     count: u64,
 ) -> Result<u64, Error> {
     let (object, rights) = resolve_object(process, handle_raw)?;
@@ -1834,10 +1939,39 @@ fn ring_register(
     let crate::kobject::KernelObject::Ring(ring) = object else {
         return Err(Error::Einval);
     };
+    let kind = u32::try_from(kind).map_err(|_| Error::Einval)?;
+    if kind == centaur_abi::RING_REGISTER_UNREGISTER_BUFFERS {
+        ring.unregister_buffers(process)?;
+        return Ok(0);
+    }
+    if kind == centaur_abi::RING_REGISTER_UNREGISTER_FILES {
+        ring.unregister_files();
+        return Ok(0);
+    }
     let count = usize::try_from(count).map_err(|_| Error::Einval)?;
-    if count == 0 || count > 64 {
+    if count == 0 {
         return Err(Error::Einval);
     }
+    if kind == centaur_abi::RING_REGISTER_FILES {
+        if count > ring::MAX_FIXED_FILES {
+            return Err(Error::Einval);
+        }
+        let mut handles = alloc::vec![0u64; count];
+        let byte_len = count.checked_mul(8).ok_or(Error::Einval)?;
+        // SAFETY: `handles` is a live `Vec<u64>` covering `byte_len` bytes.
+        let bytes =
+            unsafe { core::slice::from_raw_parts_mut(handles.as_mut_ptr().cast::<u8>(), byte_len) };
+        mm::usercopy::copy_from_user(bytes, items_pointer).map_err(|_| Error::Efault)?;
+        ring.register_files(process, &handles)?;
+        return Ok(0);
+    }
+    if kind != centaur_abi::RING_REGISTER_BUFFERS {
+        return Err(Error::Einval);
+    }
+    if count > 64 {
+        return Err(Error::Einval);
+    }
+    let buffers_pointer = items_pointer;
     let mut buffers = alloc::vec![RingBuffer::default(); count];
     let byte_len = count
         .checked_mul(core::mem::size_of::<RingBuffer>())

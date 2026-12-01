@@ -34,7 +34,9 @@ impl Runtime {
     pub fn new() -> Result<Self> {
         let ring = Ring::create(64, 128)?;
         let reactor = Rc::new(RefCell::new(ring));
-        let executor = Executor::from_shared(Rc::clone(&reactor));
+        // Timers live in the executor, so a sleep makes no system call until the
+        // executor blocks; the clock is read once per wakeup.
+        let executor = Executor::from_shared_with_clock(Rc::clone(&reactor), Rc::new(now_ns));
         Ok(Self { reactor, executor })
     }
 
@@ -61,10 +63,13 @@ impl Runtime {
     }
 
     /// Sleep for `nanos` nanoseconds.
+    ///
+    /// The executor's timer wheel drives this: it submits no ring operation and
+    /// makes no system call until the executor has to block.
     pub fn sleep(&self, nanos: u64) -> impl Future<Output = Result<()>> + 'static {
-        let future = self.op(Op::Timeout { nanos });
+        let sleep = self.executor.sleep(nanos);
         async move {
-            completion(future.await)?;
+            sleep.await;
             Ok(())
         }
     }
@@ -148,6 +153,64 @@ impl Runtime {
         }
     }
 
+    /// Connect a socket to an IPv4 address and port.
+    pub fn socket_connect(
+        &self,
+        handle: u64,
+        address: u32,
+        port: u16,
+    ) -> impl Future<Output = Result<()>> + 'static {
+        let operation = self.op(Op::SocketConnect {
+            handle,
+            address,
+            port,
+        });
+        async move {
+            completion(operation.await)?;
+            Ok(())
+        }
+    }
+
+    /// Accept one connection and return its new socket handle.
+    pub fn socket_accept(&self, handle: u64) -> impl Future<Output = Result<u64>> + 'static {
+        let operation = self.op(Op::SocketAccept { handle });
+        async move { completion(operation.await).map(|value| value as u64) }
+    }
+
+    /// Send `data` on a connected socket.
+    pub fn socket_send<'a>(
+        &self,
+        handle: u64,
+        data: &'a [u8],
+    ) -> impl Future<Output = Result<usize>> + 'a {
+        let operation = self.op(Op::SocketSend {
+            handle,
+            address: data.as_ptr() as u64,
+            length: data.len() as u32,
+        });
+        async move {
+            let _borrow = data;
+            completion(operation.await)
+        }
+    }
+
+    /// Receive into `buffer` from a connected socket.
+    pub fn socket_recv<'a>(
+        &self,
+        handle: u64,
+        buffer: &'a mut [u8],
+    ) -> impl Future<Output = Result<usize>> + 'a {
+        let operation = self.op(Op::SocketRecv {
+            handle,
+            address: buffer.as_mut_ptr() as u64,
+            length: buffer.len() as u32,
+        });
+        async move {
+            let _borrow = buffer;
+            completion(operation.await)
+        }
+    }
+
     /// Wait for a signal or until `timeout_ns` elapses.
     pub fn wait_signal(
         &self,
@@ -179,6 +242,12 @@ impl Runtime {
         }
     }
 }
+
+/// Poll a future once with a waker that does nothing.
+///
+/// Re-exported so a caller can submit an operation without driving it to
+/// completion, for example to test that dropping a pending future cancels it.
+pub use centaur_async::poll_once;
 
 /// Nanoseconds since boot.
 pub fn now_ns() -> u64 {

@@ -468,6 +468,7 @@ fn ring_once() {
         sys::yield_now();
     }
     ok &= sys::cap_drop(setup.handle) == 0;
+    ok &= ring_sqpoll_once();
 
     if ok {
         println!(
@@ -482,9 +483,116 @@ fn ring_once() {
     }
 }
 
+/// A ring whose submission queue the kernel polls.
+///
+/// Creating it consumes a `RingPoll` grant, so the call is capability-gated.
+/// After writing one SQE the producer only rings the doorbell: `to_submit` must
+/// be zero, because the poll thread is the only consumer of the queue.
+fn ring_sqpoll_once() -> bool {
+    let grant = sys::ring_poll_acquire();
+    if grant < 0 {
+        println!("QTEST: ring sqpoll skipped grant={grant}");
+        return true;
+    }
+    let mut setup = RingSetup::default();
+    let created =
+        sys::ring_setup_sqpoll(RING_SQ_ENTRIES, RING_CQ_ENTRIES, grant as u64, &mut setup);
+    if created < 0 {
+        println!("QTEST: ring sqpoll FAILED setup={created}");
+        let _ = sys::cap_drop(grant as u64);
+        return false;
+    }
+    let base = setup.base;
+    let sq_offset = setup.sq_offset as u64;
+    let cq_offset = setup.cq_offset as u64;
+    let sq_mask = RING_SQ_ENTRIES - 1;
+    let cq_mask = RING_CQ_ENTRIES - 1;
+    let sq_tail = ring_header_u32(base, 4);
+    let sq_head = ring_header_u32(base, 0);
+    let cq_tail = ring_header_u32(base, 12);
+    let cq_head = ring_header_u32(base, 8);
+
+    // Wait until the poll thread owns the queue.
+    // Sleep rather than yield: the poll thread is a fresh kernel thread and has
+    // to be scheduled at least once before it can own the queue.
+    let mut spins = 0u32;
+    while ring_header_u32(base, 32).load(Ordering::Acquire) & 1 == 0 && spins < 2_000 {
+        sys::sleep_ns(1_000_000);
+        spins += 1;
+    }
+    let flag = ring_header_u32(base, 32).load(Ordering::Acquire) & 1 == 1;
+    // Submitting directly must be refused while the poll thread owns the queue.
+    let refused = sys::ring_enter(setup.handle, 1, 0, 0) < 0;
+    let mut ok = flag && refused;
+
+    let marker = 0x5Au64;
+    write_sqe(
+        base,
+        sq_offset,
+        sq_tail.load(Ordering::Acquire),
+        sq_mask,
+        &nop_sqe(marker),
+    );
+    sq_tail.store(
+        sq_tail.load(Ordering::Acquire).wrapping_add(1),
+        Ordering::Release,
+    );
+
+    let mut spins = 0u32;
+    let mut seen = (0u64, 0i32);
+    while spins < 200_000 {
+        // The doorbell; it is idempotent and also wakes a sleeping poll thread.
+        let _ = sys::ring_enter(setup.handle, 0, 0, 1);
+        let tail = cq_tail.load(Ordering::Acquire);
+        let mut head = cq_head.load(Ordering::Relaxed);
+        while head != tail {
+            let entry = read_cqe(base, cq_offset, head, cq_mask);
+            if entry.0 == marker {
+                seen = entry;
+            }
+            head = head.wrapping_add(1);
+        }
+        if head != cq_head.load(Ordering::Relaxed) {
+            cq_head.store(head, Ordering::Release);
+        }
+        if seen.0 == marker {
+            break;
+        }
+        sys::sleep_ns(1_000_000);
+        spins += 1;
+    }
+    let completed = seen.0 == marker && seen.1 == 0;
+    let advanced = sq_head.load(Ordering::Acquire) >= 1;
+    ok &= completed && advanced;
+    let _ = sys::cap_drop(grant as u64);
+    let _ = sys::cap_drop(setup.handle);
+    if ok {
+        println!("QTEST: ring sqpoll ok");
+    } else {
+        println!(
+            "QTEST: ring sqpoll FAILED spins={spins} marker={} result={} flag={flag} refused={refused} completed={completed} advanced={advanced} head={}",
+            seen.0,
+            seen.1,
+            sq_head.load(Ordering::Acquire)
+        );
+    }
+    ok
+}
+
 // ---------------------------------------------------------------------------
 // Phase 8.3: wait_many and the ring/syscall benchmark
 // ---------------------------------------------------------------------------
+
+/// Write end of the channel the late sender uses.
+static WAIT_MANY_CHANNEL: AtomicU64 = AtomicU64::new(0);
+
+/// Send one byte after a short delay, so the waiter blocks first.
+extern "C" fn wait_many_sender() {
+    sys::sleep_ns(50_000_000);
+    let end = WAIT_MANY_CHANNEL.load(Ordering::Acquire);
+    let _ = sys::channel_send(end, b"y", &[], 0);
+    sys::thread_exit()
+}
 
 /// Exercise `wait_many` over signals and a channel end.
 fn wait_many_once() {
@@ -517,11 +625,44 @@ fn wait_many_once() {
         ok = false;
     }
 
+    // A blocking wait: register on an empty channel end, sleep, and wake when a
+    // second thread sends. This is the event-driven path, not the poll.
+    let mut endpoints = [0u64; 2];
+    if sys::channel_create(&mut endpoints) == 0 {
+        WAIT_MANY_CHANNEL.store(endpoints[0], Ordering::Release);
+        if sys::thread_create(wait_many_sender, 0) >= 0 {
+            let server = [endpoints[1]];
+            ok &= sys::wait_many(&server, 0, 2_000_000_000) == 0;
+            let mut buffer = [0u8; 4];
+            let mut caps = [0u64; 1];
+            ok &= sys::channel_recv(endpoints[1], &mut buffer, &mut caps, 0) == 1;
+        } else {
+            ok = false;
+        }
+        ok &= sys::cap_drop(endpoints[0]) == 0;
+        ok &= sys::cap_drop(endpoints[1]) == 0;
+    } else {
+        ok = false;
+    }
+
     if ok {
         println!("QTEST: wait_many ok");
     } else {
         println!("QTEST: wait_many FAILED");
     }
+}
+
+/// Derive the TSC frequency from the kernel's monotonic clock.
+fn tsc_hz_guest() -> u64 {
+    let cycles = rdtsc();
+    let nanos = centaurlib::rt::now_ns();
+    sys::sleep_ns(10_000_000);
+    let cycles = rdtsc().saturating_sub(cycles);
+    let nanos = centaurlib::rt::now_ns().saturating_sub(nanos);
+    if nanos == 0 {
+        return 3_000_000_000;
+    }
+    cycles.saturating_mul(1_000_000_000) / nanos
 }
 
 /// Read the time-stamp counter.
@@ -558,6 +699,74 @@ fn bench_once() {
         }
         _ => println!("QTEST: bench FAILED"),
     }
+}
+
+/// Submit `TOTAL` NOP SQEs through a ring whose queue a kernel thread owns, in
+/// batches of 32 with one doorbell each; returns nanoseconds per operation.
+fn sqpoll_bench_ns() -> Option<u64> {
+    const TOTAL: u64 = 1_000_000;
+    let hz = tsc_hz_guest();
+    let grant = sys::ring_poll_acquire();
+    if grant < 0 {
+        return None;
+    }
+    let mut setup = RingSetup::default();
+    if sys::ring_setup_sqpoll(128, 256, grant as u64, &mut setup) < 0 {
+        let _ = sys::cap_drop(grant as u64);
+        return None;
+    }
+    let base = setup.base;
+    let sq_offset = setup.sq_offset as u64;
+    let sq_mask = setup.sq_entries - 1;
+    let flags = ring_header_u32(base, 32);
+    let sq_tail = ring_header_u32(base, 4);
+    let sq_head = ring_header_u32(base, 0);
+    let cq_tail = ring_header_u32(base, 12);
+    let cq_head = ring_header_u32(base, 8);
+    let mut spins = 0u32;
+    while flags.load(Ordering::Acquire) & 1 == 0 && spins < 2_000 {
+        sys::sleep_ns(1_000_000);
+        spins += 1;
+    }
+    if flags.load(Ordering::Acquire) & 1 == 0 {
+        let _ = sys::cap_drop(grant as u64);
+        let _ = sys::cap_drop(setup.handle);
+        return None;
+    }
+    let sqe = nop_sqe(0);
+    let batch = 32u32;
+    let mut tail = 0u32;
+    let mut submitted = 0u64;
+    let start = rdtsc();
+    while submitted < TOTAL {
+        let count = u64::from(batch).min(TOTAL - submitted) as u32;
+        // Wait for room in the submission queue; the poll thread is the only
+        // consumer. The wait is bounded so a poll thread that never runs reports
+        // the measurement as unavailable instead of hanging the boot.
+        let mut stuck = 0u32;
+        while tail.wrapping_sub(sq_head.load(Ordering::Acquire)) >= setup.sq_entries {
+            core::hint::spin_loop();
+            stuck += 1;
+            if stuck > 20_000_000 {
+                let _ = sys::cap_drop(grant as u64);
+                let _ = sys::cap_drop(setup.handle);
+                println!("BENCH: ring_sqpoll_unavailable=1");
+                return None;
+            }
+        }
+        for _ in 0..count {
+            write_sqe(base, sq_offset, tail, sq_mask, &sqe);
+            tail = tail.wrapping_add(1);
+        }
+        sq_tail.store(tail, Ordering::Release);
+        let _ = sys::ring_enter(setup.handle, 0, 0, 1);
+        cq_head.store(cq_tail.load(Ordering::Acquire), Ordering::Release);
+        submitted += u64::from(count);
+    }
+    let cycles = rdtsc().saturating_sub(start);
+    let _ = sys::cap_drop(grant as u64);
+    let _ = sys::cap_drop(setup.handle);
+    Some(cycles.saturating_mul(1_000_000_000) / hz.max(1) / TOTAL)
 }
 
 /// Submit `TOTAL` NOP SQEs in batches of `batch`, returning cycles per op.
@@ -719,6 +928,28 @@ fn async_once(root: u64) {
         Err(error) => println!("QTEST: async FAILED runtime {error}"),
     }
 
+    // Cancellation safety: poll a future once so it submits, drop it, and check
+    // that the ring still works. Dropping must cancel the pending wait rather
+    // than leaving a buffer pinned and a slot charged.
+    let cancel_ok = match centaurlib::rt::Runtime::new() {
+        Ok(runtime) => {
+            let signal = centaurlib::sys::signal_create();
+            if signal < 0 {
+                false
+            } else {
+                let mut pending = alloc::boxed::Box::pin(
+                    runtime.wait_signal(signal as u64, centaur_abi::IPC_INFINITE),
+                );
+                let submitted = centaurlib::rt::poll_once(pending.as_mut()).is_pending();
+                drop(pending);
+                let recovered = matches!(runtime.block_on(runtime.sleep(2_000_000)), Ok(()));
+                let _ = centaurlib::sys::cap_drop(signal as u64);
+                submitted && recovered
+            }
+        }
+        Err(_) => false,
+    };
+
     // Each task sleeps on its own ring. The elapsed bound is generous because
     // TCG scheduling and a CentaurFS boot add overhead; the host executor tests
     // prove the strict timer ordering.
@@ -727,6 +958,7 @@ fn async_once(root: u64) {
         && completed == 3
         && reads == 3
         && bytes == expected_bytes
+        && cancel_ok
         && elapsed_ms < 600
     {
         println!(
@@ -735,8 +967,8 @@ fn async_once(root: u64) {
         );
     } else {
         println!(
-            "QTEST: async FAILED waited={} spawned={} completed={} reads={} bytes={} elapsed_ms={}",
-            waited, spawned, completed, reads, bytes, elapsed_ms
+            "QTEST: async FAILED waited={} spawned={} completed={} reads={} bytes={} cancel={} elapsed_ms={}",
+            waited, spawned, completed, reads, bytes, cancel_ok, elapsed_ms
         );
     }
 }
@@ -1205,6 +1437,11 @@ fn services_once(root: u64) {
 fn run_bench(root: u64, log: u64, without_log: bool) {
     if !exists(root, "etc/bench") || !exists(root, "bin/bench") {
         return;
+    }
+    // PID 1 is the only process that can hold a submission-queue poll grant, so
+    // the SQ-poll measurement happens here, before the bench child starts.
+    if let Some(ns) = sqpoll_bench_ns() {
+        println!("BENCH: ring_sqpoll_nop_ns={ns}");
     }
     if without_log {
         let caps = [CapTransfer {

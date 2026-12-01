@@ -138,8 +138,15 @@ extern "C" fn user_main() {
 
 `rt::spawn_thread(|runtime| async move { ... })` runs a task on its own kernel
 thread and ring, so timeouts and blocking receives genuinely overlap. The
-single-threaded executor multiplexes cooperative tasks; host tests in
-`centaur-async` show the scheduling and timer ordering with a mock ring.
+single-threaded executor multiplexes cooperative tasks.
+
+I/O futures never block the calling task: the ring admits the operation and the
+executor waits on its completion queue, so one thread can keep many operations
+in flight. Timers live in the executor rather than in the ring, so `sleep` costs
+one `nanosleep` for the whole wait instead of a system call per timer. Dropping a
+future before it completes asks the ring to cancel the operation, so an abandoned
+read does not keep a buffer pinned. Host tests in `centaur-async` show the
+scheduling, the timer ordering, and the cancel-on-drop path against a mock ring.
 
 ## 6. Ask for more only if you need it
 

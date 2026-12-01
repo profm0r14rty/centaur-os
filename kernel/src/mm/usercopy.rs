@@ -190,6 +190,83 @@ pub fn copy_to_user(destination: u64, source: &[u8]) -> Result<(), UserFault> {
     }
 }
 
+/// Copy `destination.len()` bytes from a user address in `space`.
+///
+/// This is the worker-thread path: it does not depend on the caller's `CR3`,
+/// because it resolves every chunk through the owning address space and copies
+/// through the physical direct map. The range must be pinned by the caller: a
+/// pin blocks `unmap` and `protect`, so a translation cannot change underneath
+/// the copy.
+pub fn copy_from_space(
+    space: &crate::mm::address_space::AddressSpace,
+    destination: &mut [u8],
+    source: u64,
+) -> Result<(), UserFault> {
+    let Some(source) = validate(source, destination.len()) else {
+        return Err(UserFault);
+    };
+    let mut offset = 0usize;
+    while offset < destination.len() {
+        let chunk = chunk_len(source + offset as u64, destination.len() - offset);
+        let Some(kernel) = resolve(space, source + offset as u64) else {
+            destination[offset..].fill(0);
+            return Err(UserFault);
+        };
+        // SAFETY: `kernel` points at `chunk` readable bytes of direct-mapped
+        // physical memory backing the pinned user page, and the destination is
+        // a distinct live kernel slice.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                kernel as *const u8,
+                destination[offset..].as_mut_ptr(),
+                chunk,
+            );
+        }
+        offset += chunk;
+    }
+    Ok(())
+}
+
+/// Copy `source` to a user address in `space`. See [`copy_from_space`].
+pub fn copy_to_space(
+    space: &crate::mm::address_space::AddressSpace,
+    destination: u64,
+    source: &[u8],
+) -> Result<(), UserFault> {
+    let Some(destination) = validate(destination, source.len()) else {
+        return Err(UserFault);
+    };
+    let mut offset = 0usize;
+    while offset < source.len() {
+        let chunk = chunk_len(destination + offset as u64, source.len() - offset);
+        let Some(kernel) = resolve(space, destination + offset as u64) else {
+            return Err(UserFault);
+        };
+        // SAFETY: `kernel` points at `chunk` writable bytes of direct-mapped
+        // physical memory backing the pinned user page, and `source` is a
+        // distinct live kernel slice.
+        unsafe {
+            core::ptr::copy_nonoverlapping(source[offset..].as_ptr(), kernel, chunk);
+        }
+        offset += chunk;
+    }
+    Ok(())
+}
+
+/// Bytes that can be copied from `address` without crossing a page boundary.
+fn chunk_len(address: u64, remaining: usize) -> usize {
+    let page_offset = (address & (centaur_mm::PAGE_SIZE - 1)) as usize;
+    (centaur_mm::PAGE_SIZE as usize - page_offset).min(remaining)
+}
+
+/// Translate one user address and return its direct-map kernel pointer.
+fn resolve(space: &crate::mm::address_space::AddressSpace, address: u64) -> Option<*mut u8> {
+    let virtual_address = VirtAddr::try_new(address)?;
+    let translation = space.translate(virtual_address)?;
+    let kernel = crate::mm::frame::phys_to_virt(translation.physical)?;
+    Some(kernel.get() as *mut u8)
+}
+
 fn validate(address: u64, length: usize) -> Option<u64> {
     if length > MAX_USER_COPY {
         return None;

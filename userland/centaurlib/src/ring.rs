@@ -43,6 +43,7 @@ pub struct Ring {
     header_offset: u64,
     next_token: u64,
     completions: BTreeMap<u64, i32>,
+    outstanding: usize,
 }
 
 impl Ring {
@@ -61,6 +62,7 @@ impl Ring {
             header_offset: setup.header_offset as u64,
             next_token: 0,
             completions: BTreeMap::new(),
+            outstanding: 0,
         })
     }
 
@@ -84,8 +86,13 @@ impl Ring {
     fn submit_raw(&mut self, op: Op) -> u64 {
         let token = self.next_token;
         self.next_token = self.next_token.wrapping_add(1);
-        if let Err(error) = self.push(op, token).and_then(|()| self.enter(1)) {
-            self.completions.insert(token, -(error.code() as i32));
+        match self.push(op, token).and_then(|()| self.enter(1)) {
+            Ok(()) => self.outstanding += 1,
+            Err(error) => {
+                // The submission never became an operation; report it as its own
+                // completion so the caller observes exactly one result.
+                self.completions.insert(token, -(error.code() as i32));
+            }
         }
         let _ = self.drain();
         token
@@ -93,7 +100,11 @@ impl Ring {
 
     /// Encode `op` into the next submission slot and publish the tail.
     fn push(&mut self, op: Op, token: u64) -> Result<()> {
-        let sqe = encode(op, token);
+        self.push_sqe(encode(op, token))
+    }
+
+    /// Write one raw SQE and publish the tail.
+    fn push_sqe(&mut self, sqe: Sqe) -> Result<()> {
         let tail = self.header(SQ_TAIL).load(Ordering::Relaxed);
         let head = self.header(SQ_HEAD).load(Ordering::Acquire);
         if tail.wrapping_sub(head) >= self.sq_entries {
@@ -120,6 +131,24 @@ impl Ring {
         Ok(())
     }
 
+    /// Ask the kernel to cancel the operation whose `user_data` is `token`.
+    ///
+    /// Called when a future is dropped before it completed. The kernel reports
+    /// `-ENOENT` when the operation is already gone and `-EALREADY` when it has
+    /// started; both are ignored, and the completion (if any) is discarded by
+    /// the drain.
+    pub fn cancel_operation(&mut self, token: u64) {
+        let sqe = Sqe {
+            opcode: centaur_ring::sqe::OP_CANCEL,
+            addr: token,
+            ..Sqe::default()
+        };
+        if self.push_sqe(sqe).is_ok() {
+            let _ = self.enter(1);
+        }
+        let _ = self.drain();
+    }
+
     /// Move every available completion into the token map.
     fn drain(&mut self) -> usize {
         let cq_tail = self.header(CQ_TAIL).load(Ordering::Acquire);
@@ -135,6 +164,7 @@ impl Ring {
             }
             let entry = Cqe::decode(&bytes);
             self.completions.insert(entry.user_data, entry.result);
+            self.outstanding = self.outstanding.saturating_sub(1);
             head = head.wrapping_add(1);
             count += 1;
         }
@@ -165,16 +195,29 @@ impl Reactor for Ring {
         self.completions.remove(&token)
     }
 
-    fn wait(&mut self) -> usize {
+    fn wait(&mut self, timeout_ns: Option<u64>) -> usize {
         let drained = self.drain();
         if drained > 0 {
             return drained;
         }
-        // Every operation is executed inside `ring_enter`, so a short sleep is
-        // enough to let another thread's completion land. This is a poll loop,
-        // not a busy spin.
-        sys::sleep_ns(1_000_000);
+        if self.outstanding == 0 {
+            // Nothing is in flight, so there is no completion to wait for: the
+            // executor is waiting on its own timer wheel. Sleep exactly as long
+            // as it asked and let it fire the timer. This is one `nanosleep` per
+            // timer event, not a poll loop.
+            let nanos = timeout_ns.unwrap_or(1_000_000);
+            sys::sleep_ns(nanos);
+            return 0;
+        }
+        // Wait on the completion queue with the executor's deadline. The kernel
+        // blocks until a completion lands or the deadline passes.
+        let timeout = timeout_ns.unwrap_or(centaur_abi::IPC_INFINITE);
+        let _ = sys::ring_wait(self.handle, 0, timeout);
         self.drain()
+    }
+
+    fn cancel(&mut self, token: u64) {
+        self.cancel_operation(token);
     }
 }
 

@@ -124,22 +124,35 @@ both processes map the same physical frames.
 
 ### Rings and `wait_many`
 
-`ring_setup(sq_entries, cq_entries, flags, out)` validates the geometry
-(power-of-two counts, `cq_entries >= sq_entries`), creates a VMO-backed ring,
-maps it writable, and writes a 40-byte `RingSetup` (`handle`, `base`,
+`ring_setup(sq_entries, cq_entries, flags, out, pending_cap)` validates the
+geometry (power-of-two counts, `cq_entries >= sq_entries`), creates a VMO-backed
+ring, maps it writable, and writes a 40-byte `RingSetup` (`handle`, `base`,
 `sq_entries`, `cq_entries`, `sq_offset`, `cq_offset`, `header_offset`, `flags`).
+`flags` is a feature mask on return. `pending_cap` bounds concurrent pending
+operations for the ring (0 = 256, maximum 16384). `RING_SETUP_SQPOLL` also needs
+a `RingPoll` grant handle in the last argument, which the call consumes.
 
-`ring_enter(handle, to_submit, min_complete, flags)` copies each 64-byte SQE
-into private memory before decoding, validates the opcode/handle/rights/buffer,
-executes it, and writes a 16-byte CQE. `min_complete` must not exceed
-`to_submit`; execution is synchronous today. Ring opcodes are `NOP`, `READ`,
-`WRITE`, `CHANNEL_SEND`, `CHANNEL_RECV`, `TIMEOUT`, `FUTEX_WAIT`, and
-`WAIT_SIGNAL`. A full CQ increments the overflow counter in the header instead
-of overwriting memory.
+`ring_enter(handle, to_submit, min_complete, flags)` copies each 64-byte SQE into
+private memory before decoding, validates the opcode/handle/rights/buffer, and
+either completes the operation or turns it into a kernel-owned pending
+operation. It returns the number submitted; `min_complete` (when non-zero) makes
+it wait for that many completions afterwards. `RING_ENTER_WAKE` rings the
+SQ-poll doorbell. Ring opcodes are `NOP`, `READ`, `WRITE`, `CHANNEL_SEND`,
+`CHANNEL_RECV`, `TIMEOUT`, `FUTEX_WAIT`, `WAIT_SIGNAL`, the four socket
+operations, `CANCEL`, and `LINK_TIMEOUT`. A full CQ counts the loss in the
+header's overflow counter instead of overwriting memory.
 
-`ring_register(handle, buffers, count)` copies an array of
-`RingBuffer { addr, len }` descriptors once, validates every page, and pins the
-ranges so `vmo_unmap`/`unmap` returns `EBUSY` while they are registered.
+`ring_wait(handle, min_complete, timeout_ns, flags)` blocks until that many
+completions are readable (zero means "any") with a nanosecond deadline, and
+returns how many are readable.
+
+`ring_register(handle, kind, items, count)` copies the item array once and
+registers pinned buffers (kind 0) or fixed files (kind 1), or releases either
+table (kinds 2 and 3). Registered buffers are pinned, so `vmo_unmap`/`unmap`
+returns `EBUSY` while they are registered, and so does a permission change.
+
+`ring_poll_acquire()` (PID 1 only) creates one `RingPoll` grant: the right to
+give one ring a submission-queue poll thread.
 
 `wait_many(handles, count, mask, timeout_ns)` returns the index of the first
 ready signal, channel end, or ring selected by `mask` (zero selects all). It

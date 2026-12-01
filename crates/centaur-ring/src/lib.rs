@@ -7,8 +7,12 @@
 //! * [`sqe`] and [`cqe`] are explicit little-endian codecs for the 64-byte and
 //!   16-byte entries.
 //! * [`index`] is the free-running index arithmetic, including wraparound.
+//! * [`state`] is the pending-operation state machine, [`stash`] is the bounded
+//!   completion FIFO every context posts through, and [`link`] is the linked
+//!   chain bookkeeping.
 //! * the `loom` module (test builds with `--cfg loom`) model-checks the
-//!   single-producer/single-consumer publication order.
+//!   single-producer/single-consumer publication order, the cancel/complete
+//!   race, and a multi-producer stash.
 //!
 //! The kernel copies an SQE into a private `[u8; 64]` before calling
 //! [`sqe::Sqe::decode`], so the codec itself never touches user memory.
@@ -24,6 +28,10 @@ extern crate alloc;
 pub mod cqe;
 pub mod index;
 pub mod layout;
+pub mod link;
+pub mod sqe;
+pub mod stash;
+pub mod state;
+
 #[cfg(all(test, loom))]
 mod loom_model;
-pub mod sqe;

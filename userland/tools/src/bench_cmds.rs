@@ -113,8 +113,28 @@ fn write_sqe(base: u64, sq_offset: u64, index: u32, mask: u32, bytes: &[u8; 64])
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, 64) };
 }
 
-/// Measure a NOP submitted through a ring, in 32-entry batches.
-fn ring_nop(hz: u64) -> Option<u64> {
+/// Encode one SQE with the fields the ring benchmarks need.
+fn encode_sqe(
+    opcode: u8,
+    handle: u64,
+    address: u64,
+    length: u32,
+    offset: u64,
+    token: u64,
+) -> [u8; 64] {
+    let mut bytes = [0u8; 64];
+    bytes[0] = opcode;
+    bytes[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
+    bytes[8..16].copy_from_slice(&token.to_le_bytes());
+    bytes[16..24].copy_from_slice(&handle.to_le_bytes());
+    bytes[24..32].copy_from_slice(&address.to_le_bytes());
+    bytes[32..36].copy_from_slice(&length.to_le_bytes());
+    bytes[40..48].copy_from_slice(&offset.to_le_bytes());
+    bytes
+}
+
+/// Submit `RING_OPS` NOP SQEs in batches of `batch`; nanoseconds per operation.
+fn ring_batch_ns(hz: u64, batch: u32) -> Option<u64> {
     let mut setup = RingSetup::default();
     if sys::ring_setup(128, 256, &mut setup) < 0 {
         return None;
@@ -130,22 +150,97 @@ fn ring_nop(hz: u64) -> Option<u64> {
     let mut submitted = 0u64;
     let start = rdtsc();
     while submitted < RING_OPS {
-        let count = 32u64.min(RING_OPS - submitted);
+        let count = u64::from(batch).min(RING_OPS - submitted) as u32;
         for _ in 0..count {
             write_sqe(base, sq_offset, tail, mask, &sqe);
             tail = tail.wrapping_add(1);
         }
         sq_tail.store(tail, Ordering::Release);
-        if sys::ring_enter(setup.handle, count, 0, 0) != count as i64 {
+        if sys::ring_enter(setup.handle, u64::from(count), 0, 0) != i64::from(count) {
             let _ = sys::cap_drop(setup.handle);
             return None;
         }
         cq_head.store(cq_tail.load(Ordering::Acquire), Ordering::Release);
-        submitted += count;
+        submitted += u64::from(count);
     }
     let cycles = rdtsc().saturating_sub(start);
     let _ = sys::cap_drop(setup.handle);
     Some(ns_per(hz, cycles, RING_OPS))
+}
+
+/// 4 KiB page-cache reads: through `read` and through the ring, over `bin/init`.
+fn pagecache_read_ns(hz: u64) -> Option<(u64, u64)> {
+    const READS: u64 = 20_000;
+    let root = centaurlib::fs::root_handle();
+    let Ok(file) = File::open_at(root, b"bin/init", OPEN_READ, RIGHT_READ) else {
+        return None;
+    };
+    let mut buffer = vec![0u8; 4096];
+    let _ = file.seek(0);
+    let _ = file.read(&mut buffer);
+
+    let start = rdtsc();
+    for _ in 0..READS {
+        let _ = file.seek(0);
+        let _ = file.read(&mut buffer);
+    }
+    let sync_cycles = rdtsc().saturating_sub(start);
+
+    let mut setup = RingSetup::default();
+    if sys::ring_setup(16, 32, &mut setup) < 0 {
+        return Some((ns_per(hz, sync_cycles, READS), 0));
+    }
+    let base = setup.base;
+    let sq_offset = u64::from(setup.sq_offset);
+    let mask = setup.sq_entries - 1;
+    let sq_tail = header_u32(base, 4);
+    let cq_tail = header_u32(base, 12);
+    let cq_head = header_u32(base, 8);
+    let sqe = encode_sqe(
+        1,
+        file.handle(),
+        buffer.as_mut_ptr() as u64,
+        buffer.len() as u32,
+        0,
+        0,
+    );
+    let batch = 8u64;
+    let mut tail = 0u32;
+    let mut submitted = 0u64;
+    let mut failed = false;
+    let start = rdtsc();
+    while submitted < READS {
+        let count = batch.min(READS - submitted) as u32;
+        for _ in 0..count {
+            write_sqe(base, sq_offset, tail, mask, &sqe);
+            tail = tail.wrapping_add(1);
+        }
+        sq_tail.store(tail, Ordering::Release);
+        if sys::ring_enter(setup.handle, u64::from(count), 0, 0) != i64::from(count) {
+            failed = true;
+            break;
+        }
+        if sys::ring_wait(setup.handle, u64::from(count), centaur_abi::IPC_INFINITE) < 0 {
+            failed = true;
+            break;
+        }
+        cq_head.store(cq_tail.load(Ordering::Acquire), Ordering::Release);
+        submitted += u64::from(count);
+    }
+    let ring_cycles = if failed {
+        0
+    } else {
+        rdtsc().saturating_sub(start)
+    };
+    let _ = sys::cap_drop(setup.handle);
+    Some((
+        ns_per(hz, sync_cycles, READS),
+        if failed {
+            0
+        } else {
+            ns_per(hz, ring_cycles, READS)
+        },
+    ))
 }
 
 /// Measure sequential and random CFS operations.
@@ -248,8 +343,18 @@ pub fn main() {
     if let Some(value) = context_switch(hz) {
         println!("BENCH: context_switch_ns={value}");
     }
-    if let Some(value) = ring_nop(hz) {
-        println!("BENCH: ring_nop_ns={value}");
+    for batch in [1u32, 32, 128] {
+        if let Some(value) = ring_batch_ns(hz, batch) {
+            println!("BENCH: ring_nop{batch}_ns={value}");
+        }
+    }
+    if let Some((sync, ring)) = pagecache_read_ns(hz) {
+        println!("BENCH: pagecache_read_sync_ns={sync}");
+        if ring != 0 {
+            println!("BENCH: pagecache_read_ring_ns={ring}");
+        } else {
+            println!("BENCH: pagecache_read_ring_failed=1");
+        }
     }
     cfs(hz);
 

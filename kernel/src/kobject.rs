@@ -46,6 +46,8 @@ pub const KIND_TRACE: u32 = 10;
 pub const KIND_SPAWN: u32 = 11;
 /// Object kind: one end of a byte-stream pipe.
 pub const KIND_PIPE: u32 = 12;
+/// A submission-queue poll grant for one ring.
+pub const KIND_RINGPOLL: u32 = 13;
 
 /// A marker object granting the tracing capability.
 ///
@@ -54,6 +56,11 @@ pub const KIND_PIPE: u32 = 12;
 /// other kernel object.
 #[derive(Debug)]
 pub struct TraceCap;
+
+/// A marker object carrying the right to start one submission-queue poll
+/// thread. The authority is the handle; `ring_setup` consumes it.
+#[derive(Debug)]
+pub struct RingPollCap;
 
 /// A reference-counted kernel object behind a capability handle.
 #[derive(Clone)]
@@ -89,6 +96,9 @@ pub enum KernelObject {
     Spawn(Arc<SpawnCap>),
     /// One end of a byte-stream pipe.
     Pipe(Arc<PipeEnd>),
+    /// The right to give one ring a submission-queue poll thread.
+    #[allow(dead_code)] // the marker carries no data beyond its right
+    RingPoll(Arc<RingPollCap>),
 }
 
 // SAFETY: each variant is an `Arc` whose pointee has a matching `unsafe impl`
@@ -124,6 +134,7 @@ impl KernelObject {
             KernelObject::Trace(_) => KIND_TRACE,
             KernelObject::Spawn(_) => KIND_SPAWN,
             KernelObject::Pipe(_) => KIND_PIPE,
+            KernelObject::RingPoll(_) => KIND_RINGPOLL,
         }
     }
 }

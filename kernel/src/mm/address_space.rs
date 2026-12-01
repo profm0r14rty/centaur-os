@@ -56,7 +56,7 @@ struct SpaceInner {
     table: PageTable<KernelFrames>,
     vmas: VmaTree,
     vmo_pins: Vec<VmoPin>,
-    pins: Vec<(u64, u64)>,
+    pins: Vec<(u64, u64, u32)>,
     mapped_bytes: u64,
 }
 
@@ -232,8 +232,11 @@ impl AddressSpace {
 
     /// Pin a mapped range so it can never be unmapped while registered.
     ///
-    /// Every page must already be mapped. Returns [`VmError::Busy`] when any
-    /// part of the range is already pinned.
+    /// Every page must already be mapped. A pin is reference counted: pinning an
+    /// already pinned range increments its count, while a partially overlapping
+    /// range returns [`VmError::Busy`]. Asynchronous ring operations use a
+    /// transient pin per operation, and a registered buffer may legitimately
+    /// cover the same pages.
     pub fn pin_range(&self, start: VirtAddr, length: u64) -> Result<(), VmError> {
         if length == 0
             || !start.get().is_multiple_of(PAGE_SIZE)
@@ -255,26 +258,42 @@ impl AddressSpace {
                 return Err(VmError::NotMapped);
             }
         }
-        if inner
+        if let Some(index) = inner
             .pins
             .iter()
-            .any(|&(pin_start, pin_end)| pin_start < end && start.get() < pin_end)
+            .position(|&(pin_start, pin_end, _)| pin_start < end && start.get() < pin_end)
         {
-            return Err(VmError::Busy);
+            let (pin_start, pin_end, count) = inner.pins[index];
+            if pin_start != start.get() || pin_end != end {
+                return Err(VmError::Busy);
+            }
+            inner.pins[index] = (pin_start, pin_end, count.saturating_add(1));
+            return Ok(());
         }
-        inner.pins.push((start.get(), end));
+        inner.pins.push((start.get(), end, 1));
         Ok(())
     }
 
-    /// Remove a registration pin. Unknown ranges are ignored.
+    /// Drop one reference on a pin and release it when the count reaches zero.
+    /// Unknown ranges are ignored.
     pub fn unpin_range(&self, start: u64, length: u64) {
         let Some(end) = start.checked_add(length) else {
             return;
         };
-        self.inner
-            .lock()
+        let mut inner = self.inner.lock();
+        let Some(index) = inner
             .pins
-            .retain(|&(pin_start, pin_end)| !(pin_start >= start && pin_end <= end));
+            .iter()
+            .position(|&(pin_start, pin_end, _)| pin_start == start && pin_end == end)
+        else {
+            return;
+        };
+        let (pin_start, pin_end, count) = inner.pins[index];
+        if count > 1 {
+            inner.pins[index] = (pin_start, pin_end, count - 1);
+        } else {
+            inner.pins.remove(index);
+        }
     }
 
     /// Remove a range, unmapping its pages and freeing anonymous frames.
@@ -287,7 +306,7 @@ impl AddressSpace {
         if inner
             .pins
             .iter()
-            .any(|&(pin_start, pin_end)| pin_start < end && start.get() < pin_end)
+            .any(|&(pin_start, pin_end, _)| pin_start < end && start.get() < pin_end)
         {
             return Err(VmError::Busy);
         }
@@ -324,7 +343,20 @@ impl AddressSpace {
         length: u64,
         permissions: Permissions,
     ) -> Result<(), VmError> {
+        let end = start
+            .get()
+            .checked_add(length)
+            .ok_or(VmError::InvalidRange)?;
         let mut inner = self.inner.lock();
+        // A worker copying an asynchronous operation through the direct map must
+        // not observe a protection change underneath it.
+        if inner
+            .pins
+            .iter()
+            .any(|&(pin_start, pin_end, _)| pin_start < end && start.get() < pin_end)
+        {
+            return Err(VmError::Busy);
+        }
         let affected = inner.vmas.protect(start, length, permissions)?;
         for vma in &affected {
             for page in 0..vma.len() / PAGE_SIZE {

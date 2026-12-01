@@ -28,9 +28,20 @@ pub const OP_SOCKET_ACCEPT: u8 = 9;
 pub const OP_SOCKET_SEND: u8 = 10;
 /// Receive from a TCP socket.
 pub const OP_SOCKET_RECV: u8 = 11;
+/// Cancel pending operations by `user_data`.
+pub const OP_CANCEL: u8 = 12;
+/// Arm a deadline for the rest of a linked chain.
+pub const OP_LINK_TIMEOUT: u8 = 13;
 
 /// `buf_index` value meaning "use `addr` / `len` directly".
 pub const BUF_NONE: u16 = u16::MAX;
+
+/// The next submission entry is a linked successor.
+pub const SQE_F_LINK: u8 = 1 << 0;
+/// `handle` is an index into the ring's registered-file table.
+pub const SQE_F_FIXED_FILE: u8 = 1 << 7;
+/// Every flag bit the kernel understands.
+pub const SQE_FLAG_MASK: u8 = SQE_F_LINK | SQE_F_FIXED_FILE;
 
 /// One submission queue entry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,13 +115,24 @@ impl Sqe {
         }
     }
 
-    /// Whether the reserved fields and opcode are valid.
+    /// Whether the reserved fields, flag bits, and opcode are valid.
     pub fn is_well_formed(&self) -> bool {
         self.reserved == 0
             && self.reserved2 == 0
             && self.reserved3 == 0
             && self.reserved4 == [0u8; 16]
-            && self.opcode <= OP_SOCKET_RECV
+            && self.flags & !SQE_FLAG_MASK == 0
+            && self.opcode <= OP_LINK_TIMEOUT
+    }
+
+    /// Whether this entry links to the next one in the batch.
+    pub const fn links(&self) -> bool {
+        self.flags & SQE_F_LINK != 0
+    }
+
+    /// Whether `handle` is an index into the registered-file table.
+    pub const fn fixed_file(&self) -> bool {
+        self.flags & SQE_F_FIXED_FILE != 0
     }
 }
 
@@ -121,7 +143,7 @@ mod tests {
     fn sample() -> Sqe {
         Sqe {
             opcode: OP_CHANNEL_SEND,
-            flags: 2,
+            flags: SQE_F_LINK,
             buf_index: 3,
             handle_count: 2,
             user_data: 0x1122_3344_5566_7788,
@@ -163,6 +185,25 @@ mod tests {
         sqe.reserved = 0;
         sqe.opcode = 200;
         assert!(!sqe.is_well_formed());
+        sqe.opcode = OP_LINK_TIMEOUT;
+        assert!(sqe.is_well_formed());
+        sqe.flags = 1 << 1;
+        assert!(!sqe.is_well_formed());
+        sqe.flags = SQE_F_FIXED_FILE;
+        assert!(sqe.is_well_formed());
+    }
+
+    #[test]
+    fn link_and_fixed_file_flags_are_independent() {
+        let mut sqe = sample();
+        assert!(sqe.links());
+        assert!(!sqe.fixed_file());
+        sqe.flags = SQE_F_FIXED_FILE;
+        assert!(!sqe.links());
+        assert!(sqe.fixed_file());
+        sqe.flags = SQE_F_LINK | SQE_F_FIXED_FILE;
+        assert!(sqe.links() && sqe.fixed_file());
+        assert!(sqe.is_well_formed());
     }
 
     proptest::proptest! {

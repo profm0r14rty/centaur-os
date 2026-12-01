@@ -5,6 +5,76 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - Phase R7
+
+### Honest ring benchmarks
+
+- `cargo xtask bench` now reports ring NOPs at batches 1, 32, and 128, the same
+  workload with a submission-queue poll thread, and 4 KiB page-cache reads
+  through `read` and through the ring.
+- Admission batches completion posting: one stash lock and one wakeup per run of
+  inline completions instead of one per entry, completions are written straight
+  into the queue while it has room, and the SQE copy buffer is reused across
+  submissions. Batch-32 NOPs fell from about 490 cycles/op to 37-47 ns/op.
+- The documentation now states where the ring does not win: batch 1 (4.4x a
+  syscall), a single 4 KiB page-cache read (11.1 us against 6.8 us), SQ-poll on a
+  single vCPU (6.1 us/op), and inline-only workloads. The 10 000-connection echo
+  comparison is recorded as not measured, with the socket and thread limits that
+  block it.
+
+### Event-driven async runtime
+
+- The executor owns a timer queue: `Runtime::sleep` arms a deadline and the
+  executor blocks until the earliest deadline or a completion, whichever comes
+  first. A sleep submits no ring operation and costs one `nanosleep` for the
+  whole wait.
+- `Reactor::wait` takes a deadline, and the ring reactor implements it with
+  `ring_wait`, so an executor with work in flight blocks on the completion queue
+  instead of polling every millisecond.
+- Futures are cancellation safe: dropping an `OpFuture` before it completes asks
+  the reactor to cancel the operation, which releases its buffer and its pending
+  slot instead of leaving them to a completion nobody reads.
+- `Runtime` gains async socket futures (`socket_connect`, `socket_accept`,
+  `socket_send`, `socket_recv`), so file, socket, and channel I/O travel the same
+  non-blocking path.
+- `wait_many` is event driven: it registers the calling thread on every selected
+  object, re-checks readiness, and blocks once with the deadline. The 1 ms poll
+  loop is gone.
+- `centaur-async` gains `TimerQueue` with ordering, coalescing, boundary, and
+  accounting tests, plus executor tests for timer order and cancel-on-drop.
+
+### Truly asynchronous rings (ABI 14)
+
+- `ring_enter` now admits instead of executing: each SQE is copied once,
+  validated, resolved, and (for data operations) pinned, then either completes
+  inline or becomes a kernel-owned pending operation. A blocking operation no
+  longer stalls the producer or the rest of the batch.
+- Pending operations are completed by the context that resolves them: the
+  submitting thread, a worker thread (page-cache miss, block I/O, socket retry),
+  the network service thread, or a timer expiry. Completed operations go through
+  one bounded per-ring stash, so the completion queue keeps a single writer and
+  `cq_overflow` still counts every loss.
+- New `ring_wait` (69) blocks on the completion queue tail with a deadline. No
+  polling. `ring_enter`'s `min_complete` now means "wait after admitting".
+- Linked SQEs (`SQE_F_LINK`) with `LINK_TIMEOUT`, and a `CANCEL` opcode that
+  matches pending operations by `user_data`. A cancelled operation reports
+  `-ECANCELED`; one completion per operation is guaranteed by an atomic state
+  machine under any race.
+- Optional submission-queue poll thread per ring, gated by a `KIND_RINGPOLL`
+  manifest grant, with an idle timeout. While it runs it is the only consumer of
+  the submission queue.
+- Fixed files (`ring_register` kind 1) and buffer release (`kind 2`/3). Pins are
+  reference counted, and `mprotect` now rejects a pinned range because workers
+  copy through the direct map.
+- `centaur-ring` gains the pending-operation state machine, the completion stash,
+  and linked-chain bookkeeping, each with host and property tests. Loom now also
+  checks the cancel-versus-complete race and a two-producer stash.
+- A process exit cancels every pending operation before its address space is torn
+  down; a ring dropped with operations in flight completes them and frees its
+  queue when the last one finishes.
+- `exit_status_of` now looks a pid up before selecting a zombie, so a second
+  child's status is reported even when an earlier zombie is still registered.
+
 ## [Unreleased] - Phase R6
 
 ### Pipes and structured streams

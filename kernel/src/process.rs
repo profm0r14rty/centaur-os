@@ -96,6 +96,19 @@ impl Drop for Process {
                 crate::socket::shutdown_entry(entry);
             }
         }
+        // Cancel every pending ring operation before the address space goes
+        // away: the operations hold pinned pages in it.
+        let rings: Vec<alloc::sync::Arc<crate::ring::Ring>> = self
+            .handles
+            .values()
+            .filter_map(|object| match object {
+                KernelObject::Ring(ring) => Some(alloc::sync::Arc::clone(ring)),
+                _ => None,
+            })
+            .collect();
+        for ring in rings {
+            crate::ring::shutdown(&ring);
+        }
         // Dropping the handle table releases VMOs, channels, files, and rings.
         // The address space is torn down last: its VMO pins and page tables
         // reference the same frames.
@@ -415,13 +428,15 @@ pub fn kill_pending() -> bool {
 #[allow(dead_code)] // called by the qtest-negative kernel build
 pub fn exit_status_of(pid: u64) -> Option<i32> {
     let registry = PROCESSES.lock();
+    // Look the process up by pid first: filtering after selecting the first
+    // zombie in the registry returns `None` whenever an earlier zombie exists.
     registry
         .iter()
-        .find(|process| {
+        .find(|process| process.pid == pid)
+        .filter(|process| {
             process.state.load(Ordering::Acquire) == STATE_ZOMBIE
                 && process.exit_status.load(Ordering::Acquire) != EXIT_NONE
         })
-        .filter(|process| process.pid == pid)
         .map(|process| process.exit_status.load(Ordering::Acquire))
 }
 
@@ -476,6 +491,26 @@ pub fn snapshot_entry(index: usize) -> Option<(u64, u32, String)> {
         centaur_abi::PROCESS_STATE_RUNNING
     };
     Some((process.pid, state, process.name.clone()))
+}
+
+/// Clone the `Arc` for the current thread's process.
+///
+/// Kernel threads have no process and return `None`. The clone keeps the address
+/// space (and every page pinned by an asynchronous operation) alive after the
+/// submitting syscall returns.
+pub fn clone_current_process() -> Option<Arc<Process>> {
+    let process = current_process();
+    if process.is_null() {
+        return None;
+    }
+    // SAFETY: `process` is the live process of the running thread and is held by
+    // the registry; the pid is immutable.
+    let pid = unsafe { (*process).pid };
+    let registry = PROCESSES.lock();
+    registry
+        .iter()
+        .find(|candidate| candidate.pid == pid)
+        .cloned()
 }
 
 /// Return the current thread's process, or null for a kernel thread.

@@ -61,6 +61,7 @@ mod negative;
 #[allow(dead_code)]
 mod net;
 mod nvme;
+mod opwait;
 mod panic;
 mod pci;
 mod percpu;
@@ -598,6 +599,9 @@ extern "C" fn kmain_after_switch() -> ! {
         }
         if !futex::self_test() {
             warn!(target: "futex", "futex self-test failed");
+        }
+        if !ring::init() {
+            warn!(target: "ring", "ring worker threads not started");
         }
         if !ring::self_test() {
             warn!(target: "ring", "ring self-test failed");
