@@ -108,20 +108,31 @@ x2APIC MSRs when `CPUID.1:ECX[21]` is set and memory-mapped xAPIC otherwise.
 The spurious vector is `0xFF`, the task priority is zero, APIC errors use
 `0xFE`, and the timer vector is `0x40`.
 
-The I/O APIC redirection table is programmed through a fixed MMIO window. Every
-entry starts masked. The legacy ISA IRQs are then programmed with the MADT
-interrupt-source overrides applied: an override can move an IRQ to another GSI
-and can change polarity and trigger mode. Device drivers will unmask entries as
-they claim interrupts.
+The I/O APIC redirection table is programmed through a per-device uncached
+mapping. Every entry starts masked. The legacy ISA IRQs are then programmed with
+the MADT interrupt-source overrides applied: an override can move an IRQ to
+another GSI and can change polarity and trigger mode. Device drivers will
+unmask entries as they claim interrupts.
 
 ### The MMIO window
 
-Limine's higher-half direct map covers RAM but not necessarily the MMIO holes.
-Phase 2 added one 1 GiB cache-disabled window by scanning Limine's live PML4.
-Phase 3 replaces that with a typed mapping: the standard 4 MiB
-`0xFEC0_0000..0xFF00_0000` APIC/IOAPIC/HPET window is mapped at
-`0xffff_c000_0000_0000` with the `UC` PAT index, and any device outside it is
-mapped on demand into the same virtual area.
+Limine's higher-half direct map covers RAM but not the MMIO holes. The kernel
+owns a 1 GiB *virtual* window at `0xffff_c000_0000_0000`; nothing is mapped into
+it until a device asks. `mmio::ioremap(physical, length, cache_type)` reserves a
+range from the `centaur-mmio` allocator, maps the containing pages with the
+requested `UC` or `WC` policy, and returns an `IoMapping` that owns the range.
+
+Every mapping has one unmapped guard page before and after the device pages, so
+an out-of-bounds register access faults at the edge of that device instead of
+hitting the next one. The local APIC, each I/O APIC, the HPET, each ECAM bus,
+each virtio capability region, each NVMe register window, and each MSI-X table
+are mapped separately. Dropping the `IoMapping` (a driver detach) unmaps the
+pages and returns the range to the allocator; unlike stack teardown, device
+unmap never hands the physical frames to the RAM frame allocator.
+
+There is no fixed physical alias any more: a 64-bit BAR above 4 GiB is mapped
+exactly like a low one. The allocator is allocation-free because the local APIC
+is mapped before the kernel heap exists.
 
 ## Self-tests
 

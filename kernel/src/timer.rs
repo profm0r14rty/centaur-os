@@ -12,7 +12,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use centaur_cpu::{tsc_hz_from_leaf15, tsc_hz_from_leaf16, TscFrequency, TscSource};
+use centaur_lock::IrqSpinLock;
 use centaur_log::{info, warn};
+use centaur_mm::PAGE_SIZE;
 use centaur_time::{
     hz_from_calibration, ns_from_hpet_ticks, ns_from_ticks, reload_for_rate, NS_PER_SEC,
 };
@@ -20,6 +22,7 @@ use centaur_time::{
 use crate::acpi::AcpiInfo;
 use crate::apic;
 use crate::cpu;
+use crate::mmio::{self, CacheType, IoMapping};
 
 /// Interrupt vector used by the periodic LAPIC timer.
 pub const TIMER_VECTOR: u8 = 0x40;
@@ -65,6 +68,8 @@ static TICK_HZ: AtomicU32 = AtomicU32::new(DEFAULT_TICK_HZ);
 static READY: AtomicBool = AtomicBool::new(false);
 /// Virtual base of the HPET main counter, or zero.
 static HPET_BASE: AtomicU64 = AtomicU64::new(0);
+/// Owns the HPET mapping while the counter is used.
+static HPET_MAPPING: IrqSpinLock<Option<IoMapping>> = IrqSpinLock::new(None);
 /// HPET counter period in femtoseconds.
 static HPET_PERIOD_FS: AtomicU32 = AtomicU32::new(0);
 /// Calibrated LAPIC timer frequency.
@@ -251,10 +256,12 @@ fn setup_hpet(acpi: &AcpiInfo) -> bool {
         warn!(target: "time", "HPET is not in memory space; falling back to the PIT");
         return false;
     }
-    let Some(base) = crate::mmio::phys_to_virt(hpet.base_address.address) else {
-        warn!(target: "time", "HPET address is outside the MMIO window");
+    let Some(mapping) = mmio::ioremap(hpet.base_address.address, PAGE_SIZE, CacheType::Uncached)
+    else {
+        warn!(target: "time", "cannot map the HPET at {:#x}", hpet.base_address.address);
         return false;
     };
+    let base = mapping.base();
     let capabilities = hpet_read64(base, HPET_GCAP);
     let period_fs = (capabilities >> 32) as u32;
     if period_fs == 0 {
@@ -265,6 +272,7 @@ fn setup_hpet(acpi: &AcpiInfo) -> bool {
     hpet_write64(base, HPET_GCONF, config | HPET_ENABLE);
     HPET_BASE.store(base, Ordering::Release);
     HPET_PERIOD_FS.store(period_fs, Ordering::Release);
+    *HPET_MAPPING.lock() = Some(mapping);
     info!(
         target: "time",
         "HPET enabled at {:#x}, period {} fs",
@@ -287,17 +295,13 @@ fn hpet_now_ns() -> Option<u64> {
 
 /// Read a 64-bit HPET register.
 fn hpet_read64(base: u64, offset: u64) -> u64 {
-    // SAFETY: `base` is the HHDM mapping of the HPET register page and the
-    // offsets used here are the architecture-defined 64-bit registers.
-    unsafe { core::ptr::read_volatile((base + offset) as *const u64) }
+    mmio::read64(base + offset)
 }
 
 /// Write a 64-bit HPET register.
 fn hpet_write64(base: u64, offset: u64, value: u64) {
-    // SAFETY: as in `hpet_read64`; the caller writes a documented register.
-    unsafe {
-        core::ptr::write_volatile((base + offset) as *mut u64, value);
-    }
+    mmio::write64(base + offset, value);
+    mmio::write_fence();
 }
 
 /// The result of one calibration window.

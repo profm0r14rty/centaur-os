@@ -130,6 +130,12 @@ impl Permissions {
         Self::new(true, false, false, CachePolicy::Uncached)
     }
 
+    /// Device registers that firmware marks prefetchable: read/write, no
+    /// execute, write-combining.
+    pub const fn device_write_combining() -> Self {
+        Self::new(true, false, false, CachePolicy::WriteCombining)
+    }
+
     /// Framebuffer: read/write, no execute, write-combining.
     pub const fn framebuffer() -> Self {
         Self::new(true, false, false, CachePolicy::WriteCombining)

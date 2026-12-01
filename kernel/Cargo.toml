@@ -19,6 +19,7 @@ centaur-ipc = { path = "../crates/centaur-ipc" }
 centaur-lock = { path = "../crates/centaur-lock" }
 centaur-log = { path = "../crates/centaur-log" }
 centaur-mm = { path = "../crates/centaur-mm" }
+centaur-mmio = { path = "../crates/centaur-mmio" }
 centaur-net = { path = "../crates/centaur-net" }
 centaur-nvme = { path = "../crates/centaur-nvme" }
 centaur-pci = { path = "../crates/centaur-pci" }

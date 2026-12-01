@@ -114,8 +114,10 @@ pub fn reboot() -> ! {
                 cpu::io_wait();
             }
             0 => {
-                if let Some(virtual_address) = crate::mmio::phys_to_virt(address) {
-                    crate::mmio::write8(virtual_address, value);
+                if let Some(mapping) =
+                    crate::mmio::ioremap(address, 1, crate::mmio::CacheType::Uncached)
+                {
+                    crate::mmio::write8(mapping.base(), value);
                     crate::mmio::write_fence();
                 }
             }

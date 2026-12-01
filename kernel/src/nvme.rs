@@ -20,7 +20,7 @@ use centaur_pci::{DeviceInfo, DeviceMatch, Driver};
 
 use crate::dma::DmaBuffer;
 use crate::hoofprint::trace;
-use crate::mmio;
+use crate::mmio::{self, CacheType, IoMapping};
 use crate::pci::{self, MsiKind};
 use crate::sync::{Mutex, WaitQueue};
 use crate::timer;
@@ -42,7 +42,7 @@ static WAITERS: WaitQueue = WaitQueue::new();
 
 /// One live controller.
 struct Nvme {
-    registers: u64,
+    registers: IoMapping,
     doorbell_stride: u32,
     admin_sq: DmaBuffer,
     admin_cq: DmaBuffer,
@@ -67,15 +67,15 @@ static READY: AtomicBool = AtomicBool::new(false);
 
 impl Nvme {
     fn read32(&self, offset: u64) -> u32 {
-        mmio::read32(self.registers + offset)
+        mmio::read32(self.registers.base() + offset)
     }
 
     fn write32(&self, offset: u64, value: u32) {
-        mmio::write32(self.registers + offset, value);
+        mmio::write32(self.registers.base() + offset, value);
     }
 
     fn write64(&self, offset: u64, value: u64) {
-        mmio::write64(self.registers + offset, value);
+        mmio::write64(self.registers.base() + offset, value);
     }
 
     fn status(&self) -> u32 {
@@ -409,12 +409,13 @@ pub fn init_device(index: usize) -> bool {
         warn!(target: "nvme", "controller has no memory BAR0");
         return false;
     };
-    let Some(registers) = mmio::map_region(bar.base, bar.size.min(1 << 20)) else {
+    let Some(registers) = mmio::ioremap(bar.base, bar.size.min(1 << 20), CacheType::Uncached)
+    else {
         warn!(target: "nvme", "cannot map the controller registers");
         return false;
     };
 
-    let capabilities = mmio::read64(registers + nvme::REG_CAP);
+    let capabilities = mmio::read64(registers.base() + nvme::REG_CAP);
     let doorbell_stride = ((capabilities >> 32) & 0xF) as u32;
     let max_entries = (capabilities & 0xFFFF) as u16;
     let minimum_page = ((capabilities >> 48) & 0xF) as u8;
@@ -422,7 +423,7 @@ pub fn init_device(index: usize) -> bool {
         warn!(target: "nvme", "controller requires a page size above 4 KiB");
         return false;
     }
-    let version = mmio::read32(registers + nvme::REG_VERSION);
+    let version = mmio::read32(registers.base() + nvme::REG_VERSION);
     info!(
         target: "nvme",
         "CAP {:#x} max entries {} doorbell stride {} version {}.{}.{}",

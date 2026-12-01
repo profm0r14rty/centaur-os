@@ -20,9 +20,10 @@ use centaur_virtio::{
     STATUS_DRIVER_OK, STATUS_FEATURES_OK,
 };
 
+use crate::cpu;
 use crate::dma::DmaBuffer;
+use crate::mmio::{self, CacheType, IoMapping};
 use crate::pci::{self, Device};
-use crate::{cpu, mmio};
 
 /// virtio-pci vendor-specific capability id.
 const CAP_VENDOR: u8 = 0x09;
@@ -67,12 +68,14 @@ pub const COMMON_QUEUE_DRIVER: u32 = 0x28;
 pub const COMMON_QUEUE_DEVICE: u32 = 0x30;
 
 /// One capability-described MMIO region.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug)]
 pub struct Region {
     /// Virtual base address.
     pub base: u64,
     /// Region length in bytes.
     pub length: u32,
+    /// Owns the mapping; the address above stays valid while this lives.
+    _mapping: IoMapping,
 }
 
 impl Region {
@@ -128,7 +131,7 @@ struct VirtioCapability {
 }
 
 /// The discovered transport regions of one virtio PCI function.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Transport {
     /// Common configuration region.
     pub common: Region,
@@ -203,10 +206,12 @@ impl Transport {
                 return None;
             }
             let physical = bar.base.checked_add(u64::from(capability.offset))?;
-            let base = mmio::map_region(physical, u64::from(capability.length))?;
+            let mapping =
+                mmio::ioremap(physical, u64::from(capability.length), CacheType::Uncached)?;
             Some(Region {
-                base,
+                base: mapping.base(),
                 length: capability.length,
+                _mapping: mapping,
             })
         };
 
@@ -233,7 +238,7 @@ impl Transport {
             common.base,
             notify.base,
             isr.base,
-            device_config.map(|region| region.base),
+            device_config.as_ref().map(|region| region.base),
             notify_multiplier,
         );
         Some(Self {
@@ -345,7 +350,7 @@ impl Transport {
 
     /// Read a 64-bit device-configuration field.
     pub fn config_u64(&self, offset: u32) -> Option<u64> {
-        let region = self.device_config?;
+        let region = self.device_config.as_ref()?;
         if offset + 8 > region.length {
             return None;
         }

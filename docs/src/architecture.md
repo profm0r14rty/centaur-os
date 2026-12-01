@@ -93,7 +93,7 @@ alias, and the direct map of physical memory is RW+NX.
 0x0000_7fff_ffff_ffff  end of user space
 0xffff_8000_0000_0000  HHDM: all physical memory, RW+NX
 0xffff_b000_0000_0000  framebuffer window, WC+NX
-0xffff_c000_0000_0000  device window, UC+NX
+0xffff_c000_0000_0000  MMIO window: per-device guarded mappings, UC/WC+NX
 0xffff_d000_0000_0000  kernel stacks (guard page + body)
 0xffff_e000_0000_0000  kernel heap, pages on demand
 0xffff_ffff_8000_0000  kernel image

@@ -41,7 +41,7 @@ HHDM and their physical root frame.
 ```text
 0xffff8000_00000000  HHDM: physical 0..max, RW+NX (1 GiB/2 MiB/4 KiB pages)
 0xffffb000_00000000  framebuffer window, WC+NX
-0xffffc000_00000000  device window (0xFEC0_0000..0xFF00_0000), UC+NX
+0xffffc000_00000000  MMIO window, 1 GiB of virtual space, per-device UC/WC+NX
 0xffffd000_00000000  kernel stacks: guard page + stack, RW+NX
 0xffffe000_00000000  kernel heap, 1 GiB virtual, pages on demand
 0xffffffff_80000000  kernel image (below)

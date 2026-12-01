@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - Phase R8
+
+### Guarded per-device MMIO mappings (MG R8.1)
+
+- `mmio::ioremap(physical, length, cache_type)` replaces the fixed uncached
+  device window and the bump-allocation `map_region`. Every device is mapped
+  separately with one unmapped guard page before and after its pages; the local
+  APIC, each I/O APIC, the HPET, each ECAM bus, each virtio capability, each
+  NVMe register window, and each MSI-X table now have their own `IoMapping`.
+- The `centaur-mmio` crate provides the allocation-free first-fit virtual
+  allocator with 64 free-range slots and coalescing, so platform devices can be
+  mapped before the kernel heap exists. It is host-tested with unit and
+  `proptest` sequences.
+- `IoMapping` owns its range and unmaps on drop. Device teardown uses the new
+  `paging::unmap_device_pages`, which flushes the TLB without returning the
+  firmware-owned physical pages to the RAM frame allocator.
+- The boot self-test maps a RAM frame uncached, checks both guard pages are
+  absent and the bytes round-trip, drops the mapping, and checks the virtual
+  range is reused (`QTEST: ioremap ok`).
+- 64-bit BARs above 4 GiB are exercised by the existing NVMe qtest case, whose
+  BAR0 is at `0x8_0000_0000`.
+
 ## [Unreleased] - Phase R7
 
 ### Honest ring benchmarks

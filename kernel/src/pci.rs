@@ -26,7 +26,8 @@ use centaur_pci::{
 
 use crate::acpi::AcpiInfo;
 use crate::apic;
-use crate::{cpu, mmio};
+use crate::cpu;
+use crate::mmio::{self, CacheType, IoMapping};
 
 /// First interrupt vector handed out to PCI devices.
 pub const FIRST_DEVICE_VECTOR: u8 = 0x50;
@@ -83,8 +84,8 @@ impl MsiKind {
 /// A lazily mapped ECAM window.
 struct Ecam {
     region: EcamRegion,
-    /// Virtual base per bus, or zero when that bus has not been touched.
-    buses: Vec<u64>,
+    /// One `IoMapping` per bus, or `None` when that bus has not been touched.
+    buses: Vec<Option<IoMapping>>,
 }
 
 /// ECAM windows from the MCFG table.
@@ -112,7 +113,8 @@ pub fn init(acpi: &AcpiInfo) -> bool {
             entry.start_bus,
             entry.end_bus,
         ) {
-            let buses = alloc::vec![0u64; region.bus_count() as usize];
+            let mut buses = Vec::with_capacity(region.bus_count() as usize);
+            buses.resize_with(region.bus_count() as usize, || None);
             regions.push(Ecam { region, buses });
         }
     }
@@ -379,12 +381,12 @@ fn ecam_pointer(address: Address, register: u16) -> Option<u64> {
             continue;
         }
         let bus_index = usize::from(address.bus - bounds.start_bus);
-        let mut base = region.buses[bus_index];
-        if base == 0 {
+        if region.buses[bus_index].is_none() {
             let physical = bounds.base_address + (bus_index as u64) * (1 << 20);
-            base = mmio::map_region(physical, 1 << 20)?;
-            region.buses[bus_index] = base;
+            let mapping = mmio::ioremap(physical, 1 << 20, CacheType::Uncached)?;
+            region.buses[bus_index] = Some(mapping);
         }
+        let base = region.buses[bus_index].as_ref()?.base();
         let offset = (u64::from(address.device) << 15)
             | (u64::from(address.function) << 12)
             | u64::from(register);
@@ -517,10 +519,11 @@ pub fn enable_msi(device: &Device, vector: u8) -> Option<MsiKind> {
         };
         let physical = bar.base + u64::from(capability.table_offset);
         let size = u64::from(capability.table_size) * 16;
-        let Some(table) = mmio::map_region(physical, size) else {
+        let Some(mapping) = mmio::ioremap(physical, size, CacheType::Uncached) else {
             warn!(target: "pci", "{}: cannot map MSI-X table", device.info.address);
             return None;
         };
+        let table = mapping.base();
         for entry in 0..u64::from(capability.table_size) {
             let at = table + entry * 16;
             mmio::write32(at, message_address);

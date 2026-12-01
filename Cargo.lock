@@ -196,6 +196,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "centaur-mmio"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "centaur-net"
 version = "0.1.0"
 dependencies = [
@@ -376,6 +383,7 @@ dependencies = [
  "centaur-lock",
  "centaur-log",
  "centaur-mm",
+ "centaur-mmio",
  "centaur-net",
  "centaur-nvme",
  "centaur-pci",

@@ -50,6 +50,7 @@ they are listed separately and included in the total.
 | `centaur-mm::heap` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-mm::paging` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-mm::vma` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-mmio` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-net` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-net::arp` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-net::buf` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -197,7 +198,7 @@ they are listed separately and included in the total.
 | `kernel::syscall` | 53 | 53 | 0 | 0 | 0 | 53 |
 | `kernel::thread` | 8 | 8 | 2 | 2 | 3 | 13 |
 | `kernel::time` | 0 | 0 | 0 | 0 | 0 | 0 |
-| `kernel::timer` | 2 | 2 | 0 | 0 | 0 | 2 |
+| `kernel::timer` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::trap` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::virtio` | 7 | 7 | 0 | 0 | 0 | 7 |
 | `kernel::virtio_blk` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -281,4 +282,4 @@ they are listed separately and included in the total.
 | `tools::text_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::trace_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::util` | 0 | 0 | 0 | 0 | 0 | 0 |
-| **total** | **556** | **556** | **37** | **37** | **62** | **655** |
+| **total** | **554** | **554** | **37** | **37** | **62** | **653** |

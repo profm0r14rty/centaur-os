@@ -32,8 +32,10 @@ A PCI function is addressed by segment, bus, device, and function. Two access
 mechanisms exist:
 
 - **ECAM** (PCI Express): the ACPI MCFG table names a physical window, one
-  1 MiB page per bus. The kernel maps each bus lazily with the uncached device
-  memory type, so a 256-bus QEMU window costs only the buses that exist.
+  1 MiB page per bus. The kernel maps each bus lazily through `mmio::ioremap`
+  with the uncached device memory type and a guard page on each side, so a
+  256-bus QEMU window costs only the buses that exist. The mapping lives in the
+  ECAM entry for the lifetime of the kernel.
 - **Legacy**: the `0xCF8` address port and `0xCFC` data port, selected by a
   32-bit address with bit 31 set. This is the fallback when no MCFG exists.
 
@@ -102,9 +104,9 @@ data    = vector
 ```
 
 - **MSI-X** is preferred. The capability names the table's BAR and offset; the
-  kernel maps the table uncached and programs `address`, `data`, and an
-  unmasked vector-control word for every entry. The function mask is cleared
-  and the enable bit set last.
+  kernel maps the table uncached (with guard pages), programs `address`, `data`,
+  and an unmasked vector-control word for every entry, then drops the mapping
+  before returning. The function mask is cleared and the enable bit set last.
 - **MSI** writes the address and data into the capability and sets its enable
   bit. Both 32-bit and 64-bit address forms are handled.
 - **Legacy INTx** is reported as `MsiKind::Legacy`. Block drivers then poll

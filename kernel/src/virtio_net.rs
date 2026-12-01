@@ -234,7 +234,7 @@ pub fn driver() -> &'static dyn Driver {
 }
 
 fn read_mac(transport: &Transport) -> Option<MacAddr> {
-    let region = transport.device_config?;
+    let region = transport.device_config.as_ref()?;
     if region.length < 6 {
         return None;
     }

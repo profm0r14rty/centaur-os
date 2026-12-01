@@ -105,28 +105,31 @@ pub fn init(index: usize) -> bool {
         warn!(target: "demo", "missing memory BAR0");
         return false;
     };
-    let Some(registers) = mmio::map_region(bar.base, bar.size) else {
+    let Some(registers) = mmio::ioremap(bar.base, bar.size, mmio::CacheType::Uncached) else {
         warn!(target: "demo", "cannot map BAR0");
         return false;
     };
+    let base = registers.base();
 
-    let ident = mmio::read32(registers + u64::from(demo::REG_IDENT));
-    let control = mmio::read32(registers + u64::from(demo::REG_CONTROL));
-    let status = mmio::read32(registers + u64::from(demo::REG_STATUS));
+    let ident = mmio::read32(base + u64::from(demo::REG_IDENT));
+    let control = mmio::read32(base + u64::from(demo::REG_CONTROL));
+    let status = mmio::read32(base + u64::from(demo::REG_STATUS));
     let decoded = demo::Registers { ident, control, status };
     if !decoded.matches() {
         warn!(target: "demo", "unexpected ident {ident:#x}");
         return false;
     }
-    mmio::write32(registers + u64::from(demo::REG_CONTROL), decoded.enabled());
+    mmio::write32(base + u64::from(demo::REG_CONTROL), decoded.enabled());
     info!(target: "demo", "attached at {} status {status:#x}", device.info.address);
     true
 }
 ```
 
-`mmio::map_region` maps device memory with the uncached memory type and returns
-a fresh virtual range. Never use the direct map for device registers: it is
-cacheable and the compiler/CPU may reorder or coalesce accesses.
+`mmio::ioremap` maps device memory with the requested cache type and returns an
+`IoMapping` that owns a fresh virtual range with one unmapped guard page on each
+side. Keep the `IoMapping` alive for as long as the registers are used; dropping
+it is the detach path and unmaps the pages. Never use the direct map for device
+registers: it is cacheable and the compiler/CPU may reorder or coalesce accesses.
 
 ## 4. Add an interrupt
 
@@ -218,7 +221,8 @@ single `QTEST: demo ok` marker only after all checks pass.
 
 - [ ] Registers and decoding live in a `no_std` crate with host tests.
 - [ ] The driver matches a precise vendor/device or class rule.
-- [ ] BARs are mapped through `mmio::map_region`, never the direct map.
+- [ ] BARs are mapped through `mmio::ioremap`, never the direct map, and the
+      returned `IoMapping` is stored so a detach unmaps it.
 - [ ] The handler is registered before MSI/MSI-X is enabled.
 - [ ] MMIO accesses use the volatile helpers.
 - [ ] A failed probe returns `false` and leaves enumeration running.

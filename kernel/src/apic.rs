@@ -4,21 +4,23 @@
 //! masked; all further interrupts come through the local APIC. The local APIC
 //! is driven through x2APIC MSRs when CPUID advertises x2APIC, and through its
 //! memory-mapped registers otherwise. The I/O APIC redirection table is
-//! programmed through the higher-half direct map, applying MADT interrupt
+//! programmed through a per-device uncached mapping, applying MADT interrupt
 //! source overrides for polarity and trigger mode.
 //!
-//! MMIO is accessed with volatile reads and writes. The HHDM mapping Limine
-//! installs is cacheable; Phase 3 should map device pages with an uncached
-//! memory type. QEMU and current hardware tolerate this ordering for the
-//! registers used here.
+//! MMIO is accessed with volatile reads and writes through
+//! [`crate::mmio::ioremap`]. The local APIC and I/O APIC mappings are kept for
+//! the lifetime of the kernel; they are platform devices and never detach.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use centaur_lock::IrqSpinLock;
 use centaur_log::{info, warn};
+use centaur_mm::PAGE_SIZE;
 
 use crate::acpi::AcpiInfo;
 use crate::cpu;
 use crate::features;
+use crate::mmio::{self, CacheType, IoMapping};
 use crate::timer::TIMER_VECTOR;
 
 /// `IA32_APIC_BASE` MSR.
@@ -89,10 +91,14 @@ impl Mode {
 static MODE: AtomicU8 = AtomicU8::new(Mode::None as u8);
 /// Virtual base of the xAPIC MMIO window.
 static LAPIC_BASE: AtomicU64 = AtomicU64::new(0);
+/// Owns the xAPIC mapping so it is never unmapped while MP code uses it.
+static LAPIC_MAPPING: IrqSpinLock<Option<IoMapping>> = IrqSpinLock::new(None);
 /// Boot processor APIC id.
 static LAPIC_ID_VALUE: AtomicU32 = AtomicU32::new(0);
 /// Virtual base of the first I/O APIC window, or zero.
 static IOAPIC_BASE: AtomicU64 = AtomicU64::new(0);
+/// Owns the first I/O APIC mapping.
+static IOAPIC_MAPPING: IrqSpinLock<Option<IoMapping>> = IrqSpinLock::new(None);
 /// Redirection-table index for each ISA IRQ, or `u32::MAX` when unmapped.
 static IRQ_ENTRY: [AtomicU32; 16] = [const { AtomicU32::new(u32::MAX) }; 16];
 /// Bring up the local APIC and I/O APIC. Returns `false` when the platform has
@@ -165,11 +171,13 @@ fn enable_xapic(acpi: &AcpiInfo) {
     let value = value & !APIC_X2APIC_ENABLE;
     cpu::wrmsr(APIC_BASE_MSR, value);
 
-    let Some(virtual_base) = crate::mmio::phys_to_virt(physical) else {
-        warn!(target: "apic", "local APIC address is outside the MMIO window");
+    let Some(mapping) = mmio::ioremap(physical, PAGE_SIZE, CacheType::Uncached) else {
+        warn!(target: "apic", "cannot map the local APIC at {:#x}", physical);
         return;
     };
+    let virtual_base = mapping.base();
     LAPIC_BASE.store(virtual_base, Ordering::Release);
+    *LAPIC_MAPPING.lock() = Some(mapping);
     MODE.store(Mode::XApic as u8, Ordering::Release);
     let id = read(LAPIC_ID) >> 24;
     LAPIC_ID_VALUE.store(id, Ordering::Release);
@@ -417,11 +425,13 @@ fn init_ioapic(acpi: &AcpiInfo) {
         warn!(target: "apic", "no I/O APIC in the MADT");
         return;
     };
-    let Some(base) = crate::mmio::phys_to_virt(ioapic.address) else {
-        warn!(target: "apic", "I/O APIC address is outside the MMIO window");
+    let Some(mapping) = mmio::ioremap(ioapic.address, PAGE_SIZE, CacheType::Uncached) else {
+        warn!(target: "apic", "cannot map the I/O APIC at {:#x}", ioapic.address);
         return;
     };
+    let base = mapping.base();
     IOAPIC_BASE.store(base, Ordering::Release);
+    *IOAPIC_MAPPING.lock() = Some(mapping);
     let version = ioapic_read(base, IOAPIC_VERSION);
     let max_entry = ((version >> 16) & 0xFF) as u8;
 

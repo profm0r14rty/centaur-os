@@ -328,6 +328,11 @@ extern "C" fn kmain_after_switch() -> ! {
     if !crate::mm::paging::self_test() {
         warn!(target: "paging", "page-table API self-test failed");
     }
+    if mmio::self_test() {
+        crate::kprintln!("QTEST: ioremap ok");
+    } else {
+        warn!(target: "mmio", "guarded MMIO mapping self-test failed");
+    }
 
     // Exercise the RX path without blocking: if a byte was typed into the
     // serial console during boot, report it. qtest sends no input, so this is

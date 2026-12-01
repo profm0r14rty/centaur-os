@@ -28,12 +28,10 @@ use crate::mm::{frame, stack};
 pub const KERNEL_BASE: u64 = 0xffff_ffff_8000_0000;
 /// Framebuffer window (write-combining).
 pub const FB_BASE: u64 = 0xffff_b000_0000_0000;
-/// Device window (strongly uncached).
-pub const DEVICE_BASE: u64 = 0xffff_c000_0000_0000;
-/// Physical base of the standard 4 MiB APIC/HPET window.
-pub const DEVICE_PHYSICAL: u64 = 0xFEC0_0000;
-/// Size of the standard device window.
-pub const DEVICE_SIZE: u64 = 4 * 1024 * 1024;
+/// MMIO mapping window (no fixed physical alias; each device is mapped inside).
+pub const IO_BASE: u64 = 0xffff_c000_0000_0000;
+/// Size of the virtual MMIO window (1 GiB of address space, not memory).
+pub const IO_SIZE: u64 = 1 << 30;
 /// Kernel stacks with guard pages.
 pub const KSTACK_BASE: u64 = 0xffff_d000_0000_0000;
 /// Kernel heap.
@@ -227,10 +225,6 @@ pub fn init(
         warn!(target: "paging", "kernel HHDM alias protection failed");
         return None;
     }
-    if map_devices(&mut table).is_none() {
-        warn!(target: "paging", "device window mapping failed");
-        return None;
-    }
     if let Some(framebuffer) = framebuffer {
         if map_framebuffer(&mut table, framebuffer).is_none() {
             warn!(target: "paging", "framebuffer mapping failed");
@@ -378,6 +372,39 @@ pub fn unmap(virtual_address: VirtAddr) -> Result<centaur_mm::Unmapped, MapError
 #[cfg_attr(not(feature = "qtest-stress"), allow(dead_code))]
 pub fn unmap_pages(base: VirtAddr, pages: usize) -> Result<(), MapError> {
     unmap_pages_impl(base, pages, true)
+}
+
+/// Remove a run of device mappings without returning the physical pages to the
+/// frame allocator.
+///
+/// `unmap_pages` is for kernel-owned RAM (stacks): it frees each leaf frame.
+/// Device pages belong to firmware and must never enter the frame bitmap, so
+/// driver detach uses this variant instead. Page-table frames are kept; they
+/// are shared with neighbouring mappings in the MMIO window.
+pub fn unmap_device_pages(base: VirtAddr, pages: usize) -> Result<(), MapError> {
+    let result = {
+        let mut guard = TABLES.lock();
+        let table = guard.as_mut().ok_or(MapError::NotInitialised)?;
+        let mut outcome = Ok(());
+        for index in 0..pages {
+            let Some(address) = base.get().checked_add(index as u64 * PAGE_SIZE) else {
+                outcome = Err(MapError::InvalidAddress);
+                break;
+            };
+            let Some(virtual_address) = VirtAddr::try_new(address) else {
+                outcome = Err(MapError::InvalidAddress);
+                break;
+            };
+            if let Err(error) = table.unmap(virtual_address) {
+                outcome = Err(error);
+                break;
+            }
+        }
+        outcome
+    };
+    // Always invalidate after touching PTEs, even on a partial unmap.
+    super::tlb::flush_all();
+    result
 }
 
 /// Remove a run of kernel mappings and flush only this CPU.
@@ -668,28 +695,6 @@ fn protect_kernel_hhdm_alias(
         start.get(),
         start.get() + size,
         pages,
-    );
-    Some(())
-}
-
-fn map_devices(table: &mut PageTable<KernelFrames>) -> Option<()> {
-    let base = VirtAddr::try_new(DEVICE_BASE)?;
-    let pages = DEVICE_SIZE / (1 << 21);
-    for index in 0..pages {
-        table
-            .map_2m(
-                base.checked_add(index * (1 << 21))?,
-                PhysAddr::new(DEVICE_PHYSICAL + index * (1 << 21)),
-                Permissions::device(),
-            )
-            .ok()?;
-    }
-    info!(
-        target: "paging",
-        "device window {:#x}-{:#x} -> {:#x} (UC, NX)",
-        DEVICE_BASE,
-        DEVICE_BASE + DEVICE_SIZE,
-        DEVICE_PHYSICAL,
     );
     Some(())
 }
