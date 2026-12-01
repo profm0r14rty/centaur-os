@@ -35,6 +35,14 @@ them when the cursor moves. On scroll it moves the visible pixel data with one
 overlapping `ptr::copy` and repaints only the newly exposed rows; it does not
 redraw the whole screen pixel by pixel.
 
+## Sink selection and photo mode
+
+`console=serial`, `console=fb`, and `console=both` choose which sinks receive
+output. `fb-log` keeps the glyph layout but renders at 2x scale with a forced
+white-on-black palette, so a photograph of the screen stays legible. Scrolling
+and the cursor use the scaled cell size; the cursor save buffer is sized for the
+largest supported cell. See [Boot options](./boot-options.md).
+
 ## Font
 
 `assets/font.psf` is a Terminus PSF1 font embedded with `include_bytes!`.

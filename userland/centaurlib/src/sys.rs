@@ -798,6 +798,11 @@ pub fn version(buffer: &mut [u8]) -> i64 {
     info(centaur_abi::INFO_VERSION, 0, buffer)
 }
 
+/// Fill `buffer` with the kernel's hardware report.
+pub fn hwinfo(buffer: &mut [u8]) -> i64 {
+    info(centaur_abi::INFO_HWINFO, 0, buffer)
+}
+
 /// Read one process record into `buffer`.
 pub fn process_info(index: u64, buffer: &mut [u8]) -> i64 {
     info(centaur_abi::INFO_PROCESS, index, buffer)

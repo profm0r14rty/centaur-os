@@ -40,3 +40,9 @@ Every tool reads stdin when it is given no file arguments (or when its usage say
 | `kill` | `kill --handle N` | Terminate a process capability; job control is a shell builtin. | --handle N capability handle |
 | `watch` | `watch [-n SECONDS] [-c COUNT] COMMAND...` | Re-run a command line and show its screen. | -n interval; -c count |
 | `ctop` | `ctop [--once] [-n N]` | Full-screen process, memory, and Hoofprint view. | --once one screen; -n N refresh count (0 = forever) |
+
+## System
+
+| Command | Usage | Summary | Flags |
+|---|---|---|---|
+| `hwinfo` | `hwinfo` | Print CPU, memory, ACPI, PCI, storage, USB, and input details. |  |

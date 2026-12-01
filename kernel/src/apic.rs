@@ -118,7 +118,7 @@ pub fn init(acpi: &AcpiInfo) -> bool {
 
     disable_pic();
 
-    if features::features().x2apic {
+    if features::features().x2apic && !crate::bootopts::nox2apic() {
         bootstep!(10, "x2apic-before");
         enable_x2apic();
         bootstep!(11, "x2apic-after");
@@ -197,6 +197,15 @@ fn enable_xapic(acpi: &AcpiInfo) {
     MODE.store(Mode::XApic as u8, Ordering::Release);
     let id = read(LAPIC_ID) >> 24;
     LAPIC_ID_VALUE.store(id, Ordering::Release);
+}
+
+/// Name of the selected local-APIC mode, for diagnostics.
+pub fn mode_name() -> &'static str {
+    match Mode::from_u8(MODE.load(Ordering::Acquire)) {
+        Mode::X2Apic => "x2apic",
+        Mode::XApic => "xapic",
+        Mode::None => "none",
+    }
 }
 
 /// Return the boot processor APIC id.
@@ -441,6 +450,10 @@ fn disable_pic() {
 /// id; ids above 254 cannot be encoded in an RTE and leave the entry masked
 /// (the local APIC timer does not need the I/O APIC).
 fn init_ioapic(acpi: &AcpiInfo) {
+    if crate::bootopts::noapic() {
+        warn!(target: "apic", "noapic: I/O APIC programming disabled");
+        return;
+    }
     if acpi.ioapics.is_empty() {
         warn!(target: "apic", "no I/O APIC in the MADT");
         return;
@@ -547,6 +560,9 @@ fn init_ioapic(acpi: &AcpiInfo) {
 /// only the vector and the mask bit change. Returns `false` when the IRQ has no
 /// redirection entry on any I/O APIC.
 pub fn route_isa_irq(irq: u8, vector: u8) -> bool {
+    if crate::bootopts::noapic() {
+        return false;
+    }
     let Some(entry) = IRQ_ENTRY.get(irq as usize) else {
         return false;
     };

@@ -80,6 +80,10 @@ pub struct FbConsole {
     parser: Parser,
     cursor_saved: bool,
     saved: [u32; MAX_CELL_PIXELS],
+    /// Glyph enlargement for the photo-readable log mode (1 or 2).
+    scale: usize,
+    /// Force white-on-black regardless of ANSI colours.
+    photo: bool,
 }
 
 impl FbConsole {
@@ -154,6 +158,8 @@ impl FbConsole {
             parser: Parser::new(),
             cursor_saved: false,
             saved: [0; MAX_CELL_PIXELS],
+            scale: 1,
+            photo: false,
         };
         console.clear();
         console.draw_cursor();
@@ -178,6 +184,44 @@ impl FbConsole {
     /// Framebuffer height in pixels.
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    /// Set the glyph scale (1 or 2) and re-flow the screen.
+    ///
+    /// The photo mode uses scale 2 so a phone camera can resolve the log. The
+    /// cursor save buffer is sized for the largest supported cell.
+    pub fn set_scale(&mut self, scale: usize) {
+        let scale = scale.clamp(1, 2);
+        if scale == self.scale {
+            return;
+        }
+        self.scale = scale;
+        let cell_width = self.cell_width();
+        let cell_height = self.cell_height();
+        if cell_width == 0 || cell_height == 0 {
+            return;
+        }
+        self.cols = self.width / cell_width;
+        self.rows = self.height / cell_height;
+        self.col = 0;
+        self.row = 0;
+        self.cursor_saved = false;
+        self.clear();
+    }
+
+    /// Force a white-on-black palette so a photograph has maximum contrast.
+    pub fn set_photo(&mut self, photo: bool) {
+        self.photo = photo;
+        self.cursor_saved = false;
+        self.clear();
+    }
+
+    fn cell_width(&self) -> usize {
+        self.font.width() * self.scale
+    }
+
+    fn cell_height(&self) -> usize {
+        self.font.height() * self.scale
     }
 
     /// Write a string, interpreting ANSI SGR sequences and control characters.
@@ -215,8 +259,8 @@ impl FbConsole {
             .glyph_index_for(ch)
             .or_else(|| self.font.ascii_glyph(b'?'))
             .unwrap_or(0);
-        let x = self.col * self.font.width();
-        let y = self.row * self.font.height();
+        let x = self.col * self.cell_width();
+        let y = self.row * self.cell_height();
         let (fg, bg) = self.colors();
         self.blit_glyph(index, x, y, fg, bg);
         self.col += 1;
@@ -236,9 +280,9 @@ impl FbConsole {
             return;
         }
         let (_, bg) = self.colors();
-        let x = self.col * self.font.width();
-        let y = self.row * self.font.height();
-        self.fill_rect(x, y, self.font.width(), self.font.height(), bg);
+        let x = self.col * self.cell_width();
+        let y = self.row * self.cell_height();
+        self.fill_rect(x, y, self.cell_width(), self.cell_height(), bg);
     }
 
     fn tab(&mut self) {
@@ -246,10 +290,10 @@ impl FbConsole {
         let target = target.min(self.cols);
         if target > self.col {
             let (_, bg) = self.colors();
-            let x = self.col * self.font.width();
-            let y = self.row * self.font.height();
-            let width = (target - self.col) * self.font.width();
-            self.fill_rect(x, y, width, self.font.height(), bg);
+            let x = self.col * self.cell_width();
+            let y = self.row * self.cell_height();
+            let width = (target - self.col) * self.cell_width();
+            self.fill_rect(x, y, width, self.cell_height(), bg);
             self.col = target;
         }
         if self.col >= self.cols {
@@ -274,7 +318,7 @@ impl FbConsole {
     /// The visible pixel data is moved with a single overlapping copy; only the
     /// newly exposed rows at the bottom are painted.
     fn scroll_up(&mut self, rows: usize) {
-        let shift = rows.saturating_mul(self.font.height());
+        let shift = rows.saturating_mul(self.cell_height());
         if shift >= self.height {
             self.clear();
             return;
@@ -302,6 +346,9 @@ impl FbConsole {
 
     /// Resolve the current style into encoded foreground/background pixels.
     fn colors(&self) -> (u32, u32) {
+        if self.photo {
+            return (self.encode(PALETTE[15]), self.encode(PALETTE[0]));
+        }
         let mut fg_index = self.style.fg.palette_index().unwrap_or(DEFAULT_FG);
         if self.style.bold {
             fg_index = if fg_index < 8 { fg_index + 8 } else { fg_index };
@@ -367,8 +414,8 @@ impl FbConsole {
         if self.cursor_saved {
             return;
         }
-        let cell_width = self.font.width();
-        let cell_height = self.font.height();
+        let cell_width = self.cell_width();
+        let cell_height = self.cell_height();
         let x = self.col * cell_width;
         let y = self.row * cell_height;
         if x + cell_width > self.width || y + cell_height > self.height {
@@ -385,7 +432,7 @@ impl FbConsole {
             }
         }
         self.cursor_saved = true;
-        let thickness = CURSOR_ROWS.min(cell_height);
+        let thickness = (CURSOR_ROWS * self.scale).min(cell_height);
         self.fill_rect(
             x,
             y + cell_height - thickness,
@@ -399,8 +446,8 @@ impl FbConsole {
         if !self.cursor_saved {
             return;
         }
-        let cell_width = self.font.width();
-        let cell_height = self.font.height();
+        let cell_width = self.cell_width();
+        let cell_height = self.cell_height();
         let x = self.col * cell_width;
         let y = self.row * cell_height;
         if x + cell_width > self.width || y + cell_height > self.height {

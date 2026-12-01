@@ -28,6 +28,7 @@ mod ahci;
 mod apic;
 mod bench;
 mod block;
+mod bootopts;
 mod cap;
 mod channel;
 mod console;
@@ -43,6 +44,7 @@ mod fs;
 mod futex;
 mod gdt;
 mod hoofprint;
+mod hwinfo;
 mod idt;
 mod input;
 mod kobject;
@@ -102,7 +104,6 @@ mod xhci;
 use core::fmt::Write;
 
 use centaur_log::{info, warn};
-use limine::mp::MP_FLAG_X2APIC;
 use limine::request::MemmapResponse;
 use limine::request::{
     ExecutableAddressRequest, ExecutableCmdlineRequest, FramebufferRequest, HhdmRequest,
@@ -164,7 +165,7 @@ static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 /// supports it. The APs stay parked until [`smp::init`] releases them.
 #[used]
 #[link_section = ".requests"]
-static SMP: MpRequest = MpRequest::new(MP_FLAG_X2APIC);
+static SMP: MpRequest = MpRequest::new(0);
 
 /// Limine requests end marker; the bootloader ignores requests after it.
 #[used]
@@ -326,6 +327,12 @@ extern "C" fn kmain_after_switch() -> ! {
     // The early console rendered through Limine's HHDM alias. Rebuild it on the
     // write-combining window now that our tables are active.
     rebuild_framebuffer();
+
+    let cmdline = CMDLINE
+        .response()
+        .map(|response| response.cmdline())
+        .unwrap_or("");
+    bootopts::init(cmdline);
 
     if !crate::mm::paging::self_test() {
         warn!(target: "paging", "page-table API self-test failed");
@@ -528,6 +535,7 @@ extern "C" fn kmain_after_switch() -> ! {
         info!(target: "driver", "{} PCI driver(s) attached", attached);
         net::bring_up();
         let _ = block::init();
+        let _ = hwinfo::self_test();
 
         let cmdline = CMDLINE
             .response()

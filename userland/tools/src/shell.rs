@@ -486,6 +486,7 @@ impl Completer for ShellCompleter {
             "free",
             "uptime",
             "uname",
+            "hwinfo",
             "date",
             "clear",
             "hexdump",

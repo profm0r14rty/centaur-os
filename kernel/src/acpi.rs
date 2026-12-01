@@ -11,10 +11,19 @@ use centaur_acpi::{
     find_s5, Fadt, Hpet, IoApic, IoApicSet, Madt, Mcfg, McfgEntry, Rsdp, SdtEntries, SdtHeader,
     SleepTypes,
 };
+use centaur_lock::IrqSpinLock;
 use centaur_log::{info, warn};
 
 /// Maximum number of interrupt-source overrides retained.
 pub const MAX_ISO: usize = 16;
+
+/// The parsed platform description, kept for diagnostics.
+static SNAPSHOT: IrqSpinLock<Option<AcpiInfo>> = IrqSpinLock::new(None);
+
+/// Return the platform description captured at boot.
+pub fn info() -> Option<AcpiInfo> {
+    *SNAPSHOT.lock()
+}
 /// Maximum number of MCFG regions retained (one per PCI segment).
 pub const MAX_MCFG: usize = 8;
 
@@ -190,6 +199,7 @@ pub fn init(rsdp_address: u64, hhdm: u64) -> Option<AcpiInfo> {
     if !info.madt_found {
         warn!(target: "acpi", "no MADT found; APIC bring-up is unavailable");
     }
+    *SNAPSHOT.lock() = Some(info);
     Some(info)
 }
 

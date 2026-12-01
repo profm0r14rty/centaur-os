@@ -82,6 +82,10 @@ static KEYBOARD_EVENTS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
 /// Number of non-zero mouse movements decoded from USB.
 static MOUSE_MOVED: AtomicU64 = AtomicU64::new(0);
+/// Enumerated device count, keyboard count, and mouse count for diagnostics.
+static DEVICE_COUNT: AtomicU64 = AtomicU64::new(0);
+static KEYBOARD_COUNT: AtomicU64 = AtomicU64::new(0);
+static MOUSE_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Whether at least one HID device is bound.
 static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -614,6 +618,9 @@ fn init_device(index: usize) -> bool {
             controller.mice
         );
     }
+    DEVICE_COUNT.store(controller.devices.len() as u64, Ordering::Relaxed);
+    KEYBOARD_COUNT.store(controller.keyboards as u64, Ordering::Relaxed);
+    MOUSE_COUNT.store(controller.mice as u64, Ordering::Relaxed);
     *INSTANCE.lock() = Some(controller);
     READY.store(true, Ordering::Release);
     true
@@ -1074,4 +1081,19 @@ pub fn mouse_events() -> u64 {
 #[allow(dead_code)] // used by the qtest build and diagnostics
 pub fn ready() -> bool {
     READY.load(Ordering::Acquire)
+}
+
+/// Enumerated USB device count.
+pub fn device_count() -> u64 {
+    DEVICE_COUNT.load(Ordering::Relaxed)
+}
+
+/// Enumerated HID keyboard count.
+pub fn keyboards() -> u64 {
+    KEYBOARD_COUNT.load(Ordering::Relaxed)
+}
+
+/// Enumerated HID mouse count.
+pub fn mice() -> u64 {
+    MOUSE_COUNT.load(Ordering::Relaxed)
 }

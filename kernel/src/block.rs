@@ -10,13 +10,18 @@ use centaur_log::info;
 
 use crate::{ahci, nvme, virtio_blk};
 
+/// Every block device with its command-line name, in probe order.
+pub fn named_devices() -> [Option<(&'static str, &'static dyn BlockDevice)>; 3] {
+    [
+        virtio_blk::block_device().map(|device| ("virtio", device)),
+        nvme::block_device().map(|device| ("nvme", device)),
+        ahci::block_device().map(|device| ("ahci", device)),
+    ]
+}
+
 /// Every block device, in probe order.
 pub fn devices() -> [Option<&'static dyn BlockDevice>; 3] {
-    [
-        virtio_blk::block_device(),
-        nvme::block_device(),
-        ahci::block_device(),
-    ]
+    named_devices().map(|entry| entry.map(|(_, device)| device))
 }
 
 /// Log the block devices that came up and return how many exist.

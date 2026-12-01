@@ -452,6 +452,11 @@ fn info(kind: u64, argument: u64, buffer: u64, length: u64) -> Result<u64, Error
         }
         INFO_VERSION => write_value(buffer, length, centaur_abi::VERSION_STRING.as_bytes()),
         INFO_PROCESS_COUNT => Ok(process::process_count()),
+        centaur_abi::INFO_HWINFO => {
+            let mut text = alloc::string::String::new();
+            crate::hwinfo::write_report(&mut text).map_err(|_| Error::Eio)?;
+            write_value(buffer, length, text.as_bytes())
+        }
         #[cfg(feature = "qtest-r4")]
         centaur_abi::INFO_TLB_PROBE => {
             crate::r4test::set_probe(argument);

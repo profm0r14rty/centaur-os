@@ -20,17 +20,44 @@ use crate::serial::SerialPort;
 pub struct Console {
     serial: SerialPort,
     fb: Option<FbConsole>,
+    serial_enabled: bool,
+    fb_enabled: bool,
 }
 
 impl Console {
     /// Create a serial-only console.
     pub fn new(serial: SerialPort) -> Self {
-        Self { serial, fb: None }
+        Self {
+            serial,
+            fb: None,
+            serial_enabled: true,
+            fb_enabled: true,
+        }
     }
 
     /// Attach (or detach) a framebuffer console.
     pub fn set_fb(&mut self, fb: Option<FbConsole>) {
         self.fb = fb;
+    }
+
+    /// Select which sinks receive output.
+    pub fn set_sinks(&mut self, serial: bool, fb: bool) {
+        self.serial_enabled = serial;
+        self.fb_enabled = fb;
+    }
+
+    /// Enlarge framebuffer glyphs for the photo-readable log.
+    pub fn set_fb_scale(&mut self, scale: usize) {
+        if let Some(fb) = &mut self.fb {
+            fb.set_scale(scale);
+        }
+    }
+
+    /// Force the white-on-black photo palette.
+    pub fn set_photo(&mut self, photo: bool) {
+        if let Some(fb) = &mut self.fb {
+            fb.set_photo(photo);
+        }
     }
 
     /// Borrow the serial port, for example to poll for received bytes.
@@ -48,9 +75,13 @@ impl Console {
 
     /// Write a string to every active sink.
     pub fn write_str(&mut self, text: &str) {
-        let _ = self.serial.write_str(text);
-        if let Some(fb) = &mut self.fb {
-            fb.write_str(text);
+        if self.serial_enabled {
+            let _ = self.serial.write_str(text);
+        }
+        if self.fb_enabled {
+            if let Some(fb) = &mut self.fb {
+                fb.write_str(text);
+            }
         }
     }
 
@@ -61,12 +92,16 @@ impl Console {
     /// there (serial is authoritative). This is the backend for the
     /// `debug_write` syscall.
     pub fn write_bytes(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.serial.write_byte(byte);
+        if self.serial_enabled {
+            for &byte in bytes {
+                self.serial.write_byte(byte);
+            }
         }
-        if let Some(fb) = &mut self.fb {
-            if let Ok(text) = core::str::from_utf8(bytes) {
-                fb.write_str(text);
+        if self.fb_enabled {
+            if let Some(fb) = &mut self.fb {
+                if let Ok(text) = core::str::from_utf8(bytes) {
+                    fb.write_str(text);
+                }
             }
         }
     }

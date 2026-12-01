@@ -17,7 +17,7 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 14;
+pub const ABI_VERSION: u32 = 15;
 
 /// Human-readable kernel and ABI version returned by [`INFO_VERSION`].
 pub const VERSION_STRING: &str = "CentaurOS 0.1.0 (Chiron) x86_64";
@@ -773,6 +773,8 @@ pub const INFO_PROCESS: u64 = 3;
 pub const INFO_VERSION: u64 = 4;
 /// `Info` query: number of live processes, returned as the syscall result.
 pub const INFO_PROCESS_COUNT: u64 = 5;
+/// `Info` query: human-readable hardware report (UTF-8 text).
+pub const INFO_HWINFO: u64 = 6;
 /// `Info` test hook: register a user address whose `#PF` exits only the
 /// faulting thread. Compiled only into `qtest-r4` kernels; every other kernel
 /// returns `EINVAL`.

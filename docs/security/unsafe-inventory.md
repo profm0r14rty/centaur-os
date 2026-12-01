@@ -145,6 +145,7 @@ they are listed separately and included in the total.
 | `kernel::bench` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::block` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::bootmark` | 3 | 3 | 0 | 0 | 0 | 3 |
+| `kernel::bootopts` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::cap` | 5 | 5 | 0 | 0 | 0 | 5 |
 | `kernel::channel` | 9 | 9 | 0 | 0 | 3 | 12 |
 | `kernel::console` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -160,6 +161,7 @@ they are listed separately and included in the total.
 | `kernel::futex` | 1 | 1 | 0 | 0 | 0 | 1 |
 | `kernel::gdt` | 4 | 4 | 0 | 0 | 0 | 4 |
 | `kernel::hoofprint` | 1 | 1 | 0 | 0 | 0 | 1 |
+| `kernel::hwinfo` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::idt` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::input` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::kobject` | 0 | 0 | 2 | 2 | 0 | 2 |
@@ -241,6 +243,7 @@ they are listed separately and included in the total.
 | `tools::bin::grep` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::head` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::hexdump` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::bin::hwinfo` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::ifconfig` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::kill` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::less` | 0 | 0 | 0 | 0 | 0 | 0 |

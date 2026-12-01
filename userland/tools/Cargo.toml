@@ -59,6 +59,9 @@ path = "src/bin/uptime.rs"
 name = "uname"
 path = "src/bin/uname.rs"
 [[bin]]
+name = "hwinfo"
+path = "src/bin/hwinfo.rs"
+[[bin]]
 name = "date"
 path = "src/bin/date.rs"
 [[bin]]

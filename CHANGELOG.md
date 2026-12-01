@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - Phase R8
 
+### Diagnostics and boot options (MG R8.5)
+
+- New `hwinfo` utility and `INFO_HWINFO` (ABI 15) query. The kernel renders
+  CPU identity/features, TSC, APIC mode, memory statistics, the ACPI snapshot,
+  every PCI function with its bound driver, block devices, USB counts, and
+  input counters. The same renderer runs at boot and prints
+  `QTEST: hwinfo ok bytes=...`.
+- `kernel/src/bootopts.rs` parses and applies `console=`, `quiet`, `debug`,
+  `nomsi`, `noapic`, `nox2apic`, `mitigations=` (reserved), and `fb-log`.
+  `root=` and `snapshot=` remain with the file-system layer.
+- The console has selectable serial/framebuffer sinks. `fb-log` renders at 2x
+  with a forced white-on-black palette so a phone photo stays readable.
+- `nox2apic` now works: the kernel no longer asks Limine for `MP_FLAG_X2APIC`
+  (Limine enabled x2APIC before the kernel ran, and KVM faults when bit 10 is
+  cleared afterwards). SMP still passes with the kernel programming both modes.
+- New qtest cases: `hwinfo` (runs `/bin/hwinfo` in the shell), `bootopts`,
+  `quiet`, `nox2apic`, `nomsi` (AHCI polling), and `console-fb`.
+
 ### xHCI and USB HID (MG R8.4)
 
 - New `centaur-usb` crate: 16-byte TRB encoding (setup/data/status/normal/

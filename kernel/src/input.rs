@@ -320,7 +320,6 @@ pub fn on_irq() {
     drain(&mut state);
 }
 
-#[cfg(feature = "qtest-input")]
 /// Number of keyboard interrupts handled since boot.
 pub fn irq_count() -> u64 {
     IRQS.load(Ordering::Relaxed)

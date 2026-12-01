@@ -358,6 +358,20 @@ pub mod uname {
     }
 }
 
+/// Print the kernel's hardware report.
+pub mod hwinfo {
+    /// Entry point.
+    pub fn main() {
+        let mut buffer = alloc::vec![0u8; 8192];
+        let count = centaurlib::sys::hwinfo(&mut buffer);
+        if count < 0 {
+            crate::util::fail("hwinfo unavailable");
+        }
+        let text = core::str::from_utf8(&buffer[..count as usize]).unwrap_or("");
+        crate::util::out(text);
+    }
+}
+
 /// Print the wall clock.
 pub mod date {
     /// Entry point.

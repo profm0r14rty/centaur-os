@@ -4,6 +4,7 @@
 [Quickstart](./quickstart.md)
 [Architecture overview](./architecture.md)
 [Boot walkthrough](./boot-flow.md)
+- [Boot options](./boot-options.md)
 
 # Core subsystems
 

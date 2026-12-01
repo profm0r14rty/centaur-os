@@ -94,6 +94,9 @@ static ECAM: IrqSpinLock<Vec<Ecam>> = IrqSpinLock::new(Vec::new());
 static DEVICES: IrqSpinLock<Vec<Device>> = IrqSpinLock::new(Vec::new());
 /// Registered drivers, in match-priority order.
 static DRIVERS: IrqSpinLock<Vec<&'static dyn Driver>> = IrqSpinLock::new(Vec::new());
+/// Successful driver bindings, for diagnostics.
+static ATTACHMENTS: IrqSpinLock<Vec<(centaur_pci::Address, &'static str)>> =
+    IrqSpinLock::new(Vec::new());
 /// Next device vector.
 static NEXT_VECTOR: AtomicU8 = AtomicU8::new(FIRST_DEVICE_VECTOR);
 /// Device interrupt handlers, indexed by `vector - FIRST_DEVICE_VECTOR`.
@@ -446,6 +449,13 @@ pub fn probe_drivers() -> usize {
         registry.register(*driver);
     }
     let attached = registry.probe_all(&devices);
+    {
+        let mut bindings = ATTACHMENTS.lock();
+        bindings.clear();
+        for attachment in &attached {
+            bindings.push((attachment.address, attachment.driver));
+        }
+    }
     for attachment in &attached {
         info!(
             target: "driver",
@@ -455,6 +465,15 @@ pub fn probe_drivers() -> usize {
         );
     }
     attached.len()
+}
+
+/// The driver bound to `address`, if any.
+pub fn driver_for(address: centaur_pci::Address) -> Option<&'static str> {
+    ATTACHMENTS
+        .lock()
+        .iter()
+        .find(|(bound, _)| *bound == address)
+        .map(|(_, driver)| *driver)
 }
 
 /// Allocate one interrupt vector for a device.
@@ -498,6 +517,9 @@ pub fn dispatch_vector(vector: u8) -> bool {
 /// The vector must already have a handler registered. Returns the mechanism
 /// actually enabled, or `None` when the capability table was unusable.
 pub fn enable_msi(device: &Device, vector: u8) -> Option<MsiKind> {
+    if crate::bootopts::nomsi() {
+        return None;
+    }
     let config = config_space(device.info.address);
     let space = ConfigSpace::new(&config);
     let message_address = MSI_ADDRESS_BASE | ((apic::id() & 0xFF) << 12);

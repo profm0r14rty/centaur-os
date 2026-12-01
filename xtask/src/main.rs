@@ -48,6 +48,7 @@ const USER_BINS: &[&str] = &[
     "free",
     "uptime",
     "uname",
+    "hwinfo",
     "date",
     "clear",
     "hexdump",
@@ -116,6 +117,8 @@ static BENCH_ISO: AtomicBool = AtomicBool::new(false);
 static ROLLBACK_ISO: AtomicBool = AtomicBool::new(false);
 /// Boot the default entry with `root=ahci` (the CentaurFS-on-AHCI case).
 static AHCI_ROOT_ISO: AtomicBool = AtomicBool::new(false);
+/// Override the Limine command line for one qtest boot.
+static QTEST_CMDLINE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// Include `/etc/r4fpu`, so init runs the x87/SSE interleave test.
 static R4FPU_ISO: AtomicBool = AtomicBool::new(false);
 /// Include `/etc/r4fpu-avx`, so init runs the AVX variant.
@@ -1691,7 +1694,28 @@ expect 20\n";
         entries.len()
     );
 
-    if AHCI_ROOT_ISO.load(Ordering::Relaxed) {
+    let cmdline_override = QTEST_CMDLINE.lock().ok().and_then(|guard| guard.clone());
+    if let Some(cmdline) = cmdline_override {
+        let config = format!(
+            "timeout: 0\n\
+\n\
+/CentaurOS (qtest cmdline)\n\
+    protocol: limine\n\
+    kaslr: no\n\
+    kernel_path: boot():/boot/chiron\n\
+    module_path: boot():/boot/initramfs.cpio\n\
+    cmdline: {cmdline}\n\
+\n\
+/CentaurOS (Chiron)\n\
+    protocol: limine\n\
+    kaslr: yes\n\
+    kernel_path: boot():/boot/chiron\n\
+    module_path: boot():/boot/initramfs.cpio\n\
+    cmdline: root=virtio\n"
+        );
+        fs::write(iso_root.join("boot/limine.conf"), config)
+            .map_err(|e| format!("write qtest cmdline limine.conf: {e}"))?;
+    } else if AHCI_ROOT_ISO.load(Ordering::Relaxed) {
         let config = "timeout: 0\n\
 \n\
 /CentaurOS (AHCI root)\n\
@@ -2070,6 +2094,12 @@ const DEFAULT_CASES: &[&str] = &[
     "power-init",
     "smp",
     "bootprofile",
+    "hwinfo",
+    "bootopts",
+    "quiet",
+    "nox2apic",
+    "nomsi",
+    "console-fb",
 ];
 
 /// One qtest case function.
@@ -2128,6 +2158,12 @@ fn case_function(case: &str) -> Option<CaseFn> {
         "trace" => trace_case,
         "crash" => crash_case,
         "bootprofile" => bootprofile_case,
+        "hwinfo" => hwinfo_case,
+        "bootopts" => bootopts_case,
+        "quiet" => quiet_case,
+        "nox2apic" => nox2apic_case,
+        "nomsi" => nomsi_case,
+        "console-fb" => console_fb_case,
         _ => return None,
     };
     Some(function)
@@ -2544,6 +2580,12 @@ const MATRIX_CASES: &[&str] = &[
     "trace",
     "crash",
     "bootprofile",
+    "hwinfo",
+    "bootopts",
+    "quiet",
+    "nox2apic",
+    "nomsi",
+    "console-fb",
 ];
 
 /// `qtest --matrix`: `{tcg:qemu64, tcg:max, kvm:host} x -smp {1,4}`.
@@ -2632,6 +2674,7 @@ fn normal_case() -> Result<(), String> {
             "QTEST: pci ok devices=",
             "QTEST: s5 a=",
             "QTEST: ioapic count=1",
+            "QTEST: hwinfo ok bytes=",
             "QTEST: rtc ok",
             "QTEST: input decode ok",
             "QTEST: process ok",
@@ -4321,6 +4364,165 @@ fn crash_case() -> Result<(), String> {
 }
 
 /// Boot with Hoofprint on for the whole boot and print the event-count top ten.
+/// Run one boot with an overridden command line.
+#[allow(clippy::too_many_arguments)] // mirrors run_qtest_full
+fn run_cmdline_case(
+    name: &str,
+    cmdline: &str,
+    features: &[&str],
+    markers: &[&str],
+    expected_exit: i32,
+    extra_args: &[String],
+    inject: Option<(&str, &[u8])>,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    set_cmdline(Some(cmdline));
+    let result = run_qtest_full(
+        name,
+        features,
+        markers,
+        expected_exit,
+        None,
+        extra_args,
+        true,
+        inject,
+        timeout_secs,
+    );
+    set_cmdline(None);
+    result
+}
+
+/// Run the `hwinfo` utility from the interactive shell.
+fn hwinfo_case() -> Result<(), String> {
+    INTERACTIVE_ISO.store(true, Ordering::Relaxed);
+    let commands = sendkeys("hwinfo\n");
+    let result = run_qtest_full(
+        "hwinfo",
+        &[],
+        &[
+            "QTEST: shell ready",
+            "CentaurOS hardware report",
+            "cpu:",
+            "memory:",
+            "acpi:",
+            "pci:",
+            "storage:",
+            "usb:",
+            "input:",
+            "QTEST: init exit",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        Some(("QTEST: shell ready", commands.as_slice())),
+        300,
+    );
+    INTERACTIVE_ISO.store(false, Ordering::Relaxed);
+    result
+}
+
+/// Parse and apply the documented flags in one boot.
+fn bootopts_case() -> Result<(), String> {
+    run_cmdline_case(
+        "bootopts",
+        "console=both nomsi noapic nox2apic mitigations=off debug",
+        &[],
+        &[
+            "QTEST: option nomsi",
+            "QTEST: option noapic",
+            "QTEST: option nox2apic",
+            "QTEST: option mitigations=off",
+            "QTEST: loglevel debug",
+            "QTEST: apic xapic",
+            "QTEST: boot ok",
+        ],
+        33,
+        &[],
+        None,
+        120,
+    )
+}
+
+/// `quiet` raises the log level to warnings.
+fn quiet_case() -> Result<(), String> {
+    run_cmdline_case(
+        "quiet",
+        "quiet",
+        &[],
+        &[
+            "QTEST: option console=both quiet=true debug=false fb_log=false",
+            "QTEST: loglevel warn",
+            "QTEST: boot ok",
+        ],
+        33,
+        &[],
+        None,
+        120,
+    )
+}
+
+/// `nox2apic` forces the memory-mapped local APIC.
+fn nox2apic_case() -> Result<(), String> {
+    run_cmdline_case(
+        "nox2apic",
+        "nox2apic",
+        &[],
+        &[
+            "QTEST: option nox2apic",
+            "QTEST: apic xapic",
+            "QTEST: boot ok",
+        ],
+        33,
+        &[],
+        None,
+        120,
+    )
+}
+
+/// `nomsi` forces the AHCI polling completion path.
+fn nomsi_case() -> Result<(), String> {
+    let disk = root().join("target/qtest-nomsi.img");
+    create_disk(&disk, 8)?;
+    let extra = vec![
+        "-device".to_string(),
+        "ich9-ahci,id=ahci1".to_string(),
+        "-drive".to_string(),
+        format!("if=none,id=nmsi0,format=raw,file={}", disk.display()),
+        "-device".to_string(),
+        "ide-hd,bus=ahci1.0,drive=nmsi0".to_string(),
+    ];
+    run_cmdline_case(
+        "nomsi",
+        "nomsi",
+        &["qtest-ahci"],
+        &[
+            "QTEST: option nomsi",
+            "QTEST: ahci ready blocks=",
+            "irq=legacy INTx",
+            "QTEST: ahci ok sectors=1000",
+        ],
+        67,
+        &extra,
+        None,
+        240,
+    )
+}
+
+/// `console=fb fb-log` disables serial and uses the 2x photo palette.
+fn console_fb_case() -> Result<(), String> {
+    run_cmdline_case(
+        "console-fb",
+        "console=fb fb-log",
+        &[],
+        &[],
+        33,
+        &[],
+        None,
+        120,
+    )
+}
+
 fn bootprofile_case() -> Result<(), String> {
     run_qtest_case(
         "bootprofile",
@@ -4383,6 +4585,13 @@ fn run_qtest_case_with_cpu(
         None,
         60,
     )
+}
+
+/// Set the Limine command line for the next ISO build.
+fn set_cmdline(cmdline: Option<&str>) {
+    if let Ok(mut guard) = QTEST_CMDLINE.lock() {
+        *guard = cmdline.map(str::to_string);
+    }
 }
 
 /// The common QEMU test driver.

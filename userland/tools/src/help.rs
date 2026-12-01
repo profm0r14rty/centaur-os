@@ -163,6 +163,13 @@ pub const TOOLS: &[Help] = &[
         summary: "Full-screen process, memory, and Hoofprint view.",
         flags: "--once one screen; -n N refresh count (0 = forever)",
     },
+    Help {
+        name: "hwinfo",
+        category: "System",
+        usage: "hwinfo",
+        summary: "Print CPU, memory, ACPI, PCI, storage, USB, and input details.",
+        flags: "",
+    },
 ];
 
 /// Find help for `name`.
