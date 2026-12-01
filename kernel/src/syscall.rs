@@ -10,6 +10,7 @@
 //! `MG 5.2`, so [`Syscall::GetPid`] returns a placeholder and [`Syscall::Exit`]
 //! terminates the calling thread.
 
+use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -148,6 +149,10 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         Some(Syscall::CapDup) => cap::dup(cap::current_process(), frame.rdi, frame.rsi),
         Some(Syscall::CapDrop) => cap::drop_handle(cap::current_process(), frame.rdi),
         Some(Syscall::CapInfo) => cap::info(cap::current_process(), frame.rdi),
+        Some(Syscall::CapRevoke) => cap::revoke(cap::current_process(), frame.rdi),
+        Some(Syscall::SpawnAcquire) => {
+            spawn_acquire(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
+        }
         Some(Syscall::ProcSpawn) => {
             process::proc_spawn(process::current_process(), frame.rdi, frame.rsi, frame.rdx)
         }
@@ -295,8 +300,32 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         Some(Syscall::Info) => info(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         Some(Syscall::Mkdir) => mkdir(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
         Some(Syscall::Unlink) => unlink(cap::current_process(), frame.rdi, frame.rsi, frame.rdx),
+        Some(Syscall::Rename) => rename(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+            frame.r8,
+            frame.r9,
+        ),
+        Some(Syscall::Link) => link(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+            frame.r8,
+            frame.r9,
+        ),
         Some(Syscall::ThreadExit) => sched::exit_current(),
-        Some(Syscall::NetAcquire) => net_acquire(cap::current_process()),
+        Some(Syscall::NetAcquire) => net_acquire(
+            cap::current_process(),
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+        ),
         Some(Syscall::SocketCreate) => socket_create(cap::current_process(), frame.rdi, frame.rsi),
         Some(Syscall::SocketConnect) => {
             socket_connect(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
@@ -599,6 +628,128 @@ fn unlink(
     let path = copy_path(path_pointer, path_len)?;
     dir.unlink_at(&path, fs::mounts()).map_err(fs::map_error)?;
     Ok(0)
+}
+
+/// `rename(old_dir, old_path, old_len, new_dir, new_path, new_len)`.
+fn rename(
+    process: *mut process::Process,
+    old_dir_raw: u64,
+    old_pointer: u64,
+    old_len: u64,
+    new_dir_raw: u64,
+    new_pointer: u64,
+    new_len: u64,
+) -> Result<u64, Error> {
+    let (old_dir, old_rights) = resolve_file(process, old_dir_raw)?;
+    let (new_dir, new_rights) = resolve_file(process, new_dir_raw)?;
+    if !old_rights.contains(Rights::WRITE) || !new_rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    let old_path = copy_path(old_pointer, old_len)?;
+    let new_path = copy_path(new_pointer, new_len)?;
+    old_dir
+        .rename_at(&old_path, &new_dir, &new_path, fs::mounts())
+        .map_err(fs::map_error)?;
+    Ok(0)
+}
+
+/// `link(old_dir, old_path, old_len, new_dir, new_path, new_len)`.
+fn link(
+    process: *mut process::Process,
+    old_dir_raw: u64,
+    old_pointer: u64,
+    old_len: u64,
+    new_dir_raw: u64,
+    new_pointer: u64,
+    new_len: u64,
+) -> Result<u64, Error> {
+    let (old_dir, old_rights) = resolve_file(process, old_dir_raw)?;
+    let (new_dir, new_rights) = resolve_file(process, new_dir_raw)?;
+    if !old_rights.contains(Rights::WRITE) || !new_rights.contains(Rights::WRITE) {
+        return Err(Error::Eperm);
+    }
+    let old_path = copy_path(old_pointer, old_len)?;
+    let new_path = copy_path(new_pointer, new_len)?;
+    old_dir
+        .link_at(&old_path, &new_dir, &new_path, fs::mounts())
+        .map_err(fs::map_error)?;
+    Ok(0)
+}
+
+/// `spawn_acquire(root_dir, programs_ptr, programs_len)`: create a bounded
+/// program-spawn allowlist capability for PID 1.
+///
+/// The list is newline-separated. An entry ending in `/` is a directory prefix;
+/// every other entry must name a file that exists below `root_dir`.
+fn spawn_acquire(
+    process: *mut process::Process,
+    root_raw: u64,
+    programs_pointer: u64,
+    programs_len: u64,
+) -> Result<u64, Error> {
+    use alloc::string::String;
+    use alloc::sync::Arc;
+
+    use crate::kobject::KernelObject;
+    use crate::spawn::SpawnCap;
+
+    if process.is_null() {
+        return Err(Error::Eperm);
+    }
+    // SAFETY: the syscall runs on behalf of this live process.
+    if unsafe { (*process).pid } != 1 {
+        return Err(Error::Eperm);
+    }
+    let (root, rights) = resolve_file(process, root_raw)?;
+    if !rights.contains(Rights::READ) {
+        return Err(Error::Eperm);
+    }
+    let text = copy_text(programs_pointer, programs_len, centaur_abi::SPAWN_MAX_BYTES)?;
+    let mut programs = Vec::new();
+    for line in text.split('\n') {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !line.ends_with('/') {
+            let file = root
+                .open_at(line, 0, Rights::READ, fs::mounts())
+                .map_err(fs::map_error)?;
+            if file.stat().map_err(fs::map_error)?.kind != centaur_vfs::FileType::File {
+                return Err(Error::Einval);
+            }
+        }
+        programs.push(String::from(line));
+    }
+    if programs.is_empty() {
+        return Err(Error::Einval);
+    }
+    // SAFETY: PID 1 owns the handle table being mutated.
+    let handle = unsafe {
+        process::insert_handle(
+            process,
+            KernelObject::Spawn(Arc::new(SpawnCap::new(programs))),
+            Rights::READ | Rights::DUP | Rights::TRANSFER,
+        )?
+    };
+    Ok(handle.to_raw())
+}
+
+/// Copy a UTF-8 string of at most `max` bytes from user memory.
+fn copy_text(pointer: u64, length: u64, max: u64) -> Result<alloc::string::String, Error> {
+    let length = usize::try_from(length).map_err(|_| Error::Enametoolong)?;
+    if length as u64 > max {
+        return Err(Error::Enametoolong);
+    }
+    let mut bytes = alloc::vec![0u8; length];
+    if length > 0 {
+        mm::usercopy::copy_from_user(&mut bytes, pointer).map_err(|_| Error::Efault)?;
+    }
+    let text = core::str::from_utf8(&bytes).map_err(|_| Error::Einval)?;
+    if text.as_bytes().contains(&0) {
+        return Err(Error::Einval);
+    }
+    Ok(alloc::string::String::from(text))
 }
 
 /// Copy a UTF-8 path from user memory.
@@ -1046,10 +1197,17 @@ fn channel_recv(
     }
     let handles = &message.handles;
     let mut raw = alloc::vec::Vec::with_capacity(handles.len());
-    for (object, rights) in handles {
+    for transferred in handles {
         // SAFETY: this thread owns the handle table and does not block here.
         // SAFETY: `process` is the live process of the calling thread.
-        let handle = unsafe { process::insert_handle(process, object.clone(), *rights) }?;
+        let handle = unsafe {
+            process::insert_child_handle(
+                process,
+                transferred.object.clone(),
+                transferred.rights,
+                &transferred.token,
+            )
+        }?;
         raw.push(handle.to_raw());
     }
     if !raw.is_empty() {
@@ -1558,10 +1716,23 @@ fn wait_many_call(
 }
 
 /// Convert a VFS file kind to the ABI discriminant.
-/// `net_acquire`: create the initial `Net` capability for PID 1.
-fn net_acquire(process: *mut process::Process) -> Result<u64, Error> {
+/// `net_acquire(remote_ptr, remote_len, listen_ptr, listen_len)`: create a
+/// `Net` capability for PID 1.
+///
+/// Zero lengths preserve the historical unrestricted capability. Otherwise the
+/// remote string is newline-separated `CIDR:port` rules and the listen string
+/// is comma- or whitespace-separated ports. The kernel rejects malformed
+/// scopes; PID 1 is trusted to pass the attenuated manifest/policy result.
+fn net_acquire(
+    process: *mut process::Process,
+    remote_pointer: u64,
+    remote_len: u64,
+    listen_pointer: u64,
+    listen_len: u64,
+) -> Result<u64, Error> {
     use alloc::sync::Arc;
     use centaur_cap::{Handle, Rights};
+    use centaur_net::policy::NetRule;
 
     use crate::kobject::KernelObject;
     use crate::socket::NetCap;
@@ -1573,6 +1744,34 @@ fn net_acquire(process: *mut process::Process) -> Result<u64, Error> {
     if unsafe { (*process).pid } != 1 {
         return Err(Error::Eperm);
     }
+    let mut remote = Vec::new();
+    if remote_len != 0 {
+        let text = copy_path(remote_pointer, remote_len)?;
+        for line in text.split(['\n', ',']) {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let rule = NetRule::parse(line).ok_or(Error::Einval)?;
+            remote.push(rule);
+        }
+    }
+    let mut listen = Vec::new();
+    if listen_len != 0 {
+        let text = copy_path(listen_pointer, listen_len)?;
+        for field in text.split([' ', ',', '\n']) {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            let port = field.parse::<u16>().map_err(|_| Error::Einval)?;
+            if port == 0 {
+                return Err(Error::Einval);
+            }
+            listen.push(port);
+        }
+    }
+    let any = remote.is_empty() && listen.is_empty();
     let rights = Rights::READ
         | Rights::DUP
         | Rights::TRANSFER
@@ -1584,9 +1783,10 @@ fn net_acquire(process: *mut process::Process) -> Result<u64, Error> {
         | Rights::from_bits_retain(centaur_abi::RIGHT_RECV as u32);
     // SAFETY: PID 1 owns the handle table being mutated.
     let handle: Handle = unsafe {
-        (*process)
-            .handles
-            .insert(KernelObject::Net(Arc::new(NetCap)), rights)
+        (*process).handles.insert(
+            KernelObject::Net(Arc::new(NetCap::new(remote, listen, any))),
+            rights,
+        )
     };
     Ok(handle.to_raw())
 }
@@ -1720,7 +1920,7 @@ fn socket_create(process: *mut process::Process, net: u64, kind: u64) -> Result<
     if kind != u64::from(centaur_abi::SOCKET_KIND_TCP) {
         return Err(Error::Einval);
     }
-    socket::resolve_net(process, net, centaur_abi::RIGHT_READ)?;
+    let net = socket::resolve_net(process, net, centaur_abi::RIGHT_READ)?;
     // SAFETY: `process` is live.
     // SAFETY: `process` is the live process of the calling thread.
     if unsafe { process::count_handles_of_kind(process, crate::kobject::KIND_SOCKET) }
@@ -1730,7 +1930,7 @@ fn socket_create(process: *mut process::Process, net: u64, kind: u64) -> Result<
     {
         return Err(Error::Enomem);
     }
-    let entry = socket::create().ok_or(Error::Enfile)?;
+    let entry = socket::create(net).ok_or(Error::Enfile)?;
     socket::insert_socket(process, entry)
 }
 
@@ -1859,8 +2059,11 @@ fn net_ping(
     address: u64,
     timeout_ms: u64,
 ) -> Result<u64, Error> {
-    socket::resolve_net(process, net, centaur_abi::RIGHT_READ)?;
+    let cap = socket::resolve_net(process, net, centaur_abi::RIGHT_READ)?;
     let destination = centaur_net::Ipv4Addr::from_u32(address as u32);
+    if !cap.allows_ping(destination) {
+        return Err(Error::Eperm);
+    }
     let sequence = (crate::timer::ticks() & 0xFFFF) as u16;
     let rtt = crate::net::ping(destination, 0xCAFE, sequence, timeout_ms.min(10_000))
         .ok_or(Error::Etimeout)?;

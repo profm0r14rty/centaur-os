@@ -172,6 +172,26 @@ The capability right is `RIGHT_TRACE` (`1 << 14`) and the object kind is
 `centaur-trace` crate; see the Hoofprint chapter for the record layout and the
 best-effort reader protocol.
 
+## Capabilities and policy (ABI v12)
+
+Four calls were appended for Phase R5:
+
+- `rename(old_dir, old_path, old_len, new_dir, new_path, new_len)` moves an
+  entry. Both directory handles must grant `WRITE`; each path is resolved under
+  its own capability, so neither can escape.
+- `link(...)` creates a hard link with the same two-directory authorisation.
+  Directories are never hard-linked.
+- `cap_revoke(handle)` invalidates the handle and every capability delegated
+  from it, including copies moved over a channel or inherited by a child
+  process. Revoked handles return `EBADF`.
+- `spawn_acquire(root, programs, len)` creates a `Spawn` capability for PID 1.
+  `proc_spawn` requires one for every non-PID-1 caller and checks the requested
+  program path before loading the VMO.
+
+`NetAcquire` now accepts optional remote and listen strings, producing a
+scoped `Net` capability. `ProcSpawn` gained `spawn_cap`, `program`, and
+`program_len` fields at the end of `SpawnInfo`; the ABI version is 12.
+
 ### Error convention
 
 The kernel returns a `Result<u64, Error>` from each handler and encodes it into

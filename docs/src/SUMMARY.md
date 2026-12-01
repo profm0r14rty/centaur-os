@@ -18,6 +18,7 @@
 - [System calls and ABI](./syscalls.md)
 - [Syscall reference](./syscall-reference.md)
 - [Capabilities](./capabilities.md)
+- [Capability cookbook](./capability-cookbook.md)
 - [IPC and shared memory](./ipc.md)
 - [Filesystems](./filesystems.md)
 - [CentaurFS](./centaurfs.md)

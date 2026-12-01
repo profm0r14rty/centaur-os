@@ -177,10 +177,158 @@ impl Node for TmpNode {
         state.children.remove(name);
         Ok(())
     }
+
+    fn rename(&self, from: &str, to_dir: &Arc<dyn Node>, to: &str) -> Result<(), FsError> {
+        self.require_directory()?;
+        validate_name(from)?;
+        validate_name(to)?;
+        let Some(target) = to_dir
+            .as_any()
+            .and_then(|any| any.downcast_ref::<TmpNode>())
+        else {
+            return Err(FsError::Unsupported);
+        };
+        if !Arc::ptr_eq(&self.identity, &target.identity) {
+            return Err(FsError::Unsupported);
+        }
+        target.require_directory()?;
+        let source = self.lookup(from)?;
+        if source.stat().kind == FileType::Directory && subtree_contains(&source, to_dir) {
+            return Err(FsError::InvalidArgument);
+        }
+        if core::ptr::eq(self, target) {
+            let mut state = self.state.lock();
+            if state.children.contains_key(to) {
+                return Err(FsError::Exists);
+            }
+            let Some(node) = state.children.remove(from) else {
+                return Err(FsError::NotFound);
+            };
+            state.children.insert(to.to_string(), node);
+            return Ok(());
+        }
+        if (self as *const TmpNode) < (target as *const TmpNode) {
+            let mut first = self.state.lock();
+            let mut second = target.state.lock();
+            move_entry(&mut first, &mut second, from, to)
+        } else {
+            let mut first = target.state.lock();
+            let mut second = self.state.lock();
+            move_entry(&mut second, &mut first, from, to)
+        }
+    }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
+    fn link(&self, from: &str, to_dir: &Arc<dyn Node>, to: &str) -> Result<(), FsError> {
+        self.require_directory()?;
+        validate_name(from)?;
+        validate_name(to)?;
+        let Some(target) = to_dir
+            .as_any()
+            .and_then(|any| any.downcast_ref::<TmpNode>())
+        else {
+            return Err(FsError::Unsupported);
+        };
+        if !Arc::ptr_eq(&self.identity, &target.identity) {
+            return Err(FsError::Unsupported);
+        }
+        target.require_directory()?;
+        if core::ptr::eq(self, target) {
+            let mut state = self.state.lock();
+            let Some(node) = state.children.get(from) else {
+                return Err(FsError::NotFound);
+            };
+            if node.stat().kind != FileType::File {
+                return Err(FsError::IsDirectory);
+            }
+            if state.children.contains_key(to) {
+                return Err(FsError::Exists);
+            }
+            let node = Arc::clone(node);
+            state.children.insert(to.to_string(), node);
+            return Ok(());
+        }
+        if (self as *const TmpNode) < (target as *const TmpNode) {
+            let first = self.state.lock();
+            let mut second = target.state.lock();
+            link_entry(&first, &mut second, from, to)
+        } else {
+            let mut first = target.state.lock();
+            let second = self.state.lock();
+            link_entry(&second, &mut first, from, to)
+        }
+    }
 }
 
 fn is_empty_directory(node: &Arc<dyn Node>) -> bool {
     matches!(node.readdir(0), Ok(None))
+}
+
+/// Whether `candidate` is `root` or inside its subtree.
+///
+/// Used to reject `rename("dir", dir, "x/sub")`, which would detach a
+/// directory from the tree. The walk is bounded and never crosses a mount
+/// because it uses the node interface directly.
+fn subtree_contains(root: &Arc<dyn Node>, candidate: &Arc<dyn Node>) -> bool {
+    let mut stack: Vec<Arc<dyn Node>> = alloc::vec![Arc::clone(root)];
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        if Arc::ptr_eq(&node, candidate) {
+            return true;
+        }
+        visited += 1;
+        if visited > 4096 || node.stat().kind != FileType::Directory {
+            continue;
+        }
+        let mut cursor = 0;
+        while let Ok(Some(entry)) = node.readdir(cursor) {
+            if let Ok(child) = node.lookup(&entry.name) {
+                stack.push(child);
+            }
+            cursor += 1;
+        }
+    }
+    false
+}
+
+/// Move one entry between two tmpfs directory states.
+fn move_entry(
+    source: &mut NodeState,
+    target: &mut NodeState,
+    from: &str,
+    to: &str,
+) -> Result<(), FsError> {
+    if target.children.contains_key(to) {
+        return Err(FsError::Exists);
+    }
+    let Some(node) = source.children.remove(from) else {
+        return Err(FsError::NotFound);
+    };
+    target.children.insert(to.to_string(), node);
+    Ok(())
+}
+
+/// Insert a second name for one tmpfs node.
+fn link_entry(
+    source: &NodeState,
+    target: &mut NodeState,
+    from: &str,
+    to: &str,
+) -> Result<(), FsError> {
+    let Some(node) = source.children.get(from) else {
+        return Err(FsError::NotFound);
+    };
+    if node.stat().kind != FileType::File {
+        return Err(FsError::IsDirectory);
+    }
+    if target.children.contains_key(to) {
+        return Err(FsError::Exists);
+    }
+    target.children.insert(to.to_string(), Arc::clone(node));
+    Ok(())
 }
 
 fn validate_name(name: &str) -> Result<(), FsError> {

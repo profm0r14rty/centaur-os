@@ -635,6 +635,62 @@ impl Node for CfsNode {
         Ok(())
     }
 
+    fn rename(&self, from: &str, to_dir: &Arc<dyn Node>, to: &str) -> Result<(), FsError> {
+        let Some(target) = to_dir
+            .as_any()
+            .and_then(|any| any.downcast_ref::<CfsNode>())
+        else {
+            return Err(FsError::Unsupported);
+        };
+        if !Arc::ptr_eq(&self.fs, &target.fs) {
+            return Err(FsError::Unsupported);
+        }
+        self.fs.flush().map_err(map_cfs_error)?;
+        let first_ino = self.ino.min(target.ino);
+        let second_ino = self.ino.max(target.ino);
+        let first = self.fs.inode_lock(first_ino);
+        let _first_guard = first.lock();
+        let second = if second_ino != first_ino {
+            Some(self.fs.inode_lock(second_ino))
+        } else {
+            None
+        };
+        let _second_guard = second.as_ref().map(|lock| lock.lock());
+        let mut state = self.fs.fs.lock();
+        state
+            .fs
+            .rename(self.ino, from, target.ino, to)
+            .map_err(map_cfs_error)
+    }
+
+    fn link(&self, from: &str, to_dir: &Arc<dyn Node>, to: &str) -> Result<(), FsError> {
+        let Some(target) = to_dir
+            .as_any()
+            .and_then(|any| any.downcast_ref::<CfsNode>())
+        else {
+            return Err(FsError::Unsupported);
+        };
+        if !Arc::ptr_eq(&self.fs, &target.fs) {
+            return Err(FsError::Unsupported);
+        }
+        self.fs.flush().map_err(map_cfs_error)?;
+        let first_ino = self.ino.min(target.ino);
+        let second_ino = self.ino.max(target.ino);
+        let first = self.fs.inode_lock(first_ino);
+        let _first_guard = first.lock();
+        let second = if second_ino != first_ino {
+            Some(self.fs.inode_lock(second_ino))
+        } else {
+            None
+        };
+        let _second_guard = second.as_ref().map(|lock| lock.lock());
+        let mut state = self.fs.fs.lock();
+        state
+            .fs
+            .link(self.ino, from, target.ino, to)
+            .map_err(map_cfs_error)
+    }
+
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }

@@ -147,3 +147,7 @@ path = "src/bin/r4kill.rs"
 [[bin]]
 name = "r4spin"
 path = "src/bin/r4spin.rs"
+
+[[bin]]
+name = "r5test"
+path = "src/bin/r5test.rs"

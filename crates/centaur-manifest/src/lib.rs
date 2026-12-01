@@ -31,9 +31,11 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
+
+use centaur_net::policy::NetRule;
 
 /// A manifest parse or validation error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,18 +74,36 @@ pub struct Manifest {
     pub version: String,
     /// Role whose policy applies (default `user`).
     pub role: String,
-    /// Whether the app may start with fewer capabilities than requested.
+    /// Whether denied *required* grants reduce the launch instead of refusing.
     pub optional: bool,
-    /// Requested read-only path prefixes.
+    /// Requested read-only path prefixes (required).
     pub fs_read: Vec<String>,
-    /// Requested writable path prefixes.
+    /// Read-only paths that may be dropped without refusing the launch.
+    pub fs_read_optional: Vec<String>,
+    /// Requested writable path prefixes (required).
     pub fs_write: Vec<String>,
-    /// Requested network access.
+    /// Writable paths that may be dropped without refusing the launch.
+    pub fs_write_optional: Vec<String>,
+    /// Requested network access (legacy coarse grant, required).
     pub net: bool,
-    /// Requested permission to spawn processes.
+    /// Required remote endpoints (`CIDR:port`).
+    pub net_remote: Vec<NetRule>,
+    /// Optional remote endpoints (`CIDR:port`).
+    pub net_remote_optional: Vec<NetRule>,
+    /// Required listen ports.
+    pub net_listen: Vec<u16>,
+    /// Optional listen ports.
+    pub net_listen_optional: Vec<u16>,
+    /// Requested permission to spawn processes (legacy coarse grant, required).
     pub spawn: bool,
-    /// Requested tracing access.
+    /// Required program paths this app may spawn.
+    pub spawn_programs: Vec<String>,
+    /// Optional program paths this app may spawn.
+    pub spawn_programs_optional: Vec<String>,
+    /// Requested tracing access (required).
     pub trace: bool,
+    /// Tracing access that may be dropped without refusing the launch.
+    pub trace_optional: bool,
     /// Arguments passed to `main`.
     pub args: Vec<String>,
 }
@@ -134,10 +154,44 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, Error> {
             "role" => manifest.role = parse_string(value, line_number)?,
             "optional" => manifest.optional = parse_bool(value, line_number)?,
             "fs_read" => manifest.fs_read = parse_string_array(value, line_number)?,
+            "fs_read_optional" => {
+                manifest.fs_read_optional = parse_string_array(value, line_number)?
+            }
             "fs_write" => manifest.fs_write = parse_string_array(value, line_number)?,
+            "fs_write_optional" => {
+                manifest.fs_write_optional = parse_string_array(value, line_number)?
+            }
             "net" => manifest.net = parse_bool(value, line_number)?,
+            "net_remote" => {
+                manifest.net_remote = parse_net_rules(value, line_number)?;
+                manifest.net = true;
+            }
+            "net_remote_optional" => {
+                manifest.net_remote_optional = parse_net_rules(value, line_number)?;
+                manifest.net = true;
+            }
+            "net_listen" => {
+                manifest.net_listen = parse_net_ports(value, line_number)?;
+                manifest.net = true;
+            }
+            "net_listen_optional" => {
+                manifest.net_listen_optional = parse_net_ports(value, line_number)?;
+                manifest.net = true;
+            }
             "spawn" => manifest.spawn = parse_bool(value, line_number)?,
+            "spawn_programs" => {
+                manifest.spawn_programs = parse_string_array(value, line_number)?;
+                manifest.spawn = true;
+            }
+            "spawn_programs_optional" => {
+                manifest.spawn_programs_optional = parse_string_array(value, line_number)?;
+                manifest.spawn = true;
+            }
             "trace" => manifest.trace = parse_bool(value, line_number)?,
+            "trace_optional" => {
+                manifest.trace_optional = parse_bool(value, line_number)?;
+                manifest.trace |= manifest.trace_optional;
+            }
             "args" => manifest.args = parse_string_array(value, line_number)?,
             _ => unreachable!("canonical_key only returns known keys"),
         }
@@ -159,11 +213,20 @@ fn canonical_key(key: &str) -> Option<&'static str> {
         "version" => Some("version"),
         "role" => Some("role"),
         "optional" => Some("optional"),
-        "fs_read" => Some("fs_read"),
-        "fs_write" => Some("fs_write"),
+        "fs_read" | "fs.read" => Some("fs_read"),
+        "fs_write" | "fs.write" => Some("fs_write"),
+        "fs_read.optional" | "fs.read.optional" => Some("fs_read_optional"),
+        "fs_write.optional" | "fs.write.optional" => Some("fs_write_optional"),
         "net" => Some("net"),
+        "net.remote" => Some("net_remote"),
+        "net.remote.optional" => Some("net_remote_optional"),
+        "net.listen" => Some("net_listen"),
+        "net.listen.optional" => Some("net_listen_optional"),
         "spawn" => Some("spawn"),
+        "spawn.programs" => Some("spawn_programs"),
+        "spawn.programs.optional" => Some("spawn_programs_optional"),
         "trace" => Some("trace"),
+        "trace.optional" => Some("trace_optional"),
         "args" => Some("args"),
         _ => None,
     }
@@ -290,6 +353,33 @@ fn parse_string_array(value: &str, line: usize) -> Result<Vec<String>, Error> {
     Ok(strings)
 }
 
+/// Parse a `CIDR:port` string array.
+fn parse_net_rules(value: &str, line: usize) -> Result<Vec<NetRule>, Error> {
+    let strings = parse_string_array(value, line)?;
+    let mut rules = Vec::with_capacity(strings.len());
+    for text in strings {
+        let rule = NetRule::parse(&text)
+            .ok_or_else(|| Error::new(line, format!("invalid network rule `{text}`")))?;
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+
+/// Parse a string array of decimal TCP ports.
+fn parse_net_ports(value: &str, line: usize) -> Result<Vec<u16>, Error> {
+    let strings = parse_string_array(value, line)?;
+    let mut ports = Vec::with_capacity(strings.len());
+    for text in strings {
+        let port = text
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| Error::new(line, format!("invalid port `{text}`")))?;
+        ports.push(port);
+    }
+    Ok(ports)
+}
+
 /// Skip spaces and tabs.
 fn skip_whitespace(text: &str, mut cursor: usize) -> usize {
     let bytes = text.as_bytes();
@@ -342,10 +432,19 @@ pub struct Rule {
     pub read: Vec<String>,
     /// Allowed write path prefixes.
     pub write: Vec<String>,
-    /// Whether any network capability may be granted.
+    /// Whether any network capability may be granted (coarse gate).
     pub net: bool,
-    /// Whether spawn capability may be granted.
+    /// Remote endpoints the role may connect to. Empty with `net = true`
+    /// preserves the legacy "any remote" rule.
+    pub net_remote: Vec<NetRule>,
+    /// Listen ports the role may bind. Empty with `net = true` preserves the
+    /// legacy "any port" rule.
+    pub net_listen: Vec<u16>,
+    /// Whether spawn capability may be granted (coarse gate).
     pub spawn: bool,
+    /// Programs the role may spawn. Empty with `spawn = true` preserves the
+    /// legacy "any program" rule.
+    pub spawn_programs: Vec<String>,
     /// Whether tracing may be granted.
     pub trace: bool,
 }
@@ -410,7 +509,10 @@ pub fn parse_policy(text: &str) -> Result<Policy, Error> {
                     "default_read" => "default_read",
                     "default_write" => "default_write",
                     "default_net" => "default_net",
+                    "default_net_remote" => "default_net_remote",
+                    "default_net_listen" => "default_net_listen",
                     "default_spawn" => "default_spawn",
+                    "default_spawn_programs" => "default_spawn_programs",
                     "default_trace" => "default_trace",
                     _ => {
                         return Err(Error::new(
@@ -431,7 +533,16 @@ pub fn parse_policy(text: &str) -> Result<Policy, Error> {
                         policy.default.write = parse_string_array(value, line_number)?
                     }
                     "default_net" => policy.default.net = parse_bool(value, line_number)?,
+                    "default_net_remote" => {
+                        policy.default.net_remote = parse_net_rules(value, line_number)?
+                    }
+                    "default_net_listen" => {
+                        policy.default.net_listen = parse_net_ports(value, line_number)?
+                    }
                     "default_spawn" => policy.default.spawn = parse_bool(value, line_number)?,
+                    "default_spawn_programs" => {
+                        policy.default.spawn_programs = parse_string_array(value, line_number)?
+                    }
                     "default_trace" => policy.default.trace = parse_bool(value, line_number)?,
                     _ => unreachable!(),
                 }
@@ -441,7 +552,10 @@ pub fn parse_policy(text: &str) -> Result<Policy, Error> {
                     "read" => "read",
                     "write" => "write",
                     "net" => "net",
+                    "net_remote" => "net_remote",
+                    "net_listen" => "net_listen",
                     "spawn" => "spawn",
+                    "spawn_programs" => "spawn_programs",
                     "trace" => "trace",
                     _ => return Err(Error::new(line_number, format!("unknown role key `{key}`"))),
                 };
@@ -459,7 +573,12 @@ pub fn parse_policy(text: &str) -> Result<Policy, Error> {
                     "read" => rule.read = parse_string_array(value, line_number)?,
                     "write" => rule.write = parse_string_array(value, line_number)?,
                     "net" => rule.net = parse_bool(value, line_number)?,
+                    "net_remote" => rule.net_remote = parse_net_rules(value, line_number)?,
+                    "net_listen" => rule.net_listen = parse_net_ports(value, line_number)?,
                     "spawn" => rule.spawn = parse_bool(value, line_number)?,
+                    "spawn_programs" => {
+                        rule.spawn_programs = parse_string_array(value, line_number)?
+                    }
                     "trace" => rule.trace = parse_bool(value, line_number)?,
                     _ => unreachable!(),
                 }
@@ -499,10 +618,16 @@ pub struct Grant {
     pub fs_read: Vec<String>,
     /// Granted write path prefixes.
     pub fs_write: Vec<String>,
-    /// Whether network access is granted.
+    /// Whether a network capability is granted.
     pub net: bool,
+    /// Granted remote endpoints.
+    pub net_remote: Vec<NetRule>,
+    /// Granted listen ports.
+    pub net_listen: Vec<u16>,
     /// Whether spawning is granted.
     pub spawn: bool,
+    /// Granted program paths.
+    pub spawn_programs: Vec<String>,
     /// Whether tracing is granted.
     pub trace: bool,
 }
@@ -527,29 +652,85 @@ pub enum Decision {
 }
 
 /// Compute `granted = requested AND policy`.
+///
+/// Required grants that are denied refuse the launch unless the manifest is
+/// `optional`. Optional grants that are denied are simply left out; the app
+/// still starts and every denial is returned for the launcher to log.
 pub fn attenuate(manifest: &Manifest, policy: &Policy) -> Decision {
     let rule = policy.rule(&manifest.role);
     let mut denials = Vec::new();
+    let mut required_denied = false;
     let mut grant = Grant::default();
 
-    for path in &manifest.fs_read {
-        if allowed(path, &rule.read) {
-            grant.fs_read.push(path.clone());
-        } else {
-            denials.push(Denial {
-                capability: String::from("read"),
-                requested: path.clone(),
-            });
+    required_denied |= attenuate_paths(
+        &manifest.fs_read,
+        &rule.read,
+        false,
+        "read",
+        &mut grant.fs_read,
+        &mut denials,
+    );
+    required_denied |= attenuate_paths(
+        &manifest.fs_read_optional,
+        &rule.read,
+        true,
+        "read",
+        &mut grant.fs_read,
+        &mut denials,
+    );
+    required_denied |= attenuate_paths(
+        &manifest.fs_write,
+        &rule.write,
+        false,
+        "write",
+        &mut grant.fs_write,
+        &mut denials,
+    );
+    required_denied |= attenuate_paths(
+        &manifest.fs_write_optional,
+        &rule.write,
+        true,
+        "write",
+        &mut grant.fs_write,
+        &mut denials,
+    );
+
+    for (rules, optional) in [
+        (&manifest.net_remote, false),
+        (&manifest.net_remote_optional, true),
+    ] {
+        for requested in rules {
+            if rule.net
+                && (rule.net_remote.is_empty()
+                    || rule
+                        .net_remote
+                        .iter()
+                        .any(|allowed| requested.contained_by(*allowed)))
+            {
+                grant.net_remote.push(*requested);
+            } else {
+                denials.push(Denial {
+                    capability: String::from("net.remote"),
+                    requested: net_rule_text(requested),
+                });
+                required_denied |= !optional;
+            }
         }
     }
-    for path in &manifest.fs_write {
-        if allowed(path, &rule.write) {
-            grant.fs_write.push(path.clone());
-        } else {
-            denials.push(Denial {
-                capability: String::from("write"),
-                requested: path.clone(),
-            });
+    for (ports, optional) in [
+        (&manifest.net_listen, false),
+        (&manifest.net_listen_optional, true),
+    ] {
+        for port in ports {
+            if rule.net && (rule.net_listen.is_empty() || rule.net_listen.contains(port)) {
+                grant.net_listen.push(*port);
+            } else {
+                denials.push(Denial {
+                    capability: String::from("net.listen"),
+                    requested: port.to_string(),
+                });
+                required_denied |= !optional;
+            }
         }
     }
     if manifest.net {
@@ -560,6 +741,30 @@ pub fn attenuate(manifest: &Manifest, policy: &Policy) -> Decision {
                 capability: String::from("net"),
                 requested: String::from("true"),
             });
+            required_denied = true;
+        }
+    }
+
+    for (programs, optional) in [
+        (&manifest.spawn_programs, false),
+        (&manifest.spawn_programs_optional, true),
+    ] {
+        for program in programs {
+            if rule.spawn
+                && (rule.spawn_programs.is_empty()
+                    || rule
+                        .spawn_programs
+                        .iter()
+                        .any(|allowed| program_allowed(allowed, program)))
+            {
+                grant.spawn_programs.push(program.clone());
+            } else {
+                denials.push(Denial {
+                    capability: String::from("spawn.program"),
+                    requested: program.clone(),
+                });
+                required_denied |= !optional;
+            }
         }
     }
     if manifest.spawn {
@@ -570,9 +775,20 @@ pub fn attenuate(manifest: &Manifest, policy: &Policy) -> Decision {
                 capability: String::from("spawn"),
                 requested: String::from("true"),
             });
+            required_denied = true;
         }
     }
-    if manifest.trace {
+
+    if manifest.trace && rule.trace {
+        grant.trace = true;
+    } else if manifest.trace {
+        denials.push(Denial {
+            capability: String::from("trace"),
+            requested: String::from("true"),
+        });
+        required_denied = true;
+    }
+    if manifest.trace_optional {
         if rule.trace {
             grant.trace = true;
         } else {
@@ -583,18 +799,63 @@ pub fn attenuate(manifest: &Manifest, policy: &Policy) -> Decision {
         }
     }
 
-    if denials.is_empty() {
-        Decision::Granted(grant)
-    } else if manifest.optional {
-        Decision::Reduced { grant, denials }
-    } else {
+    if required_denied && !manifest.optional {
         Decision::Refused { denials }
+    } else if denials.is_empty() {
+        Decision::Granted(grant)
+    } else {
+        Decision::Reduced { grant, denials }
     }
+}
+
+/// Attenuate one path list, returning whether a required path was denied.
+fn attenuate_paths(
+    requested: &[String],
+    policy: &[String],
+    optional: bool,
+    capability: &str,
+    grant: &mut Vec<String>,
+    denials: &mut Vec<Denial>,
+) -> bool {
+    let mut required_denied = false;
+    for path in requested {
+        if allowed(path, policy) {
+            grant.push(path.clone());
+        } else {
+            denials.push(Denial {
+                capability: String::from(capability),
+                requested: path.clone(),
+            });
+            required_denied |= !optional;
+        }
+    }
+    required_denied
 }
 
 /// Whether `requested` is at or below one of the allowed prefixes.
 fn allowed(requested: &str, allowed: &[String]) -> bool {
     allowed.iter().any(|prefix| path_prefix(prefix, requested))
+}
+
+/// A program allowlist entry either names one path or a directory prefix
+/// ending in `/`.
+fn program_allowed(allowed: &str, requested: &str) -> bool {
+    let allowed = allowed.strip_prefix('/').unwrap_or(allowed);
+    let requested = requested.strip_prefix('/').unwrap_or(requested);
+    if allowed.ends_with('/') {
+        requested.starts_with(allowed)
+    } else {
+        allowed == requested
+    }
+}
+
+/// Format a rule for a denial record.
+fn net_rule_text(rule: &NetRule) -> String {
+    let bytes = rule.cidr.network.bytes();
+    format!(
+        "{}.{}.{}.{}/{}:{}",
+        bytes[0], bytes[1], bytes[2], bytes[3], rule.cidr.prefix, rule.port
+    )
 }
 
 /// Component-aware prefix test: `/etc` allows `/etc` and `/etc/x`, not `/etcx`.
@@ -737,6 +998,7 @@ trace = false
             spawn: true,
             trace: true,
             args: Vec::new(),
+            ..Manifest::default()
         };
         let policy = Policy {
             default: Rule {
@@ -745,6 +1007,7 @@ trace = false
                 net: false,
                 spawn: false,
                 trace: false,
+                ..Rule::default()
             },
             roles: BTreeMap::new(),
         };
@@ -771,6 +1034,7 @@ trace = false
             spawn: true,
             trace: false,
             args: Vec::new(),
+            ..Manifest::default()
         };
         let policy = Policy {
             default: Rule {
@@ -779,6 +1043,7 @@ trace = false
                 net: true,
                 spawn: false,
                 trace: true,
+                ..Rule::default()
             },
             roles: BTreeMap::new(),
         };
@@ -802,6 +1067,7 @@ trace = false
                 net: false,
                 spawn: false,
                 trace: false,
+                ..Rule::default()
             },
             roles: BTreeMap::new(),
         };
@@ -820,6 +1086,7 @@ trace = false
             spawn: true,
             trace: true,
             args: Vec::new(),
+            ..Manifest::default()
         };
         match attenuate(&manifest, &policy) {
             Decision::Refused { denials } => {
@@ -856,6 +1123,97 @@ trace = false
                 assert!(grant.spawn);
             }
             other => panic!("expected a grant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_v2_dotted_grants_and_per_grant_optional_lists() {
+        let text = r#"
+name = "alice-app"
+version = "1.0.0"
+role = "user"
+fs.read = ["/home/alice"]
+fs.write.optional = ["/tmp/alice"]
+net.remote = ["10.0.2.2:80"]
+net.listen.optional = ["8080"]
+spawn.programs = ["/bin/echo"]
+trace.optional = true
+"#;
+        let manifest = parse_manifest(text).expect("v2 manifest");
+        assert_eq!(manifest.fs_read, vec!["/home/alice"]);
+        assert_eq!(manifest.fs_write_optional, vec!["/tmp/alice"]);
+        assert!(manifest.net);
+        assert_eq!(manifest.net_remote.len(), 1);
+        assert_eq!(manifest.net_listen_optional, vec![8080]);
+        assert!(manifest.spawn);
+        assert_eq!(manifest.spawn_programs, vec!["/bin/echo"]);
+        assert!(manifest.trace_optional);
+    }
+
+    #[test]
+    fn read_grants_are_confined_to_the_requested_subtree() {
+        let manifest =
+            parse_manifest("name = \"a\"\nversion = \"1.0.0\"\nfs.read = [\"/home/alice\"]\n")
+                .expect("manifest");
+        let policy = parse_policy(
+            "default_read = [\"/\", \"/etc\"]\ndefault_write = []\ndefault_net = false\n\
+             default_spawn = false\ndefault_trace = false\n",
+        )
+        .expect("policy");
+        // The policy is broader than the request, so the request is granted.
+        match attenuate(&manifest, &policy) {
+            Decision::Granted(grant) => assert_eq!(grant.fs_read, vec!["/home/alice"]),
+            other => panic!("expected grant, got {other:?}"),
+        }
+
+        // A requested sibling or /etc/secret is denied by a policy that only
+        // allows /home/alice.
+        let manifest = parse_manifest(
+            "name = \"b\"\nversion = \"1.0.0\"\n\
+             fs.read = [\"/home/alice\", \"/home/bob\", \"/etc/secret\"]\n",
+        )
+        .expect("manifest");
+        let policy = parse_policy(
+            "default_read = [\"/home/alice\"]\ndefault_write = []\ndefault_net = false\n\
+             default_spawn = false\ndefault_trace = false\n",
+        )
+        .expect("policy");
+        match attenuate(&manifest, &policy) {
+            Decision::Refused { denials } => {
+                assert_eq!(denials.len(), 2);
+                assert!(denials.iter().all(|denial| denial.capability == "read"));
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn net_rules_and_spawn_programs_are_intersected_with_policy() {
+        let manifest = parse_manifest(
+            "name = \"n\"\nversion = \"1.0.0\"\n\
+             net.remote = [\"10.0.2.2:80\", \"10.0.3.0/24:80\", \"10.0.2.2:81\"]\n\
+             net.listen = [\"8080\"]\n\
+             spawn.programs = [\"bin/echo\", \"bin/cat\"]\n",
+        )
+        .expect("manifest");
+        let policy = parse_policy(
+            "default_read = []\ndefault_write = []\ndefault_net = true\n\
+             default_net_remote = [\"10.0.2.0/24:80\"]\n\
+             default_net_listen = [\"8080\"]\ndefault_spawn = true\n\
+             default_spawn_programs = [\"bin/echo\"]\n",
+        )
+        .expect("policy");
+        match attenuate(&manifest, &policy) {
+            Decision::Refused { denials } => {
+                assert_eq!(denials.len(), 3);
+                assert!(denials
+                    .iter()
+                    .any(|denial| denial.capability == "net.remote"));
+                assert!(denials
+                    .iter()
+                    .any(|denial| denial.capability == "spawn.program"));
+            }
+            other => panic!("expected refusal, got {other:?}"),
         }
     }
 

@@ -49,20 +49,57 @@ so it can be tested on the host. The kernel instantiates it with
 [`KernelObject`], an enum of reference-counted objects:
 
 ```text
-KernelObject = Process(Arc<Process>) | Thread(Arc<Thread>)
-             | Vmo(Arc<Vmo>) | Input(Arc<InputDevice>)
-             | File(Arc<FileHandle>)
+KernelObject = Process | Thread | Vmo | Input | File | Channel | Signal
+             | Ring | Net | Socket | Trace | Spawn
 ```
 
-`Channel` and `Socket` variants are added later. Each `Process` owns one handle
-table. `cap_dup`/`cap_drop`/`cap_info` resolve a handle in the current
-process's table; `proc_spawn` populates the child's table with exactly the
-capabilities its parent listed, each attenuated.
+Each `Process` owns one handle table. `cap_dup`/`cap_drop`/`cap_info`/
+`cap_revoke` resolve a handle in the current process's table; `proc_spawn`
+populates the child's table with exactly the capabilities its parent listed,
+each attenuated.
 
 A `File` capability is a directory or file handle from the [capability-relative
 VFS](./filesystems.md). PID 1's root directory is inserted as its first handle
-(handle `0`); children receive a root capability from their parent. A process
-has no ambient `/`, and dropping the last file handle closes the file.
+(handle `0`); children receive a subtree capability from their parent, not the
+root. A process has no ambient `/`, and dropping the last file handle closes the
+file.
+
+## Subtree directory capabilities
+
+A directory capability is a real subtree root. `open_at` can derive a
+capability for any descendant with rights intersected with the parent's, but no
+lookup can climb above the capability: `..` at the root is `EINVAL`, nodes have
+no parent pointer, and mounts are keyed by `(parent node, name)` so a mount above
+the root is unreachable. Paths are canonicalised before lookup: empty
+components and `.` are ignored, repeated slashes collapse, and a `..` that would
+pop the root is rejected. Components longer than `NAME_MAX` and paths longer
+than `PATH_MAX` fail before any node is touched.
+
+`rename` and `link` require `WRITE` on **both** directory capabilities. A
+process holding only one subtree cannot name a destination outside it, so a
+confused deputy cannot move or link an entry out of its confinement. A directory
+cannot be renamed into its own descendant.
+
+## Revocation
+
+Handles form a delegation tree. Duplicating a handle, sending it over a channel,
+or transferring it to a child process creates a child delegation node.
+`cap_revoke(handle)` invalidates that node and every node below it, including
+copies already delivered to another process. Unrelated capabilities, ancestors,
+and siblings are unaffected. A revoked handle behaves exactly like a stale one:
+`cap_info`, reads, writes, and every other resolve return `EBADF`.
+
+Dropping a handle is not revocation: it removes only that handle. Revocation
+does not close the underlying object; object lifetime is reference-counted.
+
+## Scoped network and spawn capabilities
+
+A `Net` capability may carry a remote allowlist of `CIDR:port` rules and a list
+of listen ports. Sockets inherit the scope and check it on connect/bind/listen.
+A `Spawn` capability carries program paths; a non-PID-1 `proc_spawn` must
+present one and the kernel checks the requested program before loading it. The
+manifest and policy language is documented in the
+[manifest reference](./manifests.md).
 
 ## Process lifecycle
 

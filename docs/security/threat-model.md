@@ -121,6 +121,8 @@ disclosure, **D**enial of service, **E**levation of privilege.
 | I: enumerate another process's objects | Handles are per-process; no global namespace | `cap_info` reveals kind/rights of owned handles |
 | D: exhaust the handle table | Table grows with the heap | No hard per-process cap |
 | E: confused deputy / rights amplification | `dup`/`restrict` intersect rights; spawn transfers only listed caps | A service that is *given* broad rights can misuse them |
+| E: a delegated capability cannot be taken back | Delegation tree + `cap_revoke` invalidates the whole subtree, including channel and spawn copies | A revoke racing an in-flight syscall lets that one operation finish |
+| I: a capability holder enumerates the global tree | Subtree directory roots, no parent pointer, `..` bounded at the root | A writable parent capability is itself broad authority |
 
 ### Syscalls and usercopy
 
@@ -145,11 +147,12 @@ disclosure, **D**enial of service, **E**levation of privilege.
 
 | Threat | Control | Residual risk |
 |---|---|---|
-| S: path escapes a capability root | Capability-relative open; manifest `..` rejection | Symlinks are not implemented, so no symlink escape yet |
+| S: path escapes a capability root | Capability-relative open; canonical components; `..` bounded at the root | Symlinks are not implemented, so no symlink escape yet |
+| T: rename/link moves an entry out of a subtree | Both directory capabilities need `WRITE`; each side resolves under its own root | A process already holding a writable parent may move entries |
 | T: disk corruption | Merkle/CRC verification on read; scrub and fsck paths | No redundancy; a bad block loses data |
 | I: deleted data resurrected by rollback | Snapshots are explicit; rollback is an operator action | Snapshots retain old contents by design |
 | D: full disk | Allocations return errors; writeback flushes | No quota per user |
-| E: manifest/policy escalation | Policy intersection, `..` rejection, optional-app reduction | Manifests are unsigned; root-owned config is trusted |
+| E: manifest/policy escalation | Policy intersection, `..` rejection, optional-grant reduction | Manifests are unsigned; root-owned config is trusted |
 
 ### IPC, channels, and async rings
 
@@ -170,6 +173,8 @@ disclosure, **D**enial of service, **E**levation of privilege.
 | I: socket data to wrong process | Sockets are capabilities; dispatch by endpoint + handle | A shared socket handle is shared authority |
 | D: SYN/queue flood | Socket table cap (32), one-connection listener backlog | No SYN cookies or rate limiting |
 | E: raw packet injection | No raw sockets; only TCP connect/listen/send/recv | A compromised `Net` capability can open many sockets |
+| E: connect outside the granted scope | `Net` carries `CIDR:port` remote rules and listen ports; every connect/bind/listen/accept checks its scope | A legacy `net = true` grant is intentionally unrestricted |
+| E: spawn an unlisted program | `Spawn` capability path allowlist; non-PID-1 `proc_spawn` requires it | The check is path-based, not a hash of the executable bytes |
 
 ### Drivers, DMA, and devices
 
@@ -187,9 +192,10 @@ disclosure, **D**enial of service, **E**levation of privilege.
 |---|---|---|
 | S: service claims another identity | Service name from `/etc/services`; manifest by name | No cryptographic identity |
 | T: service modifies its manifest | Root filesystem is read-only in the current image | A writable root would allow it |
-| I: service reads secrets | Only capabilities listed in the manifest are transferred | Broad `fs_read` grants are broad |
+| I: service reads secrets | The launcher transfers a subtree capability per granted path, never the root | A broad `fs_read = ["/"]` grant is still broad |
 | D: crash loop | Init restarts `crasher` with bounded attempts and backoff | Other services are not supervised |
-| E: service escalates | `attenuate` intersects requested with policy; tests cover `..` and extra rights | An unsigned manifest from a compromised root is trusted |
+| E: service escalates | `attenuate` intersects requested with policy; tests cover `..`, sibling paths, unlisted ports, and extra programs | An unsigned manifest from a compromised root is trusted |
+| R: denials are invisible | Every denial is logged to the log service as `(capability, requested)` | A compromised log service can drop records |
 
 ## What CentaurOS does NOT defend against
 
@@ -216,4 +222,11 @@ disclosure, **D**enial of service, **E**levation of privilege.
   starve normal work.
 - **No multi-tenant isolation claim.** All processes run on one machine with a
   single kernel; a kernel bug is a full compromise.
+- **The spawn allowlist is path-based.** A process that can already read
+  arbitrary binaries and construct a VMO can present the allowed path name with
+  different bytes. A future change should bind the capability to an executable
+  digest.
+- **Revocation does not interrupt an in-flight syscall.** It invalidates the
+  handle for the next resolve; a thread already inside an operation completes
+  that operation.
 - **Not audited.** This is pre-release research software.

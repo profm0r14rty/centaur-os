@@ -243,6 +243,48 @@ pub fn unlink(dir: u64, path: &[u8]) -> i64 {
     }
 }
 
+/// Rename `old_path` in `old_dir` to `new_path` in `new_dir`.
+pub fn rename(old_dir: u64, old_path: &[u8], new_dir: u64, new_path: &[u8]) -> i64 {
+    // SAFETY: the kernel validates both paths.
+    unsafe {
+        syscall(
+            Syscall::Rename.number(),
+            [
+                old_dir,
+                old_path.as_ptr() as u64,
+                old_path.len() as u64,
+                new_dir,
+                new_path.as_ptr() as u64,
+                new_path.len() as u64,
+            ],
+        ) as i64
+    }
+}
+
+/// Create a hard link to `old_path` in `old_dir` at `new_path` in `new_dir`.
+pub fn link(old_dir: u64, old_path: &[u8], new_dir: u64, new_path: &[u8]) -> i64 {
+    // SAFETY: the kernel validates both paths.
+    unsafe {
+        syscall(
+            Syscall::Link.number(),
+            [
+                old_dir,
+                old_path.as_ptr() as u64,
+                old_path.len() as u64,
+                new_dir,
+                new_path.as_ptr() as u64,
+                new_path.len() as u64,
+            ],
+        ) as i64
+    }
+}
+
+/// Revoke a capability and every capability delegated from it.
+pub fn cap_revoke(handle: u64) -> i64 {
+    // SAFETY: the syscall validates the handle.
+    unsafe { syscall(Syscall::CapRevoke.number(), [handle, 0, 0, 0, 0, 0]) as i64 }
+}
+
 /// Create a CentaurFS snapshot.
 pub fn snapshot_create(root: u64, name: &[u8]) -> i64 {
     // SAFETY: the kernel validates `name`.
@@ -705,6 +747,56 @@ unsafe fn unsafe_bytes_mut<T>(value: &mut T) -> &mut [u8] {
 pub fn net_acquire() -> i64 {
     // SAFETY: the syscall is safe to issue; the kernel checks the caller.
     unsafe { syscall(Syscall::NetAcquire.number(), [0; 6]) as i64 }
+}
+
+/// Acquire a scoped network capability. `remote` is newline-separated
+/// `CIDR:port`; `listen` is comma-separated ports. Empty strings mean the
+/// legacy unrestricted scope.
+pub fn net_acquire_scoped(remote: &[u8], listen: &[u8]) -> i64 {
+    // SAFETY: the kernel validates both buffers.
+    unsafe {
+        syscall(
+            Syscall::NetAcquire.number(),
+            [
+                if remote.is_empty() {
+                    0
+                } else {
+                    remote.as_ptr() as u64
+                },
+                remote.len() as u64,
+                if listen.is_empty() {
+                    0
+                } else {
+                    listen.as_ptr() as u64
+                },
+                listen.len() as u64,
+                0,
+                0,
+            ],
+        ) as i64
+    }
+}
+
+/// Acquire a program-spawn allowlist capability (PID 1 only).
+pub fn spawn_acquire(root: u64, programs: &[u8]) -> i64 {
+    // SAFETY: the kernel validates the path list.
+    unsafe {
+        syscall(
+            Syscall::SpawnAcquire.number(),
+            [
+                root,
+                if programs.is_empty() {
+                    0
+                } else {
+                    programs.as_ptr() as u64
+                },
+                programs.len() as u64,
+                0,
+                0,
+                0,
+            ],
+        ) as i64
+    }
 }
 
 /// Create a TCP socket from a `Net` handle.

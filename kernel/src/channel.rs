@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use centaur_abi::Error;
-use centaur_cap::{Handle, Rights};
+use centaur_cap::{CapToken, Handle, Rights};
 use centaur_ipc::{BoundedQueue, CHANNEL_CAPACITY, MAX_MESSAGE_BYTES, MAX_MESSAGE_HANDLES};
 use centaur_lock::{IrqSpinLock, WaitQueueState};
 
@@ -34,12 +34,22 @@ use crate::kobject::KernelObject;
 use crate::process::Process;
 use crate::{cpu, sched, thread};
 
+/// One capability moved with a message.
+pub struct TransferredCap {
+    /// The kernel object.
+    pub object: KernelObject,
+    /// Rights attenuated at the sender.
+    pub rights: Rights,
+    /// Delegation token; the receiver inserts a child of this token.
+    pub token: CapToken,
+}
+
 /// One message in a channel queue.
 pub struct Message {
     /// Payload bytes (at most [`MAX_MESSAGE_BYTES`]).
     pub data: Vec<u8>,
     /// Capabilities moved with the message, already attenuated.
-    pub handles: Vec<(KernelObject, Rights)>,
+    pub handles: Vec<TransferredCap>,
 }
 
 /// One direction of a channel.
@@ -141,7 +151,7 @@ impl ChannelEnd {
     /// sender's table without a window in which they could be used twice.
     fn send_with<F>(&self, data: &[u8], block: bool, mut commit: F) -> Result<(), Error>
     where
-        F: FnMut() -> Result<Vec<(KernelObject, Rights)>, Error>,
+        F: FnMut() -> Result<Vec<TransferredCap>, Error>,
     {
         if data.len() > MAX_MESSAGE_BYTES {
             return Err(Error::Einval);
@@ -205,7 +215,16 @@ impl ChannelEnd {
         if handles.len() > MAX_MESSAGE_HANDLES {
             return Err(Error::Einval);
         }
-        self.send_with(data, block, || Ok(handles.clone()))
+        self.send_with(data, block, || {
+            Ok(handles
+                .iter()
+                .map(|(object, rights)| TransferredCap {
+                    object: object.clone(),
+                    rights: *rights,
+                    token: CapToken::root(),
+                })
+                .collect())
+        })
     }
 
     /// Receive one message, or `None` once the peer is closed and the queue is
@@ -362,17 +381,22 @@ pub unsafe fn send_from_process(
         let mut handles = Vec::with_capacity(transfers.len());
         for transfer in transfers {
             // SAFETY: `send_with` calls this with interrupts disabled and the
-            // queue lock held, and the caller guarantees `process` is live, so
-            // no other thread can mutate the table between resolve and drop.
-            let resolved = unsafe { resolve_transfer(process, *transfer)? };
-            handles.push(resolved);
-        }
-        for transfer in transfers {
-            // SAFETY: as above; the handle was just resolved.
-            let dropped = unsafe { crate::process::drop_handle_locked(process, transfer.handle) };
-            if !dropped {
-                return Err(Error::Ebadf);
-            }
+            // queue lock held, and the caller guarantees `process` is live. The
+            // check and detach happen under one table lock, so a concurrent
+            // restrict cannot strip TRANSFER between them.
+            let (object, rights, token) = unsafe {
+                crate::process::detach_handle(
+                    process,
+                    transfer.handle,
+                    Rights::TRANSFER,
+                    transfer.rights,
+                )?
+            };
+            handles.push(TransferredCap {
+                object,
+                rights,
+                token,
+            });
         }
         Ok(handles)
     })
@@ -410,9 +434,17 @@ pub unsafe fn recv_into_process(
     }
     let length = message.data.len();
     data[..length].copy_from_slice(&message.data);
-    for (index, (object, rights)) in message.handles.into_iter().enumerate() {
-        // SAFETY: `process` is live and insert_handle serialises the table.
-        let handle = unsafe { crate::process::insert_handle(process, object, rights) }?;
+    for (index, transferred) in message.handles.into_iter().enumerate() {
+        // SAFETY: `process` is live and insert_child_handle serialises the
+        // table. A revoke of the sender's token also revokes this copy.
+        let handle = unsafe {
+            crate::process::insert_child_handle(
+                process,
+                transferred.object,
+                transferred.rights,
+                &transferred.token,
+            )
+        }?;
         handles[index] = handle.to_raw();
     }
     Ok(Some(length))

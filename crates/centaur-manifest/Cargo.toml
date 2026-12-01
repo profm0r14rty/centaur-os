@@ -3,9 +3,10 @@ name = "centaur-manifest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "CentaurOS application manifests and capability policy (TOML subset)"
+description = "Application manifests, capability policy, and attenuation for CentaurOS"
 
 [dependencies]
+centaur-net = { path = "../centaur-net" }
 
 [dev-dependencies]
 proptest = "1"

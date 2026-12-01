@@ -180,7 +180,7 @@ pub mod cp {
     }
 }
 
-/// Move files (copy, then unlink the source).
+/// Move files with the capability-relative rename syscall.
 pub mod mv {
     use super::*;
 
@@ -190,10 +190,17 @@ pub mod mv {
         if argv.len() != 3 {
             util::fail("usage: mv SOURCE DEST");
         }
+        let root = util::root();
+        let source = util::resolve(&argv[1]);
+        let source = util::relative(&source);
+        let target = util::resolve(&argv[2]);
+        let target = util::relative(&target);
+        if sys::rename(root, source.as_bytes(), root, target.as_bytes()) == 0 {
+            return;
+        }
+        // Cross-filesystem move: copy, then unlink only after the copy worked.
         super::copy_file(&argv[1], &argv[2]);
-        let absolute = util::resolve(&argv[1]);
-        let rel = util::relative(&absolute);
-        if sys::unlink(util::root(), rel.as_bytes()) < 0 {
+        if sys::unlink(root, source.as_bytes()) < 0 {
             util::fail(&format!("mv: cannot remove {}", argv[1]));
         }
     }

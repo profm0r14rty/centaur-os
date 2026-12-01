@@ -19,8 +19,12 @@
 
 extern crate alloc;
 
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use bitflags::bitflags;
+use centaur_lock::SpinLock;
 use centaur_sec::ct_eq_u32;
 
 bitflags! {
@@ -111,11 +115,137 @@ pub enum CapError {
     MissingRight,
 }
 
+/// Next delegation-node id. Ids make revocation and test diagnostics readable;
+/// handle generations remain the primary stale-handle guard.
+static NEXT_NODE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One node in a capability delegation tree.
+struct CapNode {
+    id: u64,
+    revoked: AtomicBool,
+    parent: SpinLock<Option<Arc<CapNode>>>,
+    children: SpinLock<Vec<Weak<CapNode>>>,
+}
+
+impl CapNode {
+    fn new(parent: Option<Arc<CapNode>>) -> Arc<Self> {
+        Arc::new(Self {
+            id: NEXT_NODE_ID.fetch_add(1, Ordering::Relaxed),
+            revoked: AtomicBool::new(false),
+            parent: SpinLock::new(parent),
+            children: SpinLock::new(Vec::new()),
+        })
+    }
+
+    /// Mark this node and every delegated descendant revoked.
+    ///
+    /// The walk is iterative and holds only one child-list lock at a time. It is
+    /// bounded by the number of live tokens, which the per-process handle limit
+    /// and the channel message limit bound.
+    fn mark_revoked(self: &Arc<Self>) {
+        let mut stack = alloc::vec![Arc::clone(self)];
+        while let Some(node) = stack.pop() {
+            if node.revoked.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let children = node.children.lock();
+            for child in children.iter() {
+                if let Some(child) = child.upgrade() {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+
+    fn unlink_from_parent(&self) {
+        let parent = self.parent.lock().clone();
+        if let Some(parent) = parent {
+            let pointer = self as *const CapNode;
+            parent.children.lock().retain(|child| {
+                child
+                    .upgrade()
+                    .is_some_and(|child| Arc::as_ptr(&child) != pointer)
+            });
+        }
+    }
+}
+
+/// A delegation token shared by every handle derived from one capability.
+///
+/// Revoking a token invalidates the whole subtree rooted at it, including
+/// copies that were transferred over a channel or inherited by a child
+/// process. Tokens are cheap `Arc` clones; the data they protect stays where it
+/// always was, in the process handle table.
+#[derive(Clone)]
+pub struct CapToken(Arc<CapNode>);
+
+impl CapToken {
+    /// Create a fresh root token.
+    pub fn root() -> Self {
+        Self(CapNode::new(None))
+    }
+
+    /// Create a child of this token.
+    ///
+    /// Revoking `self` revokes the child; revoking the child never affects
+    /// `self` or its other children.
+    pub fn child(&self) -> Self {
+        let child = CapNode::new(Some(Arc::clone(&self.0)));
+        self.0.children.lock().push(Arc::downgrade(&child));
+        Self(child)
+    }
+
+    /// Whether this token or any ancestor has been revoked.
+    pub fn is_revoked(&self) -> bool {
+        let mut node = Some(Arc::clone(&self.0));
+        while let Some(current) = node {
+            if current.revoked.load(Ordering::Acquire) {
+                return true;
+            }
+            let parent = current.parent.lock().clone();
+            node = parent;
+        }
+        false
+    }
+
+    /// Revoke this token and every token delegated from it.
+    pub fn revoke(&self) {
+        self.0.mark_revoked();
+    }
+
+    /// The node id (for tests and diagnostics).
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    /// Number of live child tokens (for tests and diagnostics).
+    pub fn child_count(&self) -> usize {
+        self.0
+            .children
+            .lock()
+            .iter()
+            .filter(|child| child.upgrade().is_some())
+            .count()
+    }
+
+    /// The parent node id, if this token was delegated from another handle.
+    pub fn parent_id(&self) -> Option<u64> {
+        self.0.parent.lock().as_ref().map(|parent| parent.id)
+    }
+}
+
+impl Drop for CapNode {
+    fn drop(&mut self) {
+        self.unlink_from_parent();
+    }
+}
+
 /// One slot in a [`HandleTable`].
 struct Slot<T> {
     object: Option<T>,
     rights: Rights,
     generation: u32,
+    token: Option<CapToken>,
 }
 
 /// A per-process handle table.
@@ -139,7 +269,23 @@ impl<T: Clone> HandleTable<T> {
     }
 
     /// Insert `object` with `rights` and return its handle.
+    ///
+    /// The new handle is a fresh root of a delegation tree.
     pub fn insert(&mut self, object: T, rights: Rights) -> Handle {
+        self.insert_with_token(object, rights, CapToken::root())
+    }
+
+    /// Insert a capability delegated from `parent`.
+    ///
+    /// Revoking `parent` (or any ancestor) makes the new handle unusable. Used
+    /// for handles received over a channel and for capabilities inherited by a
+    /// child process.
+    pub fn insert_child(&mut self, object: T, rights: Rights, parent: &CapToken) -> Handle {
+        self.insert_with_token(object, rights, parent.child())
+    }
+
+    /// Insert a capability carrying an explicit delegation token.
+    pub fn insert_with_token(&mut self, object: T, rights: Rights, token: CapToken) -> Handle {
         let index = match self.slots.iter().position(|slot| slot.object.is_none()) {
             Some(index) => index,
             None => {
@@ -147,6 +293,7 @@ impl<T: Clone> HandleTable<T> {
                     object: None,
                     rights: Rights::empty(),
                     generation: 0,
+                    token: None,
                 });
                 self.slots.len() - 1
             }
@@ -155,55 +302,75 @@ impl<T: Clone> HandleTable<T> {
         let handle = Handle::new(index as u32, slot.generation);
         slot.object = Some(object);
         slot.rights = rights;
+        slot.token = Some(token);
         handle
     }
 
-    /// Resolve a handle to a shared reference, or `None` when it is stale.
+    /// Resolve a handle to a shared reference, or `None` when it is stale or
+    /// anything in its delegation chain has been revoked.
     pub fn get(&self, handle: Handle) -> Option<&T> {
         let slot = self.slots.get(handle.index() as usize)?;
-        if !ct_eq_u32(slot.generation, handle.generation()) {
+        if !ct_eq_u32(slot.generation, handle.generation()) || slot_revoked(slot) {
             return None;
         }
         slot.object.as_ref()
     }
 
-    /// Resolve a handle to a mutable reference, or `None` when it is stale.
+    /// Resolve a handle to a mutable reference, or `None` when it is stale or
+    /// revoked.
     pub fn get_mut(&mut self, handle: Handle) -> Option<&mut T> {
         let slot = self.slots.get_mut(handle.index() as usize)?;
-        if !ct_eq_u32(slot.generation, handle.generation()) {
+        if !ct_eq_u32(slot.generation, handle.generation()) || slot_revoked(slot) {
             return None;
         }
         slot.object.as_mut()
     }
 
-    /// Return the rights of a handle, or `None` when it is stale.
+    /// Return the rights of a handle, or `None` when it is stale or revoked.
     pub fn rights(&self, handle: Handle) -> Option<Rights> {
         let slot = self.slots.get(handle.index() as usize)?;
-        if !ct_eq_u32(slot.generation, handle.generation()) {
+        if !ct_eq_u32(slot.generation, handle.generation()) || slot_revoked(slot) {
             return None;
         }
         Some(slot.rights)
     }
 
+    /// Return a handle's delegation token, or `None` when it is stale or
+    /// revoked. The caller can create a child token to delegate the capability
+    /// while keeping its own handle.
+    pub fn token(&self, handle: Handle) -> Option<CapToken> {
+        let slot = self.slots.get(handle.index() as usize)?;
+        if !ct_eq_u32(slot.generation, handle.generation()) || slot_revoked(slot) {
+            return None;
+        }
+        slot.token.clone()
+    }
+
     /// Duplicate `handle` with rights attenuated to `rights_mask`.
     ///
     /// Requires the `DUP` right. The new handle's rights are
-    /// `old_rights & rights_mask`, so they can never exceed the original.
+    /// `old_rights & rights_mask`, so they can never exceed the original. The
+    /// duplicate is a child in the delegation tree: revoking the original also
+    /// revokes the duplicate, never the other way round.
     pub fn dup(&mut self, handle: Handle, rights_mask: Rights) -> Result<Handle, CapError> {
-        let (object, rights) = {
+        let (object, rights, token) = {
             let slot = self
                 .slots
                 .get(handle.index() as usize)
                 .ok_or(CapError::BadHandle)?;
-            if !ct_eq_u32(slot.generation, handle.generation()) {
+            if !ct_eq_u32(slot.generation, handle.generation()) || slot_revoked(slot) {
                 return Err(CapError::BadHandle);
             }
             if !slot.rights.contains(Rights::DUP) {
                 return Err(CapError::MissingRight);
             }
-            (slot.object.clone().ok_or(CapError::BadHandle)?, slot.rights)
+            (
+                slot.object.clone().ok_or(CapError::BadHandle)?,
+                slot.rights,
+                slot.token.clone().ok_or(CapError::BadHandle)?,
+            )
         };
-        Ok(self.insert(object, rights & rights_mask))
+        Ok(self.insert_child(object, rights & rights_mask, &token))
     }
 
     /// Restrict `handle` to `rights_mask` (intersection, so rights only decrease).
@@ -212,11 +379,78 @@ impl<T: Clone> HandleTable<T> {
             .slots
             .get_mut(handle.index() as usize)
             .ok_or(CapError::BadHandle)?;
-        if !ct_eq_u32(slot.generation, handle.generation()) {
+        if !ct_eq_u32(slot.generation, handle.generation()) || slot_revoked(slot) {
             return Err(CapError::BadHandle);
         }
         slot.rights &= rights_mask;
         Ok(())
+    }
+
+    /// Revoke `handle` and every capability delegated from it.
+    ///
+    /// The slot is cleared and its generation bumped, so the raw handle never
+    /// resolves again. Unrelated capabilities, including ancestors and
+    /// siblings, are unaffected.
+    pub fn revoke(&mut self, handle: Handle) -> Result<(), CapError> {
+        let slot = self
+            .slots
+            .get_mut(handle.index() as usize)
+            .ok_or(CapError::BadHandle)?;
+        if !ct_eq_u32(slot.generation, handle.generation()) || slot_revoked(slot) {
+            return Err(CapError::BadHandle);
+        }
+        let token = slot.token.take().ok_or(CapError::BadHandle)?;
+        token.revoke();
+        slot.object = None;
+        slot.rights = Rights::empty();
+        slot.generation = slot.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Remove `handle` for a transfer after checking `required` and applying
+    /// `mask` to its rights.
+    ///
+    /// The check and the removal happen under one table lock, so a concurrent
+    /// `restrict` cannot strip the transfer right between them.
+    pub fn detach_checked(
+        &mut self,
+        handle: Handle,
+        required: Rights,
+        mask: Rights,
+    ) -> Result<(T, Rights, CapToken), CapError> {
+        let slot = self
+            .slots
+            .get_mut(handle.index() as usize)
+            .ok_or(CapError::BadHandle)?;
+        if !ct_eq_u32(slot.generation, handle.generation()) || slot_revoked(slot) {
+            return Err(CapError::BadHandle);
+        }
+        if !slot.rights.contains(required) {
+            return Err(CapError::MissingRight);
+        }
+        let rights = slot.rights & mask;
+        let object = slot.object.take().ok_or(CapError::BadHandle)?;
+        let token = slot.token.take().ok_or(CapError::BadHandle)?;
+        slot.rights = Rights::empty();
+        slot.generation = slot.generation.wrapping_add(1);
+        Ok((object, rights, token))
+    }
+
+    /// Remove `handle` and hand its object, attenuated rights, and delegation
+    /// token to a transfer.
+    ///
+    /// Returns `None` for a stale or revoked handle.
+    pub fn detach(&mut self, handle: Handle) -> Option<(T, Rights, CapToken)> {
+        let slot = self.slots.get_mut(handle.index() as usize)?;
+        if !ct_eq_u32(slot.generation, handle.generation()) || slot_revoked(slot) {
+            return None;
+        }
+        let object = slot.object.take()?;
+        let rights = slot.rights;
+        let token = slot.token.take()?;
+        slot.rights = Rights::empty();
+        slot.generation = slot.generation.wrapping_add(1);
+        Some((object, rights, token))
     }
 
     /// Drop `handle`, freeing its slot and bumping its generation.
@@ -231,6 +465,7 @@ impl<T: Clone> HandleTable<T> {
         }
         slot.object = None;
         slot.rights = Rights::empty();
+        slot.token = None;
         slot.generation = slot.generation.wrapping_add(1);
         true
     }
@@ -252,6 +487,11 @@ impl<T: Clone> HandleTable<T> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Whether a slot has no object or sits in a revoked delegation subtree.
+fn slot_revoked<T>(slot: &Slot<T>) -> bool {
+    slot.object.is_none() || slot.token.as_ref().is_none_or(|token| token.is_revoked())
 }
 
 #[cfg(test)]
@@ -455,5 +695,156 @@ mod tests {
                 }
             }
         }
+
+        #[test]
+        fn a_revoked_tree_is_unusable_and_unrelated_caps_survive(
+            ops in proptest::collection::vec(0u8..=5u8, 1..64),
+        ) {
+            let mut table = HandleTable::new();
+            let mut live: Vec<(Handle, Rights)> = Vec::new();
+            let mut revoked: Vec<Handle> = Vec::new();
+            let mut unrelated: Vec<(Handle, Rights)> = Vec::new();
+
+            for op in ops {
+                match op % 6 {
+                    0 => {
+                        let rights = Rights::READ | Rights::WRITE | Rights::DUP;
+                        let handle = table.insert(Mock(op as u32), rights);
+                        live.push((handle, rights));
+                    }
+                    1 => {
+                        if let Some(&(handle, _)) = live.last() {
+                            if let Ok(child) = table.dup(handle, Rights::READ | Rights::DUP) {
+                                live.push((child, Rights::READ | Rights::DUP));
+                            }
+                        }
+                    }
+                    2 => {
+                        if let Some(&(handle, _)) = live.last() {
+                            let _ = table.restrict(handle, Rights::READ);
+                            if let Some(rights) = table.rights(handle) {
+                                if let Some(entry) = live.iter_mut().find(|(h, _)| *h == handle) {
+                                    entry.1 = rights;
+                                }
+                            }
+                        }
+                    }
+                    3 => {
+                        if let Some(&(handle, _)) = live.last() {
+                            if table.revoke(handle).is_ok() {
+                                revoked.push(handle);
+                                live.retain(|(h, _)| *h != handle);
+                            }
+                        }
+                    }
+                    4 => {
+                        let rights = Rights::READ | Rights::DUP;
+                        let handle = table.insert(Mock(1000 + op as u32), rights);
+                        unrelated.push((handle, rights));
+                    }
+                    _ => {
+                        if let Some(&(handle, _)) = live.last() {
+                            if table.drop(handle) {
+                                live.retain(|(h, _)| *h != handle);
+                            }
+                        }
+                    }
+                }
+
+                for &handle in &revoked {
+                    assert_eq!(table.get(handle), None, "revoked handle resolved");
+                    assert_eq!(table.rights(handle), None, "revoked handle had rights");
+                }
+                for &(handle, created) in &unrelated {
+                    let current = table.rights(handle).expect("unrelated cap survives");
+                    assert!(current.bits() & !created.bits() == 0, "rights grew");
+                }
+                for &(handle, created) in &live {
+                    if let Some(current) = table.rights(handle) {
+                        assert!(current.bits() & !created.bits() == 0, "rights grew");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn token_child_is_revoked_with_its_parent() {
+        let root = CapToken::root();
+        let child = root.child();
+        let grandchild = child.child();
+        root.revoke();
+        assert!(child.is_revoked());
+        assert!(grandchild.is_revoked());
+    }
+
+    #[test]
+    fn explicit_token_tree_revokes_through_the_table() {
+        let mut table = HandleTable::new();
+        let root_token = CapToken::root();
+        let root = table.insert_with_token(Mock(1), Rights::READ, root_token.clone());
+        let child = table.insert_with_token(Mock(2), Rights::READ, root_token.child());
+        table.revoke(root).expect("revoke");
+        assert_eq!(table.get(root), None);
+        assert_eq!(table.get(child), None);
+    }
+
+    #[test]
+    fn revoke_invalidates_the_whole_delegation_subtree() {
+        let mut table = HandleTable::new();
+        let root = table.insert(Mock(1), Rights::READ | Rights::DUP);
+        let child = table.dup(root, Rights::READ | Rights::DUP).expect("child");
+        let grandchild = table.dup(child, Rights::READ).expect("grandchild");
+        let root_token = table.token(root).expect("root token");
+        let child_token = table.token(child).expect("child token");
+        let grandchild_token = table.token(grandchild).expect("grandchild token");
+        assert_eq!(child_token.parent_id(), Some(root_token.id()));
+        assert_eq!(grandchild_token.parent_id(), Some(child_token.id()));
+        assert_eq!(root_token.child_count(), 1);
+        assert_eq!(child_token.child_count(), 1);
+        table.revoke(root).expect("revoke");
+        assert!(child_token.is_revoked(), "child token survived revoke");
+        assert!(grandchild_token.is_revoked(), "grandchild token survived");
+        assert_eq!(table.get(root), None);
+        assert_eq!(table.get(child), None);
+        assert_eq!(table.get(grandchild), None);
+        assert_eq!(table.dup(child, Rights::READ), Err(CapError::BadHandle));
+    }
+
+    #[test]
+    fn revoking_a_dup_does_not_affect_the_original() {
+        let mut table = HandleTable::new();
+        let root = table.insert(Mock(1), Rights::READ | Rights::DUP);
+        let child = table.dup(root, Rights::READ | Rights::DUP).expect("child");
+        table.revoke(child).expect("revoke child");
+        assert_eq!(table.get(child), None);
+        assert!(table.get(root).is_some());
+        assert_eq!(table.rights(root), Some(Rights::READ | Rights::DUP));
+    }
+
+    #[test]
+    fn a_transferred_child_is_revoked_with_its_sender() {
+        let mut sender = HandleTable::new();
+        let mut receiver = HandleTable::new();
+        let original = sender.insert(Mock(7), Rights::READ | Rights::TRANSFER);
+        let (object, rights, token) = sender
+            .detach_checked(original, Rights::TRANSFER, Rights::READ)
+            .expect("detach");
+        let received = receiver.insert_child(object, rights, &token);
+        assert!(receiver.get(received).is_some());
+        // The sender kept no handle, but its token is the delegation parent.
+        token.revoke();
+        assert_eq!(receiver.get(received), None);
+    }
+
+    #[test]
+    fn revoking_after_the_parent_slot_is_dropped_still_kills_children() {
+        let mut table = HandleTable::new();
+        let root = table.insert(Mock(1), Rights::READ | Rights::DUP);
+        let child = table.dup(root, Rights::READ).expect("child");
+        let token = table.token(root).expect("token");
+        assert!(table.drop(root));
+        token.revoke();
+        assert_eq!(table.get(child), None);
     }
 }

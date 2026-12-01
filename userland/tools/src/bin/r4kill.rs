@@ -26,9 +26,22 @@ fn sleep_ms(milliseconds: u64) {
     sys::sleep_ns(milliseconds * 1_000_000);
 }
 
+fn spawn_spin(root: u64, mode: &str) -> Result<proc::Child, centaurlib::Error> {
+    let cap = centaurlib::args::env_u64("CENTAUR_SPAWN").unwrap_or(0);
+    proc::spawn_with_cap(
+        root,
+        "bin/r4spin",
+        &["r4spin", mode],
+        &[],
+        &[],
+        cap,
+        "bin/r4spin",
+    )
+}
+
 fn kill_child(mode: &str) -> bool {
     let root = centaurlib::fs::root_handle();
-    let child = match proc::spawn(root, "bin/r4spin", &["r4spin", mode], &[], &[]) {
+    let child = match spawn_spin(root, mode) {
         Ok(child) => child,
         Err(error) => {
             println!("QTEST: r4kill spawn {mode} failed: {error}");
@@ -66,7 +79,7 @@ fn baseline() -> bool {
     let root = centaurlib::fs::root_handle();
     // Warm the file/cache path so the measured baseline is steady state.
     for _ in 0..32 {
-        match proc::spawn(root, "bin/r4spin", &["r4spin", "immediate"], &[], &[]) {
+        match spawn_spin(root, "immediate") {
             Ok(child) => {
                 let _ = child.wait();
             }
@@ -82,7 +95,7 @@ fn baseline() -> bool {
     };
     let mut completed = 0u64;
     for _ in 0..SPAWN_CYCLES {
-        match proc::spawn(root, "bin/r4spin", &["r4spin", "immediate"], &[], &[]) {
+        match spawn_spin(root, "immediate") {
             Ok(child) => match child.wait() {
                 Ok(0) => completed += 1,
                 Ok(status) => {

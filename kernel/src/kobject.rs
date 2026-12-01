@@ -15,6 +15,7 @@ use crate::process::Process;
 use crate::ring::Ring;
 use crate::signal::Signal;
 use crate::socket::{NetCap, SocketEntry};
+use crate::spawn::SpawnCap;
 use crate::thread::Thread;
 use crate::vmo::Vmo;
 
@@ -40,6 +41,8 @@ pub const KIND_NET: u32 = 8;
 pub const KIND_SOCKET: u32 = 9;
 /// Object kind: the right to control and read Hoofprint traces.
 pub const KIND_TRACE: u32 = 10;
+/// Object kind: a bounded program-spawn allowlist.
+pub const KIND_SPAWN: u32 = 11;
 
 /// A marker object granting the tracing capability.
 ///
@@ -79,6 +82,8 @@ pub enum KernelObject {
     /// The right to control and read Hoofprint traces.
     #[allow(dead_code)] // the marker carries no data beyond its right
     Trace(Arc<TraceCap>),
+    /// A bounded program-spawn allowlist.
+    Spawn(Arc<SpawnCap>),
 }
 
 // SAFETY: each variant is an `Arc` whose pointee has a matching `unsafe impl`
@@ -111,6 +116,7 @@ impl KernelObject {
             KernelObject::Net(_) => KIND_NET,
             KernelObject::Socket(_) => KIND_SOCKET,
             KernelObject::Trace(_) => KIND_TRACE,
+            KernelObject::Spawn(_) => KIND_SPAWN,
         }
     }
 }

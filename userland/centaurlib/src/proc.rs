@@ -85,6 +85,22 @@ pub fn spawn(
     env: &[(&str, &str)],
     caps: &[CapTransfer],
 ) -> Result<Child> {
+    spawn_with_cap(root, path, args, env, caps, 0, "")
+}
+
+/// Spawn with an explicit program-spawn capability and the path it authorises.
+///
+/// Non-PID-1 callers must use this form; the kernel refuses a spawn without a
+/// `Spawn` capability and checks `program` against its allowlist.
+pub fn spawn_with_cap(
+    root: u64,
+    path: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    caps: &[CapTransfer],
+    spawn_cap: u64,
+    program: &str,
+) -> Result<Child> {
     // Stream the executable into its VMO in bounded chunks. Reading the whole
     // image into the caller's heap would tie up megabytes per spawn and leak
     // pages until the address space dies.
@@ -133,6 +149,13 @@ pub fn spawn(
         env: env_bytes.as_ptr() as u64,
         env_len: env_bytes.len() as u64,
         out_handle: &mut handle as *mut u64 as u64,
+        spawn_cap,
+        program: if program.is_empty() {
+            0
+        } else {
+            program.as_ptr() as u64
+        },
+        program_len: program.len() as u64,
     };
     let result = sys::proc_spawn(vmo, &info);
     let _ = sys::cap_drop(vmo);

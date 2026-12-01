@@ -97,6 +97,8 @@ round-trip.
 | 16 | `seek` | `(file handle, offset, whence)` |
 | 17 | `stat` | `(file handle, FileStat ptr)` |
 | 18 | `readdir` | `(dir handle, cursor, buffer ptr, length)` |
+| 64 | `rename` | `(old dir, old path, old len, new dir, new path, new len)` |
+| 65 | `link` | `(old dir, old path, old len, new dir, new path, new len)` |
 
 `close` is deliberately absent: dropping the capability with `cap_drop` is the
 only way to close a file, and the last `Arc<FileHandle>` reference releases the
@@ -116,13 +118,20 @@ The VFS tests cover:
 * absolute-looking paths being relative to the capability;
 * malicious component lengths, trailing slashes on files, and NUL/slash names;
 * rights attenuation and create-without-`WRITE`;
-* mount override, duplicate mount, and unmount;
+* `..` in every position, repeated slashes, and over-long paths/components;
+* rename/link with `WRITE` on both directory capabilities, and refusal with
+  either side read-only;
+* directory-into-descendant rename rejection;
+* mount crossing below a capability and `..` back to the subtree root;
 * cpio round-trip, truncation, malformed fields, duplicate paths, and
   unsupported object types;
 * proptests for hostile paths and arbitrary cpio bytes.
 
 The qtest boot prints `QTEST: initramfs ok`, `QTEST: vfs ok`, and
-`QTEST: initramfs read ok bytes=20` after PID 1 reads `etc/hello.txt`.
+`QTEST: initramfs read ok bytes=20` after PID 1 reads `etc/hello.txt`. The
+`r5` qtest passes an `etc` subtree capability over a channel, reopens
+`hello.txt` through the received handle, rejects `../bin/init`, and renames
+inside the subtree only.
 
 ## CentaurFS roots
 

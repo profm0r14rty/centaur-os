@@ -82,3 +82,12 @@ CPU supports them, freed frames are zeroed, usercopy is range-checked and
 bounded, and the CI gate runs SMEP/SMAP/NX negative tests plus fuzzing and
 Miri. These are defence-in-depth measures, not a claim that the system is
 secure.
+
+The capability layer adds four enforced boundaries: a directory capability is a
+subtree root (canonical paths, no parent pointer, `..` rejected at the root);
+rename/link require `WRITE` on both directory capabilities; a `Net` capability
+carries a `CIDR:port` and listen-port scope; and a `Spawn` capability carries a
+program allowlist. `cap_revoke` invalidates a whole delegation tree, including
+copies already transferred over a channel or to a child process. The spawn
+allowlist is path-based, not an executable digest; see the threat model for that
+residual risk.

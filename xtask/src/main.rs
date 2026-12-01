@@ -74,6 +74,7 @@ const USER_BINS: &[&str] = &[
     "r4smp",
     "r4kill",
     "r4spin",
+    "r5test",
 ];
 
 /// Include `/etc/interactive`, so init starts the shell service.
@@ -98,6 +99,8 @@ static R4FPU_AVX_ISO: AtomicBool = AtomicBool::new(false);
 static R4SMP_ISO: AtomicBool = AtomicBool::new(false);
 /// Include `/etc/r4kill`, so init runs the limit/kill/baseline suite.
 static R4KILL_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/r5`, so init runs the subtree/revocation/scope suite.
+static R5_ISO: AtomicBool = AtomicBool::new(false);
 /// CPU count for the next `qtest` case (`qtest --smp N`).
 static QTEST_SMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 /// Whether `--smp` was supplied explicitly (so a case default cannot override it).
@@ -1556,6 +1559,9 @@ expect 20\n";
     if R4KILL_ISO.load(Ordering::Relaxed) {
         files.push(file("etc/r4kill", b"1\n", false));
     }
+    if R5_ISO.load(Ordering::Relaxed) {
+        files.push(file("etc/r5", b"1\n", false));
+    }
 
     let entries: Vec<centaur_vfs::cpio::Entry<'_>> = files
         .iter()
@@ -1966,6 +1972,7 @@ fn case_function(case: &str) -> Option<CaseFn> {
         "r4-fpu-avx" => r4_fpu_avx_case,
         "r4-smp" => r4_smp_case,
         "r4-kill" => r4_kill_case,
+        "r5" => r5_case,
         "stress" => stress_case,
         "soak" => soak_case,
         "trace" => trace_case,
@@ -3086,6 +3093,34 @@ fn r4_kill_case() -> Result<(), String> {
         None,
         900,
     )
+}
+
+/// R5: subtree caps, revocation, scoped spawn, and scoped network access.
+fn r5_case() -> Result<(), String> {
+    R5_ISO.store(true, Ordering::Relaxed);
+    let result = run_qtest_full(
+        "r5",
+        &[],
+        &[
+            "QTEST: r5 caps ok=true",
+            "QTEST: r5 revoke ok=true",
+            "QTEST: r5 spawn ok=true",
+            "QTEST: r5 net",
+            "QTEST: r5 init caps status=0",
+            "QTEST: r5 init revoke status=0",
+            "QTEST: r5 init spawn status=0",
+            "QTEST: r5 init net status=0",
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        420,
+    );
+    R5_ISO.store(false, Ordering::Relaxed);
+    result
 }
 
 /// Exercise per-CPU run queues, affinity, IPIs, and TLB shootdown.

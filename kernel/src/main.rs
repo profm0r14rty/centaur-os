@@ -77,6 +77,7 @@ mod serial;
 mod signal;
 mod smp;
 mod socket;
+mod spawn;
 mod stackprot;
 #[cfg(any(feature = "qtest-stress", feature = "qtest-soak"))]
 mod stress;

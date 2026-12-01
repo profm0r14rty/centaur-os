@@ -33,6 +33,7 @@ const PROMPT: &str = "\x1b[1;36mcentaur\x1b[0m> ";
 struct RealHost {
     root: u64,
     cwd: String,
+    spawn_cap: u64,
 }
 
 impl RealHost {
@@ -40,6 +41,7 @@ impl RealHost {
         Self {
             root: util::root(),
             cwd: util::cwd(),
+            spawn_cap: centaurlib::args::env_u64("CENTAUR_SPAWN").unwrap_or(0),
         }
     }
 
@@ -142,7 +144,7 @@ impl Host for RealHost {
             return Err(String::from("cannot create capture channel"));
         }
         let (child_end, parent_end) = (endpoints[0], endpoints[1]);
-        let caps = [
+        let mut caps = alloc::vec![
             CapTransfer {
                 handle: child_end,
                 rights: RIGHT_READ | RIGHT_WRITE,
@@ -152,19 +154,38 @@ impl Host for RealHost {
                 rights: RIGHT_READ | RIGHT_WRITE,
             },
         ];
+        let spawn_index = caps.len() as u64;
+        if self.spawn_cap != 0 {
+            caps.push(CapTransfer {
+                handle: self.spawn_cap,
+                rights: RIGHT_READ | centaur_abi::RIGHT_DUP,
+            });
+        }
         let log_value = util::decimal(0);
         let root_value = util::decimal(1);
+        let spawn_value = util::decimal(spawn_index);
         let cwd = self.cwd.clone();
-        let env = [
+        let mut env = alloc::vec![
             ("CENTAUR_LOG", log_value.as_str()),
             ("CENTAUR_ROOT", root_value.as_str()),
             ("CENTAUR_PIPE", "1"),
             ("CENTAUR_STRUCTURED", "1"),
             ("CENTAUR_CWD", cwd.as_str()),
         ];
+        if self.spawn_cap != 0 {
+            env.push(("CENTAUR_SPAWN", spawn_value.as_str()));
+        }
         let mut child_args: Vec<&str> = vec![name];
         child_args.extend(args.iter().map(String::as_str));
-        let child = match centaurlib::proc::spawn(self.root, &program, &child_args, &env, &caps) {
+        let child = match centaurlib::proc::spawn_with_cap(
+            self.root,
+            &program,
+            &child_args,
+            &env,
+            &caps,
+            self.spawn_cap,
+            &program,
+        ) {
             Ok(child) => child,
             Err(error) => {
                 let _ = sys::cap_drop(child_end);
@@ -244,10 +265,12 @@ impl Host for RealHost {
         let line = line.to_string();
         let root = self.root;
         let cwd = self.cwd.clone();
+        let spawn_cap = self.spawn_cap;
         let spawn = centaurlib::rt::spawn_thread(move |_runtime| async move {
             let mut host = RealHost {
                 root,
                 cwd: cwd.clone(),
+                spawn_cap,
             };
             let mut shell = Shell::new();
             shell.cwd = cwd;

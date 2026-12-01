@@ -103,10 +103,14 @@ fn snapshot_cycle(root: u64, thread: usize, op: u64) {
     let _ = sys::snapshot_delete(root, name.as_bytes());
 }
 
-/// Emulate rename as copy+unlink because the ABI has no rename syscall yet.
+/// Rename with the atomic syscall, falling back to copy+unlink only when the
+/// implementation reports the cross-filesystem case.
 fn rename_copy(root: u64, thread: usize, from: usize, to: usize) -> bool {
     let source = file_path(thread, from);
     let target = file_path(thread, to);
+    if sys::rename(root, source.as_bytes(), root, target.as_bytes()) == 0 {
+        return true;
+    }
     let Ok(file) = centaurlib::fs::File::open_at(root, source.as_bytes(), OPEN_READ, RIGHT_READ)
     else {
         return false;

@@ -56,6 +56,7 @@ they are listed separately and included in the total.
 | `centaur-net::ethernet` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-net::icmp` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-net::ipv4` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-net::policy` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-net::rng` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-net::tcp::mod` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-net::tcp::ring` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -107,7 +108,7 @@ they are listed separately and included in the total.
 | `centaurlib::ring` | 3 | 3 | 0 | 0 | 0 | 3 |
 | `centaurlib::rt` | 0 | 0 | 1 | 1 | 0 | 1 |
 | `centaurlib::sync` | 2 | 2 | 2 | 2 | 0 | 4 |
-| `centaurlib::sys` | 75 | 75 | 0 | 0 | 2 | 77 |
+| `centaurlib::sys` | 80 | 80 | 0 | 0 | 2 | 82 |
 | `centaurlib::thread` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fuzz::cfs_mount` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fuzz::elf_parse` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -124,8 +125,8 @@ they are listed separately and included in the total.
 | `kernel::bench` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::block` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::bootmark` | 3 | 3 | 0 | 0 | 0 | 3 |
-| `kernel::cap` | 4 | 4 | 0 | 0 | 0 | 4 |
-| `kernel::channel` | 10 | 10 | 0 | 0 | 3 | 13 |
+| `kernel::cap` | 5 | 5 | 0 | 0 | 0 | 5 |
+| `kernel::channel` | 9 | 9 | 0 | 0 | 3 | 12 |
 | `kernel::console` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::cpu` | 37 | 37 | 0 | 0 | 4 | 41 |
 | `kernel::crash` | 5 | 5 | 0 | 0 | 0 | 5 |
@@ -162,7 +163,7 @@ they are listed separately and included in the total.
 | `kernel::percpu` | 20 | 20 | 1 | 1 | 6 | 27 |
 | `kernel::phase4` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::power` | 1 | 1 | 0 | 0 | 0 | 1 |
-| `kernel::process` | 43 | 43 | 2 | 2 | 8 | 53 |
+| `kernel::process` | 48 | 48 | 2 | 2 | 12 | 62 |
 | `kernel::r4test` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::rand` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::ring` | 21 | 21 | 0 | 0 | 1 | 22 |
@@ -172,10 +173,11 @@ they are listed separately and included in the total.
 | `kernel::signal` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::smp` | 5 | 5 | 0 | 0 | 1 | 6 |
 | `kernel::socket` | 3 | 3 | 0 | 0 | 0 | 3 |
+| `kernel::spawn` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::stackprot` | 2 | 2 | 0 | 0 | 1 | 3 |
 | `kernel::stress` | 2 | 2 | 0 | 0 | 0 | 2 |
 | `kernel::sync` | 4 | 4 | 5 | 5 | 0 | 9 |
-| `kernel::syscall` | 39 | 39 | 0 | 0 | 0 | 39 |
+| `kernel::syscall` | 41 | 41 | 0 | 0 | 0 | 41 |
 | `kernel::thread` | 8 | 8 | 2 | 2 | 3 | 13 |
 | `kernel::time` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::timer` | 2 | 2 | 0 | 0 | 0 | 2 |
@@ -215,6 +217,7 @@ they are listed separately and included in the total.
 | `tools::bin::r4kill` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::r4smp` | 5 | 5 | 0 | 0 | 0 | 5 |
 | `tools::bin::r4spin` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::bin::r5test` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::reboot` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::rm` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::shell` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -232,4 +235,4 @@ they are listed separately and included in the total.
 | `tools::shell` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::trace_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::util` | 0 | 0 | 0 | 0 | 0 | 0 |
-| **total** | **527** | **527** | **37** | **37** | **58** | **622** |
+| **total** | **539** | **539** | **37** | **37** | **62** | **638** |

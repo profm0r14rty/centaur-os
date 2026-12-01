@@ -133,6 +133,25 @@ pub trait Node: Send + Sync + fmt::Debug {
     /// Remove `name` from this directory.
     fn unlink(&self, name: &str) -> Result<(), FsError>;
 
+    /// Move `from` in this directory to `to` in `to_dir`.
+    ///
+    /// The default is [`FsError::Unsupported`], so a cross-filesystem move can
+    /// never silently degrade into a copy. A filesystem overrides this only when
+    /// both nodes belong to the same instance.
+    fn rename(&self, from: &str, to_dir: &Arc<dyn Node>, to: &str) -> Result<(), FsError> {
+        let _ = (from, to_dir, to);
+        Err(FsError::Unsupported)
+    }
+
+    /// Create a hard link `to` in `to_dir` for `from` in this directory.
+    ///
+    /// The default is [`FsError::Unsupported`]. Directories are never hard
+    /// linked, so the delegation graph cannot acquire a cycle through the VFS.
+    fn link(&self, from: &str, to_dir: &Arc<dyn Node>, to: &str) -> Result<(), FsError> {
+        let _ = (from, to_dir, to);
+        Err(FsError::Unsupported)
+    }
+
     /// Return this node as `Any` for filesystem-specific downcasts.
     ///
     /// Most nodes return `None`; the CentaurFS adapter in the kernel overrides
@@ -329,6 +348,54 @@ impl FileHandle {
         parent.unlink(&name)
     }
 
+    /// Move `from` in this directory to `to` in `to_dir`.
+    ///
+    /// Requires `WRITE` on **both** directory capabilities, so a caller that
+    /// holds only one subtree cannot move an entry out of it. Both paths are
+    /// resolved with their own capability as the root; neither may escape it.
+    pub fn rename_at(
+        &self,
+        from: &str,
+        to_dir: &FileHandle,
+        to: &str,
+        mounts: &MountTable,
+    ) -> Result<(), FsError> {
+        self.require_rename_rights(to_dir)?;
+        let (from_parent, from_name) = resolve_parent(&self.node, from, mounts)?;
+        let (to_parent, to_name) = resolve_parent(&to_dir.node, to, mounts)?;
+        from_parent.rename(&from_name, &to_parent, &to_name)
+    }
+
+    /// Create a hard link `from` in this directory at `to` in `to_dir`.
+    ///
+    /// Requires `WRITE` on both directory capabilities for the same reason as
+    /// [`FileHandle::rename_at`].
+    pub fn link_at(
+        &self,
+        from: &str,
+        to_dir: &FileHandle,
+        to: &str,
+        mounts: &MountTable,
+    ) -> Result<(), FsError> {
+        self.require_rename_rights(to_dir)?;
+        let (from_parent, from_name) = resolve_parent(&self.node, from, mounts)?;
+        let (to_parent, to_name) = resolve_parent(&to_dir.node, to, mounts)?;
+        from_parent.link(&from_name, &to_parent, &to_name)
+    }
+
+    /// The shared authorisation check for rename and link.
+    fn require_rename_rights(&self, to_dir: &FileHandle) -> Result<(), FsError> {
+        if !self.rights.contains(Rights::WRITE) || !to_dir.rights.contains(Rights::WRITE) {
+            return Err(FsError::Permission);
+        }
+        if self.node.stat().kind != FileType::Directory
+            || to_dir.node.stat().kind != FileType::Directory
+        {
+            return Err(FsError::NotDirectory);
+        }
+        Ok(())
+    }
+
     /// Create `name` in this directory (requires `WRITE` on a directory).
     pub fn create(&self, name: &str, kind: FileType, mode: u32) -> Result<Arc<dyn Node>, FsError> {
         if !self.rights.contains(Rights::WRITE) {
@@ -363,39 +430,82 @@ pub const OPEN_CREATE: u32 = 1 << 2;
 /// Open flag: fail unless the object is a directory.
 pub const OPEN_DIRECTORY: u32 = 1 << 3;
 
-/// Resolve `path` relative to the directory `start`.
+/// Canonicalise and validate a path relative to a capability root.
 ///
-/// Components are checked as they are walked, so a missing directory before a
-/// `..` is an error rather than a lexical no-op. Empty components and `.` are
-/// ignored; a `..` at `start` returns [`FsError::Escape`].
-pub fn resolve(
-    start: &Arc<dyn Node>,
-    path: &str,
-    mounts: &MountTable,
-) -> Result<Arc<dyn Node>, FsError> {
-    let trailing_slash = path.ends_with('/');
-    let mut stack: Vec<Arc<dyn Node>> = Vec::new();
-    stack.push(Arc::clone(start));
+/// The returned components still contain `..`; the walker below checks that a
+/// directory exists before popping it. What this function proves up front is
+/// that no `..` can walk above the capability, that the path (and every
+/// component) fits the ABI limits, and that empty components and `.` cannot be
+/// used to disguise either check.
+fn canonical_components(path: &str) -> Result<Vec<&str>, FsError> {
+    if path.as_bytes().contains(&0) {
+        return Err(FsError::InvalidArgument);
+    }
+    if path.len() > PATH_MAX {
+        return Err(FsError::NameTooLong);
+    }
+    let mut components = Vec::new();
+    let mut depth = 0usize;
     for component in path.split('/') {
         if component.is_empty() || component == "." {
             continue;
         }
+        if component == ".." {
+            if depth == 0 {
+                return Err(FsError::Escape);
+            }
+            depth -= 1;
+            components.push(component);
+            continue;
+        }
+        validate_component(component)?;
+        depth += 1;
+        components.push(component);
+    }
+    Ok(components)
+}
+
+/// Walk already-canonical components relative to `start`.
+fn walk_components(
+    start: &Arc<dyn Node>,
+    components: &[&str],
+    mounts: &MountTable,
+) -> Result<Arc<dyn Node>, FsError> {
+    let mut stack: Vec<Arc<dyn Node>> = Vec::with_capacity(components.len() + 1);
+    stack.push(Arc::clone(start));
+    for component in components {
         let current = stack.last().ok_or(FsError::Escape)?;
         if current.stat().kind != FileType::Directory {
             return Err(FsError::NotDirectory);
         }
-        if component == ".." {
+        if *component == ".." {
             if stack.len() <= 1 {
                 return Err(FsError::Escape);
             }
             stack.pop();
             continue;
         }
-        validate_component(component)?;
         let next = lookup_child(current, component, mounts)?;
         stack.push(next);
     }
-    let result = stack.pop().ok_or(FsError::Escape)?;
+    stack.pop().ok_or(FsError::Escape)
+}
+
+/// Resolve `path` relative to the directory `start`.
+///
+/// Every path is canonicalised first (see [`canonical_components`]), then
+/// walked component by component. Components are checked as they are walked, so
+/// a missing directory before a `..` is an error rather than a lexical no-op.
+/// A `..` at `start` returns [`FsError::Escape`]; no lookup can reach above the
+/// starting capability or a mount that is not below it.
+pub fn resolve(
+    start: &Arc<dyn Node>,
+    path: &str,
+    mounts: &MountTable,
+) -> Result<Arc<dyn Node>, FsError> {
+    let trailing_slash = path.ends_with('/');
+    let components = canonical_components(path)?;
+    let result = walk_components(start, &components, mounts)?;
     if trailing_slash && result.stat().kind != FileType::Directory {
         return Err(FsError::NotDirectory);
     }
@@ -411,35 +521,13 @@ fn resolve_parent(
     if path.ends_with('/') {
         return Err(FsError::InvalidArgument);
     }
-    let mut components: Vec<&str> = path
-        .split('/')
-        .filter(|component| !component.is_empty() && *component != ".")
-        .collect();
+    let mut components = canonical_components(path)?;
     let name = components.pop().ok_or(FsError::InvalidArgument)?;
     if name == ".." {
         return Err(FsError::InvalidArgument);
     }
     validate_component(name)?;
-
-    let mut stack: Vec<Arc<dyn Node>> = Vec::new();
-    stack.push(Arc::clone(start));
-    for component in components {
-        let current = stack.last().ok_or(FsError::Escape)?;
-        if current.stat().kind != FileType::Directory {
-            return Err(FsError::NotDirectory);
-        }
-        if component == ".." {
-            if stack.len() <= 1 {
-                return Err(FsError::Escape);
-            }
-            stack.pop();
-            continue;
-        }
-        validate_component(component)?;
-        let next = lookup_child(current, component, mounts)?;
-        stack.push(next);
-    }
-    let parent = stack.pop().ok_or(FsError::Escape)?;
+    let parent = walk_components(start, &components, mounts)?;
     if parent.stat().kind != FileType::Directory {
         return Err(FsError::NotDirectory);
     }
@@ -712,6 +800,183 @@ mod tests {
         assert_eq!(
             error(mounts.mount(Arc::clone(&root), "mnt", b.root_arc())),
             FsError::Exists
+        );
+    }
+
+    fn subtree_setup() -> (Arc<dyn Node>, MountTable) {
+        let (root, mounts) = setup();
+        let root_handle = FileHandle::new(Arc::clone(&root), Rights::all());
+        let home = resolve(&root, "home", &mounts).expect("home");
+        FileHandle::new(Arc::clone(&home), Rights::all())
+            .create("alice", FileType::Directory, 0o755)
+            .expect("alice");
+        FileHandle::new(Arc::clone(&home), Rights::all())
+            .create("bob", FileType::Directory, 0o755)
+            .expect("bob");
+        let alice = resolve(&root, "home/alice", &mounts).expect("alice");
+        FileHandle::new(Arc::clone(&alice), Rights::all())
+            .create("a", FileType::File, 0o644)
+            .expect("a");
+        FileHandle::new(alice, Rights::all())
+            .create("d", FileType::Directory, 0o755)
+            .expect("d");
+        let bob = resolve(&root, "home/bob", &mounts).expect("bob");
+        FileHandle::new(bob, Rights::all())
+            .create("b", FileType::File, 0o644)
+            .expect("b");
+        let _ = root_handle;
+        (root, mounts)
+    }
+
+    #[test]
+    fn canonicalisation_rejects_parent_above_the_root_in_every_position() {
+        let (root, mounts) = subtree_setup();
+        let alice = resolve(&root, "home/alice", &mounts).expect("alice");
+        for path in [
+            "..",
+            "../bob",
+            "../bob/b",
+            "a/../..",
+            "a/../../bob",
+            "//..//bob",
+            "./../bob",
+            "a/./../../bob",
+        ] {
+            assert_eq!(
+                error(resolve(&alice, path, &mounts)),
+                FsError::Escape,
+                "{path}"
+            );
+        }
+        // `..` back towards the capability root is still allowed.
+        assert!(resolve(&alice, "d/../a", &mounts).is_ok());
+        assert_eq!(
+            error(resolve(&alice, "//a///", &mounts)),
+            FsError::NotDirectory
+        );
+        assert_eq!(error(resolve(&alice, "....", &mounts)), FsError::NotFound);
+        // A `..` after a file is a type error, not an escape.
+        assert_eq!(
+            error(resolve(&alice, "a/b/..", &mounts)),
+            FsError::NotDirectory
+        );
+    }
+
+    #[test]
+    fn a_subtree_capability_cannot_reach_siblings_or_the_global_tree() {
+        let (root, mounts) = subtree_setup();
+        let alice = resolve(&root, "home/alice", &mounts).expect("alice");
+        assert!(resolve(&alice, "a", &mounts).is_ok());
+        assert_eq!(error(resolve(&alice, "../bob/b", &mounts)), FsError::Escape);
+        assert_eq!(
+            error(resolve(&alice, "../../etc", &mounts)),
+            FsError::Escape
+        );
+        assert_eq!(error(resolve(&alice, "/etc", &mounts)), FsError::NotFound);
+    }
+
+    #[test]
+    fn over_long_paths_and_components_fail_before_lookup() {
+        let (root, mounts) = subtree_setup();
+        let alice = resolve(&root, "home/alice", &mounts).expect("alice");
+        assert_eq!(
+            error(resolve(&alice, &"a".repeat(PATH_MAX + 1), &mounts)),
+            FsError::NameTooLong
+        );
+        assert_eq!(
+            error(resolve(&alice, &"a".repeat(NAME_MAX + 1), &mounts)),
+            FsError::NameTooLong
+        );
+    }
+
+    #[test]
+    fn rename_requires_write_on_both_directory_capabilities() {
+        let (root, mounts) = subtree_setup();
+        let alice_read = FileHandle::new(
+            resolve(&root, "home/alice", &mounts).expect("alice"),
+            Rights::READ,
+        );
+        let alice_write = FileHandle::new(
+            resolve(&root, "home/alice", &mounts).expect("alice"),
+            Rights::READ | Rights::WRITE,
+        );
+        let bob_read = FileHandle::new(
+            resolve(&root, "home/bob", &mounts).expect("bob"),
+            Rights::READ,
+        );
+        assert_eq!(
+            error(alice_read.rename_at("a", &alice_write, "b", &mounts)),
+            FsError::Permission
+        );
+        assert_eq!(
+            error(alice_write.rename_at("a", &bob_read, "a", &mounts)),
+            FsError::Permission
+        );
+        // Both writable: the operation is allowed.
+        alice_write
+            .rename_at("a", &alice_write, "renamed", &mounts)
+            .expect("rename in the same subtree");
+        assert!(resolve(&root, "home/alice/renamed", &mounts).is_ok());
+    }
+
+    #[test]
+    fn rename_of_a_directory_into_itself_is_rejected() {
+        let (root, mounts) = subtree_setup();
+        let home = FileHandle::new(
+            resolve(&root, "home", &mounts).expect("home"),
+            Rights::all(),
+        );
+        assert_eq!(
+            error(home.rename_at("alice", &home, "alice/sub", &mounts)),
+            FsError::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn hard_links_need_write_on_both_sides_and_never_link_directories() {
+        let (root, mounts) = subtree_setup();
+        let alice = FileHandle::new(
+            resolve(&root, "home/alice", &mounts).expect("alice"),
+            Rights::READ | Rights::WRITE,
+        );
+        let bob_read = FileHandle::new(
+            resolve(&root, "home/bob", &mounts).expect("bob"),
+            Rights::READ,
+        );
+        assert_eq!(
+            error(alice.link_at("a", &bob_read, "a", &mounts)),
+            FsError::Permission
+        );
+        alice.link_at("a", &alice, "a2", &mounts).expect("link");
+        assert!(resolve(&root, "home/alice/a2", &mounts).is_ok());
+        assert_eq!(
+            error(alice.link_at("..", &alice, "x", &mounts)),
+            FsError::Escape
+        );
+        assert_eq!(
+            error(alice.link_at(".", &alice, "x", &mounts)),
+            FsError::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn a_mount_below_the_capability_is_crossable_but_cannot_be_escaped() {
+        let (root, mounts) = subtree_setup();
+        let child_fs = TmpFs::new();
+        let child_root = child_fs.root_arc();
+        FileHandle::new(Arc::clone(&child_root), Rights::all())
+            .create("mounted", FileType::File, 0o644)
+            .expect("create");
+        let alice = resolve(&root, "home/alice", &mounts).expect("alice");
+        mounts
+            .mount(Arc::clone(&alice), "mnt", Arc::clone(&child_root))
+            .expect("mount");
+        assert!(resolve(&alice, "mnt/mounted", &mounts).is_ok());
+        // Crossing the mount is inside the subtree; `..` returns to alice.
+        assert!(resolve(&alice, "mnt/../a", &mounts).is_ok());
+        assert_eq!(
+            error(resolve(&alice, "mnt/../../bob", &mounts)),
+            FsError::Escape
         );
     }
 

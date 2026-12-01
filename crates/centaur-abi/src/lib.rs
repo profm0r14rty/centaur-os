@@ -17,7 +17,7 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 11;
+pub const ABI_VERSION: u32 = 12;
 
 /// Human-readable kernel and ABI version returned by [`INFO_VERSION`].
 pub const VERSION_STRING: &str = "CentaurOS 0.1.0 (Chiron) x86_64";
@@ -158,11 +158,19 @@ pub enum Syscall {
     TraceCtl = 62,
     /// Read the previous boot's crash record into a user buffer.
     CrashRead = 63,
+    /// Rename an entry between two directory capabilities.
+    Rename = 64,
+    /// Create a hard link between two directory capabilities.
+    Link = 65,
+    /// Revoke a capability and every capability delegated from it.
+    CapRevoke = 66,
+    /// Acquire a program-spawn allowlist capability (PID 1 only).
+    SpawnAcquire = 67,
 }
 
 impl Syscall {
     /// Total number of syscalls in this ABI revision (numbers 0..COUNT-1).
-    pub const COUNT: u64 = 64;
+    pub const COUNT: u64 = 68;
 
     /// Decode a raw syscall number, or `None` when it is not a known syscall.
     pub const fn from_u64(number: u64) -> Option<Self> {
@@ -231,6 +239,10 @@ impl Syscall {
             61 => Some(Self::TraceAcquire),
             62 => Some(Self::TraceCtl),
             63 => Some(Self::CrashRead),
+            64 => Some(Self::Rename),
+            65 => Some(Self::Link),
+            66 => Some(Self::CapRevoke),
+            67 => Some(Self::SpawnAcquire),
             _ => None,
         }
     }
@@ -459,6 +471,8 @@ pub const KIND_NET: u32 = 8;
 pub const KIND_SOCKET: u32 = 9;
 /// Object kind: the tracing capability.
 pub const KIND_TRACE: u32 = 10;
+/// Object kind: a program-spawn allowlist.
+pub const KIND_SPAWN: u32 = 11;
 /// Socket kind: a TCP stream.
 pub const SOCKET_KIND_TCP: u32 = 0;
 
@@ -662,6 +676,13 @@ pub struct SpawnInfo {
     pub env_len: u64,
     /// Address where the kernel writes the child process handle, or zero.
     pub out_handle: u64,
+    /// Optional `Spawn` capability handle. Required for every non-PID-1
+    /// caller; the kernel checks the program below against its allowlist.
+    pub spawn_cap: u64,
+    /// Address of the requested program path, or zero to use `args[0]`.
+    pub program: u64,
+    /// Length of the requested program path.
+    pub program_len: u64,
 }
 
 /// Largest argument or environment byte string accepted by `ProcSpawn`.
@@ -853,7 +874,7 @@ mod tests {
 
     #[test]
     fn syscall_numbers_round_trip() {
-        for number in 0..=63u64 {
+        for number in 0..Syscall::COUNT {
             let syscall = Syscall::from_u64(number).expect("known syscall");
             assert_eq!(syscall.number(), number);
         }
@@ -863,7 +884,11 @@ mod tests {
         assert_eq!(Syscall::from_u64(60), Some(Syscall::NetResolve));
         assert_eq!(Syscall::from_u64(62), Some(Syscall::TraceCtl));
         assert_eq!(Syscall::from_u64(63), Some(Syscall::CrashRead));
-        assert_eq!(Syscall::from_u64(64), None);
+        assert_eq!(Syscall::from_u64(64), Some(Syscall::Rename));
+        assert_eq!(Syscall::from_u64(65), Some(Syscall::Link));
+        assert_eq!(Syscall::from_u64(66), Some(Syscall::CapRevoke));
+        assert_eq!(Syscall::from_u64(67), Some(Syscall::SpawnAcquire));
+        assert_eq!(Syscall::from_u64(68), None);
         assert_eq!(Syscall::from_u64(u64::MAX), None);
     }
 
@@ -891,7 +916,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<super::ChannelHandle>(), 16);
         assert_eq!(core::mem::size_of::<super::RingSetup>(), 40);
         assert_eq!(core::mem::size_of::<super::RingBuffer>(), 16);
-        assert_eq!(core::mem::size_of::<super::SpawnInfo>(), 56);
+        assert_eq!(core::mem::size_of::<super::SpawnInfo>(), 80);
         assert_eq!(core::mem::size_of::<super::WallClock>(), 8);
         assert_eq!(core::mem::size_of::<super::MemoryInfo>(), 16);
         assert_eq!(core::mem::size_of::<super::ProcessInfo>(), 16);

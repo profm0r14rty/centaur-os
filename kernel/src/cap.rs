@@ -43,6 +43,15 @@ pub fn drop_handle(process: *mut Process, handle_raw: u64) -> Result<u64, Error>
     }
 }
 
+/// `cap_revoke`: invalidate `handle_raw` and every capability delegated from it.
+pub fn revoke(process: *mut Process, handle_raw: u64) -> Result<u64, Error> {
+    let process = non_null(process)?;
+    let handle = Handle::from_raw(handle_raw);
+    // SAFETY: `process` is a live process and the helper locks its table.
+    unsafe { crate::process::revoke_handle(process, handle) }?;
+    Ok(0)
+}
+
 /// `cap_info`: query a handle's object kind and rights.
 ///
 /// Returns a packed `u64`: the object kind in the low 32 bits and the rights

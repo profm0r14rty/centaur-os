@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - Phase R5
+
+### Capabilities and policy
+
+- Directory capabilities are real subtree roots: one canonicalisation pass
+  rejects `..` above the capability, repeated slashes, and over-long paths;
+  `open_at` derives descendants whose rights never exceed the parent. Mounts
+  are crossed only below the capability.
+- New `rename` (64) and `link` (65) syscalls; both require `WRITE` on both
+  directory capabilities, so a subtree cannot move or link an entry out of
+  itself. `mv` uses the atomic syscall with a copy+unlink fallback.
+- Manifest v2 adds dotted grants (`fs.read`, `fs.write`, `net.remote`,
+  `net.listen`, `spawn.programs`, `trace`) with per-grant optional lists.
+  Policy v2 intersects CIDR:port rules, listen ports, and program allowlists.
+- `Net` capabilities carry a remote/listen scope; `Spawn` capabilities carry a
+  program allowlist and are required for every non-PID-1 `proc_spawn`.
+- `cap_revoke` (66) invalidates a delegation tree, including copies moved over
+  channels and inherited by child processes. Host proptests cover the revoked
+  subtree, unrelated capabilities, rights shrinkage, and stale handles.
+- New ADR-0035/0036/0037, a capability cookbook chapter, updated threat model
+  and SECURITY notes, host tests, and the KVM qtest `r5`.
+
 ## [Unreleased] - Phase R3
 
 ### CentaurFS v2 under load

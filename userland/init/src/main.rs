@@ -70,6 +70,7 @@ extern "C" fn user_main() {
     crashlog_once(root);
     services_once(root);
     r4_once(root);
+    r5_once(root);
     finish_boot(root);
 }
 
@@ -755,6 +756,64 @@ fn exists(root: u64, path: &str) -> bool {
     File::open(root, path).is_ok()
 }
 
+/// Acquire a program-spawn allowlist capability, or `None` on failure.
+fn acquire_spawn_cap(root: u64, programs: &str) -> Option<u64> {
+    let handle = sys::spawn_acquire(root, programs.as_bytes());
+    if handle >= 0 {
+        Some(handle as u64)
+    } else {
+        println!("QTEST: policy FAILED spawn cap={handle}");
+        None
+    }
+}
+
+/// Turn a granted path into a subtree directory capability.
+fn open_grant_cap(root: u64, path: &str, writable: bool) -> Option<u64> {
+    let mut rights = RIGHT_READ | centaur_abi::RIGHT_DUP | centaur_abi::RIGHT_TRANSFER;
+    if writable {
+        rights |= RIGHT_WRITE;
+    }
+    let handle = sys::open_at(root, path.as_bytes(), centaur_abi::OPEN_DIRECTORY, rights);
+    if handle >= 0 {
+        Some(handle as u64)
+    } else {
+        println!("QTEST: policy FAILED open cap path={path} err={handle}");
+        None
+    }
+}
+
+/// Build the child capability set for a grant.
+///
+/// Only subtree caps are transferred: never the bootstrap root. Read and write
+/// requests for the same path are merged into one READ|WRITE cap so the child
+/// does not have to guess which duplicate to use.
+fn grant_transfers(root: u64, grant: &centaur_manifest::Grant) -> alloc::vec::Vec<CapTransfer> {
+    let mut paths: alloc::vec::Vec<(String, bool)> = alloc::vec::Vec::new();
+    for path in &grant.fs_read {
+        match paths.iter_mut().find(|(candidate, _)| candidate == path) {
+            Some((_, writable)) => *writable |= false,
+            None => paths.push((path.clone(), false)),
+        }
+    }
+    for path in &grant.fs_write {
+        match paths.iter_mut().find(|(candidate, _)| candidate == path) {
+            Some((_, writable)) => *writable = true,
+            None => paths.push((path.clone(), true)),
+        }
+    }
+    let mut caps = alloc::vec::Vec::new();
+    for (path, writable) in paths {
+        if let Some(handle) = open_grant_cap(root, &path, writable) {
+            let mut rights = RIGHT_READ | centaur_abi::RIGHT_DUP | centaur_abi::RIGHT_TRANSFER;
+            if writable {
+                rights |= RIGHT_WRITE;
+            }
+            caps.push(CapTransfer { handle, rights });
+        }
+    }
+    caps
+}
+
 /// Run the R4 FPU, SMP, and process-limit test programs selected by markers.
 fn r4_once(root: u64) {
     for (marker, program, args) in [
@@ -778,17 +837,97 @@ fn r4_once(root: u64) {
         if !exists(root, marker) {
             continue;
         }
-        let caps = [CapTransfer {
+        let spawn_cap = acquire_spawn_cap(root, "bin/r4spin").unwrap_or(0);
+        let mut caps = alloc::vec![CapTransfer {
             handle: root,
             rights: centaur_abi::RIGHT_READ | centaur_abi::RIGHT_DUP,
         }];
-        let env = [("CENTAUR_ROOT", "0")];
+        let mut env = alloc::vec![("CENTAUR_ROOT", "0")];
+        let spawn_env = String::from("1");
+        if spawn_cap != 0 {
+            caps.push(CapTransfer {
+                handle: spawn_cap,
+                rights: centaur_abi::RIGHT_READ | centaur_abi::RIGHT_DUP,
+            });
+            env.push(("CENTAUR_SPAWN", spawn_env.as_str()));
+        }
         match proc::spawn(root, program, args, &env, &caps) {
             Ok(child) => {
                 let status = child.wait().unwrap_or(-1);
                 println!("QTEST: r4 init {marker} status={status}");
             }
             Err(error) => println!("QTEST: r4 init {marker} failed: {error}"),
+        }
+    }
+}
+
+/// Run the R5 subtree, revocation, spawn-scope, and net-scope checks.
+fn r5_once(root: u64) {
+    if !exists(root, "etc/r5") {
+        return;
+    }
+    let spawn_cap = acquire_spawn_cap(root, "bin/echo").unwrap_or(0);
+    let net = sys::net_acquire_scoped(b"10.0.2.2:80", b"");
+    let net_cap = if net >= 0 { net as u64 } else { 0 };
+    let etc = open_grant_cap(root, "etc", true).unwrap_or(0);
+
+    for mode in ["caps", "revoke", "spawn", "net"] {
+        let (root_handle, extras): (u64, alloc::vec::Vec<(u64, u64)>) = match mode {
+            "caps" | "revoke" => (etc, alloc::vec::Vec::new()),
+            "spawn" => (
+                root,
+                if spawn_cap != 0 {
+                    alloc::vec![(spawn_cap, RIGHT_READ | centaur_abi::RIGHT_DUP)]
+                } else {
+                    alloc::vec::Vec::new()
+                },
+            ),
+            "net" => (
+                root,
+                if net_cap != 0 {
+                    alloc::vec![(
+                        net_cap,
+                        RIGHT_READ
+                            | centaur_abi::RIGHT_CONNECT
+                            | centaur_abi::RIGHT_ACCEPT
+                            | centaur_abi::RIGHT_BIND
+                            | centaur_abi::RIGHT_LISTEN
+                            | centaur_abi::RIGHT_SEND
+                            | centaur_abi::RIGHT_RECV,
+                    )]
+                } else {
+                    alloc::vec::Vec::new()
+                },
+            ),
+            _ => (root, alloc::vec::Vec::new()),
+        };
+        if root_handle == 0 && mode == "caps" {
+            println!("QTEST: r5 FAILED caps scope");
+            continue;
+        }
+        let mut caps = alloc::vec![CapTransfer {
+            handle: root_handle,
+            rights: RIGHT_READ | RIGHT_WRITE | centaur_abi::RIGHT_DUP | centaur_abi::RIGHT_TRANSFER,
+        }];
+        for (handle, rights) in extras {
+            caps.push(CapTransfer { handle, rights });
+        }
+        let root_env = String::from("0");
+        let spawn_env = String::from("1");
+        let net_env = String::from(if mode == "net" { "1" } else { "1" });
+        let mut env = alloc::vec![("CENTAUR_ROOT", root_env.as_str())];
+        if mode == "spawn" && spawn_cap != 0 {
+            env.push(("CENTAUR_SPAWN", spawn_env.as_str()));
+        }
+        if mode == "net" && net_cap != 0 {
+            env.push(("CENTAUR_NET", net_env.as_str()));
+        }
+        match proc::spawn(root, "bin/r5test", &["r5test", mode], &env, &caps) {
+            Ok(child) => {
+                let status = child.wait().unwrap_or(-1);
+                println!("QTEST: r5 init {mode} status={status}");
+            }
+            Err(error) => println!("QTEST: r5 init {mode} failed: {error}"),
         }
     }
 }
@@ -842,18 +981,70 @@ fn policy_once(root: u64) {
                 if !spawn_allowed {
                     continue;
                 }
-                let rights = centaur_abi::RIGHT_READ
-                    | if grant.fs_write.is_empty() {
-                        0
+                let mut caps = grant_transfers(root, &grant);
+                let mut spawn_env = String::new();
+                let mut net_env = String::new();
+                if grant.spawn {
+                    let programs = if grant.spawn_programs.is_empty() {
+                        String::from("bin/")
                     } else {
-                        centaur_abi::RIGHT_WRITE
+                        grant.spawn_programs.join("\n")
                     };
-                let caps = [CapTransfer {
-                    handle: root,
-                    rights,
-                }];
+                    if let Some(handle) = acquire_spawn_cap(root, &programs) {
+                        spawn_env = format!("{}", caps.len());
+                        caps.push(CapTransfer {
+                            handle,
+                            rights: RIGHT_READ | centaur_abi::RIGHT_DUP,
+                        });
+                    }
+                }
+                if grant.net {
+                    let remote = grant
+                        .net_remote
+                        .iter()
+                        .map(|rule| {
+                            let bytes = rule.cidr.network.bytes();
+                            format!(
+                                "{}.{}.{}.{}/{}:{}",
+                                bytes[0], bytes[1], bytes[2], bytes[3], rule.cidr.prefix, rule.port
+                            )
+                        })
+                        .collect::<alloc::vec::Vec<_>>()
+                        .join("\n");
+                    let listen = grant
+                        .net_listen
+                        .iter()
+                        .map(|port| format!("{port}"))
+                        .collect::<alloc::vec::Vec<_>>()
+                        .join(",");
+                    let handle = sys::net_acquire_scoped(remote.as_bytes(), listen.as_bytes());
+                    if handle >= 0 {
+                        net_env = format!("{}", caps.len());
+                        let net_cap = handle as u64;
+                        caps.push(CapTransfer {
+                            handle: net_cap,
+                            rights: centaur_abi::RIGHT_READ
+                                | centaur_abi::RIGHT_CONNECT
+                                | centaur_abi::RIGHT_ACCEPT
+                                | centaur_abi::RIGHT_BIND
+                                | centaur_abi::RIGHT_LISTEN
+                                | centaur_abi::RIGHT_SEND
+                                | centaur_abi::RIGHT_RECV,
+                        });
+                    }
+                }
+                if caps.is_empty() {
+                    println!("QTEST: policy FAILED no caps app={name}");
+                    continue;
+                }
                 let root_env = String::from("0");
-                let env = [("CENTAUR_ROOT", root_env.as_str())];
+                let mut env = alloc::vec![("CENTAUR_ROOT", root_env.as_str())];
+                if !spawn_env.is_empty() {
+                    env.push(("CENTAUR_SPAWN", spawn_env.as_str()));
+                }
+                if !net_env.is_empty() {
+                    env.push(("CENTAUR_NET", net_env.as_str()));
+                }
                 match proc::spawn(
                     root,
                     "bin/captest",
@@ -1078,13 +1269,24 @@ fn run_utility_script(root: u64, log: u64) {
     if !exists(root, "etc/utiltest.script") {
         return;
     }
+    let spawn_cap = acquire_spawn_cap(root, "bin/").unwrap_or(0);
+    let mut caps = alloc::vec::Vec::new();
+    let spawn_env = String::from("2");
+    let mut env = alloc::vec::Vec::new();
+    if spawn_cap != 0 {
+        caps.push(CapTransfer {
+            handle: spawn_cap,
+            rights: RIGHT_READ | centaur_abi::RIGHT_DUP,
+        });
+        env.push(("CENTAUR_SPAWN", spawn_env.as_str()));
+    }
     match spawn_service(
         root,
         log,
         "bin/shell",
         &["shell", "--script", "etc/utiltest.script"],
-        &[],
-        &[],
+        &caps,
+        &env,
     ) {
         Some(child) => {
             let status = child.wait().unwrap_or(-1);
@@ -1202,7 +1404,7 @@ fn start_shell(root: u64, log: u64) {
     let input_env = String::from("2");
     let done_env = String::from("3");
     let name_env = String::from("shell");
-    let caps = [
+    let mut caps = alloc::vec![
         CapTransfer {
             handle: input,
             rights: centaur_abi::RIGHT_READ | centaur_abi::RIGHT_WAIT,
@@ -1215,11 +1417,22 @@ fn start_shell(root: u64, log: u64) {
                 | centaur_abi::RIGHT_WAIT,
         },
     ];
-    let env = [
+    let mut spawn_env = String::new();
+    if let Some(spawn_cap) = acquire_spawn_cap(root, "bin/") {
+        spawn_env = String::from("4");
+        caps.push(CapTransfer {
+            handle: spawn_cap,
+            rights: RIGHT_READ | centaur_abi::RIGHT_DUP,
+        });
+    }
+    let mut env = alloc::vec![
         ("CENTAUR_INPUT", input_env.as_str()),
         ("CENTAUR_DONE", done_env.as_str()),
         ("CENTAUR_NAME", name_env.as_str()),
     ];
+    if !spawn_env.is_empty() {
+        env.push(("CENTAUR_SPAWN", spawn_env.as_str()));
+    }
     match spawn_service(root, log, "bin/shell", &["shell"], &caps, &env) {
         Some(child) => {
             // Tolerate a spurious early wake: the shell may still be waiting

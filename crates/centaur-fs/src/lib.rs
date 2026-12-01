@@ -891,10 +891,62 @@ impl<D: BlockDevice> FileSystem<D> {
         validate_name(to)?;
         let from_parent = parent_inode(&self.entries, parent)?;
         let to_parent = parent_inode(&self.entries, to_parent)?;
+        let source = dir_bucket(&self.entries, from_parent)
+            .iter()
+            .find(|entry| entry.name == from)
+            .cloned()
+            .ok_or(FsError::NotFound)?;
+        if source.kind == FileType::Directory && dir_reaches(&self.entries, source.inode, to_parent)
+        {
+            return Err(FsError::InvalidArgument);
+        }
         let entry = self
             .remove_dir_entry(from_parent, from)?
             .ok_or(FsError::NotFound)?;
         self.insert_dir_entry(to_parent, to, entry.inode, entry.kind)?;
+        Ok(())
+    }
+
+    /// Create a hard link `to` in `to_parent` for the file named `from` in
+    /// `parent`.
+    pub fn link(
+        &mut self,
+        parent: u64,
+        from: &str,
+        to_parent: u64,
+        to: &str,
+    ) -> Result<(), FsError> {
+        self.ensure_loaded()?;
+        self.run_op(|fs| fs.link_inner(parent, from, to_parent, to))
+    }
+
+    fn link_inner(
+        &mut self,
+        parent: u64,
+        from: &str,
+        to_parent: u64,
+        to: &str,
+    ) -> Result<(), FsError> {
+        validate_name(to)?;
+        let from_parent = parent_inode(&self.entries, parent)?;
+        let to_parent = parent_inode(&self.entries, to_parent)?;
+        let entry = dir_bucket(&self.entries, from_parent)
+            .iter()
+            .find(|entry| entry.name == from)
+            .cloned()
+            .ok_or(FsError::NotFound)?;
+        if entry.kind == FileType::Directory {
+            return Err(FsError::IsDirectory);
+        }
+        self.insert_dir_entry(to_parent, to, entry.inode, entry.kind)?;
+        if let Err(error) = self.update_inode(entry.inode, |inode| {
+            inode.links = inode.links.saturating_add(1);
+        }) {
+            // Roll the directory entry back so a failed inode update cannot
+            // leave a link without its reference count.
+            let _ = self.remove_dir_entry(to_parent, to);
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1958,6 +2010,28 @@ fn dir_bucket(entries: &BTreeMap<Key, Vec<u8>>, ino: u64) -> Vec<DirEntry> {
     }
     result.sort_by(|a, b| a.name.cmp(&b.name));
     result
+}
+
+/// Whether `candidate` is `root` or inside its directory subtree.
+fn dir_reaches(entries: &BTreeMap<Key, Vec<u8>>, root: u64, candidate: u64) -> bool {
+    let mut stack = Vec::new();
+    stack.push(root);
+    let mut visited = 0usize;
+    while let Some(ino) = stack.pop() {
+        if ino == candidate {
+            return true;
+        }
+        visited += 1;
+        if visited > 4096 {
+            return false;
+        }
+        for entry in dir_bucket(entries, ino) {
+            if entry.kind == FileType::Directory {
+                stack.push(entry.inode);
+            }
+        }
+    }
+    false
 }
 
 fn decode_dir_bucket(value: &[u8]) -> Result<Vec<DirEntry>, FsError> {

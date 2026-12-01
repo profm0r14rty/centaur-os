@@ -577,6 +577,79 @@ pub unsafe fn drop_handle_locked(process: *mut Process, handle: Handle) -> bool 
     process_ref.handles.drop(handle)
 }
 
+/// Resolve a handle together with its delegation token.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn resolve_handle_with_token(
+    process: *mut Process,
+    handle: Handle,
+) -> Result<(KernelObject, Rights, centaur_cap::CapToken), Error> {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &*process };
+    let _guard = process_ref.handles_lock.lock();
+    let object = process_ref.handles.get(handle).ok_or(Error::Ebadf)?.clone();
+    let rights = process_ref.handles.rights(handle).ok_or(Error::Ebadf)?;
+    let token = process_ref.handles.token(handle).ok_or(Error::Ebadf)?;
+    Ok((object, rights, token))
+}
+
+/// Revoke a handle and its delegation subtree.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn revoke_handle(process: *mut Process, handle: Handle) -> Result<(), Error> {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &mut *process };
+    let _guard = process_ref.handles_lock.lock();
+    process_ref.handles.revoke(handle).map_err(|_| Error::Ebadf)
+}
+
+/// Detach a handle for a transfer, keeping its delegation token.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn detach_handle(
+    process: *mut Process,
+    handle: Handle,
+    required: Rights,
+    mask: Rights,
+) -> Result<(KernelObject, Rights, centaur_cap::CapToken), Error> {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &mut *process };
+    let _guard = process_ref.handles_lock.lock();
+    process_ref
+        .handles
+        .detach_checked(handle, required, mask)
+        .map_err(|error| match error {
+            centaur_cap::CapError::BadHandle => Error::Ebadf,
+            centaur_cap::CapError::MissingRight => Error::Eperm,
+        })
+}
+
+/// Insert a capability delegated from `parent`.
+///
+/// # Safety
+///
+/// `process` must be a live process.
+pub unsafe fn insert_child_handle(
+    process: *mut Process,
+    object: KernelObject,
+    rights: Rights,
+    parent: &centaur_cap::CapToken,
+) -> Result<Handle, Error> {
+    // SAFETY: forwarded from the caller.
+    let process_ref = unsafe { &mut *process };
+    let _guard = process_ref.handles_lock.lock();
+    if process_ref.handles.len() >= limits::MAX_HANDLES_PER_PROCESS {
+        return Err(Error::Enomem);
+    }
+    Ok(process_ref.handles.insert_child(object, rights, parent))
+}
+
 /// Number of live handles.
 ///
 /// # Safety
@@ -704,6 +777,30 @@ pub fn proc_spawn(
     let args = split_nul(&args_bytes);
     let env = split_nul(&env_bytes);
 
+    // Every non-PID-1 spawn needs a Spawn capability. PID 1 is the launcher
+    // and bypasses the check so it can start the first services.
+    // SAFETY: `parent` is the live caller.
+    if unsafe { (*parent).pid } != 1 {
+        if info.spawn_cap == 0 {
+            return Err(Error::Eperm);
+        }
+        let object = resolve_handle(parent, info.spawn_cap, Rights::READ)?;
+        let KernelObject::Spawn(cap) = object else {
+            return Err(Error::Eperm);
+        };
+        let program = if info.program_len != 0 {
+            copy_spawn_text(info.program, info.program_len)?
+        } else {
+            args.first()
+                .and_then(|arg| core::str::from_utf8(arg).ok())
+                .unwrap_or("")
+                .into()
+        };
+        if !cap.allows(&program) {
+            return Err(Error::Eperm);
+        }
+    }
+
     let name = args
         .first()
         .and_then(|arg| core::str::from_utf8(arg).ok())
@@ -715,6 +812,21 @@ pub fn proc_spawn(
         crate::mm::usercopy::copy_to_user(info.out_handle, &raw).map_err(|_| Error::Efault)?;
     }
     Ok(pid)
+}
+
+/// Copy the program path used for a spawn-capability check.
+fn copy_spawn_text(pointer: u64, length: u64) -> Result<String, Error> {
+    let length = usize::try_from(length).map_err(|_| Error::Einval)?;
+    if length == 0 || length > centaur_vfs::PATH_MAX {
+        return Err(Error::Einval);
+    }
+    let mut bytes = alloc::vec![0u8; length];
+    crate::mm::usercopy::copy_from_user(&mut bytes, pointer).map_err(|_| Error::Efault)?;
+    let text = core::str::from_utf8(&bytes).map_err(|_| Error::Einval)?;
+    if text.as_bytes().contains(&0) {
+        return Err(Error::Einval);
+    }
+    Ok(String::from(text))
 }
 
 /// Copy a NUL-separated user string vector of at most [`centaur_abi::SPAWN_MAX_BYTES`].
@@ -789,14 +901,18 @@ fn create_child(
             let handle = Handle::from_raw(transfer.handle);
             let mask = Rights::from_bits_retain(transfer.rights as u32);
             // SAFETY: `parent` is live; the helper locks its table.
-            let (object, rights) = unsafe { resolve_handle_locked(parent, handle) }?;
+            let (object, rights, token) = unsafe { resolve_handle_with_token(parent, handle) }?;
             let attenuated = rights & mask;
-            // SAFETY: `child_ptr` is the process being constructed.
+            // SAFETY: `child_ptr` is the process being constructed. The child
+            // token is delegated from the parent's token, so revoking the
+            // parent invalidates the child's copy too.
             unsafe {
                 if (*child_ptr).handles.len() >= limits::MAX_HANDLES_PER_PROCESS {
                     return Err(Error::Enomem);
                 }
-                (*child_ptr).handles.insert(object, attenuated)
+                (*child_ptr)
+                    .handles
+                    .insert_child(object, attenuated, &token)
             };
         }
     }

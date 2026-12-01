@@ -17,6 +17,7 @@ use centaur_abi::{
 };
 use centaur_cap::{Handle, Rights};
 use centaur_log::{info, warn};
+use centaur_net::policy::NetRule;
 use centaur_net::tcp::{self, Config, Endpoint, Socket, State};
 use centaur_net::Ipv4Addr;
 
@@ -36,23 +37,59 @@ const WAIT_SLICE_MS: u64 = 5;
 /// Connect timeout.
 const CONNECT_TIMEOUT_MS: u64 = 5_000;
 
-/// A `Net` capability. It has no state; the rights on the handle are the
-/// authority.
-pub struct NetCap;
+/// A `Net` capability: the right to create sockets plus an optional scope.
+///
+/// `any` is the legacy/PID-1 scope: no remote or listen restriction. A scoped
+/// capability carries an explicit remote allowlist and listen-port allowlist;
+/// every socket created from it inherits the scope, so attenuation cannot be
+/// undone by accepting a connection.
+pub struct NetCap {
+    remote: Vec<NetRule>,
+    listen: Vec<u16>,
+    any: bool,
+}
+
+impl NetCap {
+    /// Create a network capability with the given scope.
+    pub fn new(remote: Vec<NetRule>, listen: Vec<u16>, any: bool) -> Self {
+        Self {
+            remote,
+            listen,
+            any,
+        }
+    }
+
+    /// Whether a connection to `address:port` is allowed.
+    pub fn allows_connect(&self, address: Ipv4Addr, port: u16) -> bool {
+        self.any || self.remote.iter().any(|rule| rule.allows(address, port))
+    }
+
+    /// Whether binding or listening on `port` is allowed.
+    pub fn allows_listen(&self, port: u16) -> bool {
+        self.any || self.listen.contains(&port)
+    }
+
+    /// Whether an ICMP echo to `address` is allowed by any remote rule.
+    pub fn allows_ping(&self, address: Ipv4Addr) -> bool {
+        self.any || self.remote.iter().any(|rule| rule.cidr.contains(address))
+    }
+}
 
 /// One socket capability.
 pub struct SocketEntry {
     core: Mutex<Socket>,
     waiters: WaitQueue,
     progress: AtomicU64,
+    scope: Arc<NetCap>,
 }
 
 impl SocketEntry {
-    fn new(core: Socket) -> Arc<Self> {
+    fn new(core: Socket, scope: Arc<NetCap>) -> Arc<Self> {
         Arc::new(Self {
             core: Mutex::new(core),
             waiters: WaitQueue::new(),
             progress: AtomicU64::new(0),
+            scope,
         })
     }
 
@@ -132,15 +169,15 @@ fn random_iss() -> tcp::seq::Seq {
     tcp::seq::Seq(u32::from_le_bytes(bytes))
 }
 
-/// Create an unbound TCP socket.
-pub fn create() -> Option<Arc<SocketEntry>> {
+/// Create an unbound TCP socket scoped by `net`.
+pub fn create(net: Arc<NetCap>) -> Option<Arc<SocketEntry>> {
     let port = allocate_port()?;
     let socket = Socket::new_passive(
         SocketEntry::config(),
         Endpoint::new(local_ip(), port),
         random_iss(),
     );
-    let entry = SocketEntry::new(socket);
+    let entry = SocketEntry::new(socket, net);
     if !insert(Arc::clone(&entry)) {
         return None;
     }
@@ -242,6 +279,9 @@ pub fn handle_tcp(packet: &centaur_net::ipv4::Packet<'_>) {
 
 /// Make a socket a TCP client connected to `remote`.
 pub fn connect(entry: &Arc<SocketEntry>, remote: Endpoint) -> Result<(), Error> {
+    if !entry.scope.allows_connect(remote.address, remote.port) {
+        return Err(Error::Eperm);
+    }
     let local = Endpoint::new(local_ip(), entry.port());
     let socket = Socket::new_active(
         SocketEntry::config(),
@@ -271,6 +311,9 @@ pub fn connect(entry: &Arc<SocketEntry>, remote: Endpoint) -> Result<(), Error> 
 /// Bind to `port` (zero keeps the allocated ephemeral port).
 pub fn bind(entry: &Arc<SocketEntry>, port: u16) -> Result<u16, Error> {
     let port = if port == 0 { entry.port() } else { port };
+    if !entry.scope.allows_listen(port) {
+        return Err(Error::Eperm);
+    }
     let table = snapshot();
     if table
         .iter()
@@ -323,7 +366,7 @@ pub fn accept(entry: &Arc<SocketEntry>) -> Result<Arc<SocketEntry>, Error> {
                         random_iss(),
                     ),
                 );
-                let child = SocketEntry::new(connected);
+                let child = SocketEntry::new(connected, Arc::clone(&entry.scope));
                 // Insert while the listener lock is held so the service thread
                 // cannot route the host's first data segment to the fresh
                 // passive socket and answer it with RST.
@@ -467,7 +510,7 @@ pub fn resolve_socket(
 }
 
 /// Resolve a handle to a net capability and check one right.
-pub fn resolve_net(process: *mut Process, raw: u64, right: u64) -> Result<(), Error> {
+pub fn resolve_net(process: *mut Process, raw: u64, right: u64) -> Result<Arc<NetCap>, Error> {
     if process.is_null() {
         return Err(Error::Eperm);
     }
@@ -479,7 +522,7 @@ pub fn resolve_net(process: *mut Process, raw: u64, right: u64) -> Result<(), Er
         return Err(Error::Eperm);
     }
     match object {
-        KernelObject::Net(_) => Ok(()),
+        KernelObject::Net(net) => Ok(net),
         _ => Err(Error::Ebadf),
     }
 }

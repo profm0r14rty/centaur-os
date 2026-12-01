@@ -40,6 +40,9 @@ they change; a later ADR supersedes an earlier one.
 | 0032 | [CentaurFS v2: incremental COW, transaction groups, generation reclamation](./../adr/0032-centaurfs-v2-incremental.md) | accepted |
 | 0033 | [Eager XSAVE/FXSAVE context switching with lazy allocation](./../adr/0033-eager-xsave.md) | accepted |
 | 0034 | [Per-address-space CPU masks for targeted TLB shootdown](./../adr/0034-address-space-cpu-mask.md) | accepted |
+| 0035 | [Subtree directory capabilities, rename, and link](./../adr/0035-subtree-directory-capabilities.md) | accepted |
+| 0036 | [Manifest v2 grants with scoped network and spawn capabilities](./../adr/0036-scoped-net-and-spawn-grants.md) | accepted |
+| 0037 | [Revocable capability delegation trees](./../adr/0037-revocable-capability-trees.md) | accepted |
 
 ## Adding an ADR
 
