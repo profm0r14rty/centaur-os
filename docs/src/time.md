@@ -16,7 +16,7 @@ only the static tables it needs:
 | MADT (`APIC`) | local APIC address/id, I/O APIC, interrupt source overrides, NMI |
 | HPET | HPET register base |
 | MCFG | PCIe ECAM regions (recorded) |
-| FADT (`FACP`) | PM timer port, flags, reset register |
+| FADT (`FACP`) | PM timer port, flags, reset register, DSDT address |
 
 There is **no AML interpreter**. `_CRS`, `_PRT`, `_OSI`, and every other AML
 method are ignored. Devices whose resources are only described in AML will need
@@ -44,8 +44,12 @@ The TSC frequency comes from:
 2. a 10 ms calibration window against the HPET (or PIT);
 3. `CPUID.0x16` base frequency as a last resort.
 
-`CPUID.0x80000007:EDX[8]` is logged as the invariant-TSC flag. The kernel does
-not assume invariant TSC; it logs the bit and uses the measured frequency.
+`CPUID.0x80000007:EDX[8]` says the TSC is invariant. When it is set, a CPUID
+frequency is trusted directly: an invariant TSC cannot have been skewed by
+frequency scaling or by a vCPU being descheduled. Without it, `CPUID.0x15` is
+only accepted when the calibration window agrees within a factor of four; a
+disagreeing value is logged and the measured frequency wins. The selection is
+`centaur_cpu::select_tsc_frequency`, a pure function with host tests.
 
 ### HPET
 
@@ -56,8 +60,10 @@ comes from the general-capabilities register in femtoseconds, so nanoseconds are
 ns = ticks * period_fs / 1_000_000
 ```
 
-The HPET is a reference only. It is not the system clock, and no HPET interrupt
-is routed.
+The period must be architectural (1..=100,000,000 fs). A disabled or unmapped
+HPET often reads back all ones; that period is rejected and the PIT is used
+instead. The HPET is a reference only. It is not the system clock, and no HPET
+interrupt is routed; `-machine q35,hpet=off` boots through the PIT path.
 
 ### PIT fallback
 
@@ -74,9 +80,13 @@ After the calibration window the current count gives the timer frequency:
 lapic_hz = (initial_count - current_count) / elapsed_time
 ```
 
-The timer is then switched to periodic mode with a reload of
-`lapic_hz / tick_hz`. The default tick rate is 1000 Hz; `timer::set_tick_hz`
-recomputes the reload and restarts the timer.
+If `CPUID.1:ECX[24]` advertises TSC-deadline mode, the boot CPU uses it instead:
+the LVT entry is set to TSC-deadline (`bits 18:17 == 10b`) and each tick arms
+`IA32_TSC_DEADLINE` with `rdtsc() + tsc_hz / tick_hz`. The handler re-arms the
+deadline after EOI. Application processors stay on the self-rearming periodic
+LAPIC timer. Without TSC-deadline the boot CPU falls back to periodic mode with
+a reload of `lapic_hz / tick_hz`. The default tick rate is 1000 Hz;
+`timer::set_tick_hz` selects the mode and reprograms the hardware.
 
 Every tick enters vector `0x40`, increments an atomic counter, and sends EOI to
 the local APIC. The tick handler does not log, so a busy system does not flood

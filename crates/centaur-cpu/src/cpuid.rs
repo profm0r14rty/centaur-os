@@ -121,6 +121,8 @@ pub struct CpuFeatures {
     pub monitor_mwait: bool,
     /// `CPUID.1:ECX[21]` — x2APIC is available.
     pub x2apic: bool,
+    /// `CPUID.1:ECX[24]` — the local APIC supports TSC-deadline mode.
+    pub tsc_deadline: bool,
     /// `CPUID.1:ECX[26]` — XSAVE is available.
     pub xsave: bool,
     /// `CPUID.1:ECX[27]` — the OS has enabled XSAVE (CR4.OSXSAVE).
@@ -151,6 +153,7 @@ impl CpuFeatures {
         Self {
             monitor_mwait: false,
             x2apic: false,
+            tsc_deadline: false,
             xsave: false,
             osxsave: false,
             avx: false,
@@ -175,6 +178,7 @@ impl CpuFeatures {
         Self {
             monitor_mwait: leaf1.ecx_bit(3),
             x2apic: leaf1.ecx_bit(21),
+            tsc_deadline: leaf1.ecx_bit(24),
             xsave: leaf1.ecx_bit(26),
             osxsave: leaf1.ecx_bit(27),
             avx: leaf1.ecx_bit(28),
@@ -214,6 +218,7 @@ impl CpuFeatures {
         item!("umip", self.umip);
         item!("nx", self.nx);
         item!("invtsc", self.invariant_tsc);
+        item!("tsc-deadline", self.tsc_deadline);
         item!("gbpages", self.gb_pages);
         if first {
             out.write_str("none")?;
@@ -276,6 +281,72 @@ pub const fn tsc_hz_from_leaf16(leaf: CpuidResult) -> Option<u64> {
     Some(leaf.eax as u64 * 1_000_000)
 }
 
+/// A selected TSC frequency and whether CPUID disagreed with the measurement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TscSelection {
+    /// The frequency the kernel should use.
+    pub frequency: TscFrequency,
+    /// `true` when a non-invariant CPU reported a CPUID frequency that the
+    /// calibration window contradicted and the measurement won.
+    pub disputed: bool,
+}
+
+/// Choose the TSC frequency from CPUID and/or a calibration measurement.
+///
+/// An invariant TSC (`CPUID.0x80000007:EDX[8]`) runs at a constant rate, so a
+/// CPUID-derived frequency is trusted directly: it cannot have been skewed by
+/// frequency scaling or a descheduled vCPU. Without that guarantee the CPUID
+/// value is cross-checked against `measured_hz` within a factor of four, which
+/// catches hypervisors that report a nominal crystal value unrelated to the
+/// emulated TSC.
+pub fn select_tsc_frequency(
+    leaf15: CpuidResult,
+    leaf16: CpuidResult,
+    measured_hz: Option<u64>,
+    invariant: bool,
+) -> Option<TscSelection> {
+    let leaf15_hz = match tsc_hz_from_leaf15(leaf15) {
+        Some(hz) if hz > 0 => Some(hz),
+        _ => None,
+    };
+    let leaf16_hz = tsc_hz_from_leaf16(leaf16);
+
+    if invariant {
+        if let Some(hz) = leaf15_hz {
+            return Some(selection(hz, TscSource::Cpuid15, false));
+        }
+        if let Some(hz) = leaf16_hz {
+            return Some(selection(hz, TscSource::Cpuid16, false));
+        }
+    }
+
+    if let Some(hz) = leaf15_hz {
+        match measured_hz {
+            Some(measured)
+                if hz.saturating_mul(4) >= measured && measured.saturating_mul(4) >= hz =>
+            {
+                return Some(selection(hz, TscSource::Cpuid15, false));
+            }
+            Some(measured) => {
+                return Some(selection(measured, TscSource::Calibration, true));
+            }
+            None => return Some(selection(hz, TscSource::Cpuid15, false)),
+        }
+    }
+
+    if let Some(measured) = measured_hz {
+        return Some(selection(measured, TscSource::Calibration, false));
+    }
+    leaf16_hz.map(|hz| selection(hz, TscSource::Cpuid16, false))
+}
+
+const fn selection(hz: u64, source: TscSource, disputed: bool) -> TscSelection {
+    TscSelection {
+        frequency: TscFrequency { hz, source },
+        disputed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,12 +377,18 @@ mod tests {
 
     #[test]
     fn feature_bits_are_extracted_from_the_right_leaves() {
-        let leaf1 = leaf(0, 0, (1 << 21) | (1 << 26) | (1 << 28) | (1 << 30), 0);
+        let leaf1 = leaf(
+            0,
+            0,
+            (1 << 21) | (1 << 24) | (1 << 26) | (1 << 28) | (1 << 30),
+            0,
+        );
         let leaf7 = leaf(0, (1 << 7) | (1 << 18) | (1 << 20) | (1 << 3), 1 << 2, 0);
         let ext1 = leaf(0, 0, 0, 1 << 20);
         let ext7 = leaf(0, 0, 0, 1 << 8);
         let features = CpuFeatures::decode(leaf1, leaf7, ext1, ext7);
         assert!(features.x2apic);
+        assert!(features.tsc_deadline);
         assert!(features.xsave);
         assert!(!features.osxsave);
         assert!(features.avx);
@@ -373,6 +450,56 @@ mod tests {
         assert_eq!(
             tsc_hz_from_leaf16(leaf(2_400, 3_000, 100, 0)),
             Some(2_400_000_000)
+        );
+    }
+
+    #[test]
+    fn invariant_tsc_trusts_cpuid_over_a_disagreeing_measurement() {
+        let leaf15 = leaf(8, 400, 25_000_000, 0); // 1.25 GHz
+        let selected = select_tsc_frequency(leaf15, leaf(0, 0, 0, 0), Some(3_000_000_000), true)
+            .expect("CPUID 0x15 is usable");
+        assert_eq!(selected.frequency.hz, 1_250_000_000);
+        assert_eq!(selected.frequency.source, TscSource::Cpuid15);
+        assert!(!selected.disputed);
+    }
+
+    #[test]
+    fn invariant_tsc_falls_back_to_leaf16_then_measurement() {
+        let selected = select_tsc_frequency(leaf(0, 0, 0, 0), leaf(2_000, 0, 0, 0), Some(1), true)
+            .expect("leaf 0x16");
+        assert_eq!(selected.frequency.source, TscSource::Cpuid16);
+        assert_eq!(selected.frequency.hz, 2_000_000_000);
+
+        let selected = select_tsc_frequency(
+            leaf(0, 0, 0, 0),
+            leaf(0, 0, 0, 0),
+            Some(1_500_000_000),
+            true,
+        )
+        .expect("measurement");
+        assert_eq!(selected.frequency.source, TscSource::Calibration);
+    }
+
+    #[test]
+    fn non_invariant_cpuid_is_cross_checked() {
+        let leaf15 = leaf(8, 400, 25_000_000, 0); // 1.25 GHz
+        let agreeing = select_tsc_frequency(leaf15, leaf(0, 0, 0, 0), Some(1_300_000_000), false)
+            .expect("agrees");
+        assert_eq!(agreeing.frequency.source, TscSource::Cpuid15);
+        assert!(!agreeing.disputed);
+
+        let disputed = select_tsc_frequency(leaf15, leaf(0, 0, 0, 0), Some(8_000_000_000), false)
+            .expect("measurement wins");
+        assert_eq!(disputed.frequency.source, TscSource::Calibration);
+        assert_eq!(disputed.frequency.hz, 8_000_000_000);
+        assert!(disputed.disputed);
+    }
+
+    #[test]
+    fn selection_without_any_source_is_none() {
+        assert_eq!(
+            select_tsc_frequency(leaf(0, 0, 0, 0), leaf(0, 0, 0, 0), None, true),
+            None
         );
     }
 }

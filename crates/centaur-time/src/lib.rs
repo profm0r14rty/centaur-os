@@ -55,6 +55,16 @@ pub fn ns_from_hpet_ticks(ticks: u64, period_fs: u32) -> u64 {
     }
 }
 
+/// Whether an HPET general-capabilities period is architecturally plausible.
+///
+/// ACPI defines the period as 1..=100_000_000 femtoseconds. A disabled or
+/// unmapped HPET often reads back all ones, which lands outside that range;
+/// treating it as usable would produce a nonsense time base, so the caller
+/// falls back to the PIT instead.
+pub const fn hpet_period_is_sane(period_fs: u32) -> bool {
+    period_fs >= 1 && period_fs <= 100_000_000
+}
+
 /// Convert nanoseconds into HPET main-counter ticks.
 pub fn hpet_ticks_from_ns(ns: u64, period_fs: u32) -> u64 {
     if period_fs == 0 {
@@ -235,5 +245,15 @@ mod tests {
         let end = clock.update(100_000_000);
         assert_eq!(end - start, 100_000_000);
         assert_eq!(ns_to_ms(end), 100);
+    }
+
+    #[test]
+    fn hpet_period_must_be_architectural() {
+        assert!(!hpet_period_is_sane(0));
+        assert!(hpet_period_is_sane(1));
+        assert!(hpet_period_is_sane(10_000_000));
+        assert!(hpet_period_is_sane(100_000_000));
+        assert!(!hpet_period_is_sane(100_000_001));
+        assert!(!hpet_period_is_sane(u32::MAX));
     }
 }

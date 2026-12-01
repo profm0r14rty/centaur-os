@@ -11,12 +11,13 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use centaur_cpu::{tsc_hz_from_leaf15, tsc_hz_from_leaf16, TscFrequency, TscSource};
+use centaur_cpu::{select_tsc_frequency, TscFrequency};
 use centaur_lock::IrqSpinLock;
 use centaur_log::{info, warn};
 use centaur_mm::PAGE_SIZE;
 use centaur_time::{
-    hz_from_calibration, ns_from_hpet_ticks, ns_from_ticks, reload_for_rate, NS_PER_SEC,
+    hpet_period_is_sane, hz_from_calibration, ns_from_hpet_ticks, ns_from_ticks, reload_for_rate,
+    NS_PER_SEC,
 };
 
 use crate::acpi::AcpiInfo;
@@ -49,6 +50,9 @@ const HPET_MAIN_COUNTER: u64 = 0xF0;
 /// HPET general-config enable bit.
 const HPET_ENABLE: u64 = 1;
 
+/// MSR that arms the per-CPU TSC-deadline timer.
+const IA32_TSC_DEADLINE: u32 = 0x6E0;
+
 /// PIT input frequency.
 const PIT_HZ: u64 = 1_193_182;
 /// PIT channel 2 count for a 10 ms delay.
@@ -74,6 +78,10 @@ static HPET_MAPPING: IrqSpinLock<Option<IoMapping>> = IrqSpinLock::new(None);
 static HPET_PERIOD_FS: AtomicU32 = AtomicU32::new(0);
 /// Calibrated LAPIC timer frequency.
 static LAPIC_HZ: AtomicU64 = AtomicU64::new(0);
+/// Timer hardware selected for the boot CPU.
+static TIMER_MODE: AtomicBool = AtomicBool::new(false);
+/// TSC cycles between periodic ticks when [`TIMER_MODE`] is TSC-deadline.
+static TICK_TSC_CYCLES: AtomicU64 = AtomicU64::new(0);
 
 /// Bring up the HPET reference, the TSC clock, and the periodic LAPIC timer.
 ///
@@ -117,15 +125,38 @@ pub fn init(acpi: &AcpiInfo) -> bool {
         return false;
     }
 
+    let invariant = crate::features::features().invariant_tsc;
     info!(
         target: "time",
-        "TSC {} Hz ({}), invariant={}, LAPIC {} Hz, tick {} Hz, HPET {}",
+        "TSC {} Hz ({}), invariant={}, LAPIC {} Hz, tick {} Hz, HPET {}, mode {}",
         tsc.hz,
         tsc.source.as_str(),
-        crate::features::features().invariant_tsc,
+        invariant,
         lapic_hz,
         TICK_HZ.load(Ordering::Acquire),
         if hpet { "enabled" } else { "unavailable" },
+        if TIMER_MODE.load(Ordering::Acquire) {
+            "tsc-deadline"
+        } else {
+            "lapic-periodic"
+        },
+    );
+    crate::kprintln!("QTEST: hpet {}", if hpet { "present" } else { "absent" });
+    crate::kprintln!(
+        "QTEST: tsc {}",
+        if invariant {
+            "invariant"
+        } else {
+            "not invariant"
+        }
+    );
+    crate::kprintln!(
+        "QTEST: timer {}",
+        if TIMER_MODE.load(Ordering::Acquire) {
+            "deadline"
+        } else {
+            "periodic"
+        }
     );
     true
 }
@@ -137,13 +168,40 @@ pub fn set_tick_hz(hz: u32) -> bool {
     if hz == 0 {
         return false;
     }
+    if crate::features::features().tsc_deadline {
+        let tsc_hz = TSC_HZ.load(Ordering::Acquire);
+        if tsc_hz == 0 {
+            return false;
+        }
+        let cycles = tsc_hz / u64::from(hz);
+        if cycles == 0 {
+            return false;
+        }
+        TICK_HZ.store(hz, Ordering::Release);
+        TICK_TSC_CYCLES.store(cycles, Ordering::Release);
+        TIMER_MODE.store(true, Ordering::Release);
+        apic::timer_start_deadline();
+        arm_tsc_deadline();
+        return true;
+    }
+
     let lapic_hz = LAPIC_HZ.load(Ordering::Acquire);
     let Some(reload) = reload_for_rate(lapic_hz, u64::from(hz)) else {
         return false;
     };
     TICK_HZ.store(hz, Ordering::Release);
+    TIMER_MODE.store(false, Ordering::Release);
     apic::timer_start_periodic(reload);
     true
+}
+
+/// Arm the boot CPU's TSC-deadline timer for the next tick.
+fn arm_tsc_deadline() {
+    let cycles = TICK_TSC_CYCLES.load(Ordering::Acquire);
+    if cycles == 0 {
+        return;
+    }
+    cpu::wrmsr(IA32_TSC_DEADLINE, cpu::rdtsc().saturating_add(cycles));
 }
 
 /// The reload value an application processor should use for its own periodic
@@ -157,6 +215,12 @@ pub fn ap_reload() -> Option<u32> {
 /// Increment the tick counter. Called from the trap dispatcher on the BSP.
 pub fn on_tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
+    // The TSC-deadline timer fires once; re-arm it for the next tick. Only the
+    // boot CPU runs in this mode; application processors keep the periodic
+    // LAPIC timer, which rearms itself in hardware.
+    if TIMER_MODE.load(Ordering::Relaxed) && crate::percpu::cpu_index() == crate::percpu::BOOT_CPU {
+        arm_tsc_deadline();
+    }
     // Ring deadlines are decided here and finalised by a thread.
     crate::ring::on_tick();
 }
@@ -264,8 +328,13 @@ fn setup_hpet(acpi: &AcpiInfo) -> bool {
     let base = mapping.base();
     let capabilities = hpet_read64(base, HPET_GCAP);
     let period_fs = (capabilities >> 32) as u32;
-    if period_fs == 0 {
-        warn!(target: "time", "HPET reports a zero period");
+    if !hpet_period_is_sane(period_fs) {
+        warn!(
+            target: "time",
+            "HPET at {:#x} reports an implausible period {} fs; falling back to the PIT",
+            hpet.base_address.address,
+            period_fs
+        );
         return false;
     }
     let config = hpet_read64(base, HPET_GCONF);
@@ -366,48 +435,25 @@ fn wait_10ms_pit() -> u64 {
 
 /// Choose the TSC frequency from CPUID or the calibration window.
 ///
-/// A CPUID frequency is only trusted when it agrees with the direct
-/// measurement within a factor of four. Some hypervisors report a nominal
-/// crystal-clock-derived value that has nothing to do with the emulated TSC;
-/// using it would make `now_ns` advance far too quickly.
+/// An invariant TSC is trusted directly: CPUID's frequency cannot have been
+/// skewed by frequency scaling or a descheduled vCPU. Without it, a CPUID 0x15
+/// frequency is only accepted when the calibration window agrees within a
+/// factor of four.
 fn detect_tsc_frequency(calibration: Calibration) -> Option<TscFrequency> {
     let measured = hz_from_calibration(calibration.tsc_delta, calibration.elapsed_ns);
-    let leaf15 = cpu::cpuid(0x15, 0);
-    if let Some(hz) = tsc_hz_from_leaf15(leaf15) {
-        if hz > 0 {
-            match measured {
-                Some(measured)
-                    if hz.saturating_mul(4) >= measured && measured.saturating_mul(4) >= hz =>
-                {
-                    return Some(TscFrequency {
-                        hz,
-                        source: TscSource::Cpuid15,
-                    });
-                }
-                Some(measured) => warn!(
-                    target: "time",
-                    "CPUID 0x15 reports {} Hz but calibration measured {} Hz; using calibration",
-                    hz,
-                    measured
-                ),
-                None => {
-                    return Some(TscFrequency {
-                        hz,
-                        source: TscSource::Cpuid15,
-                    });
-                }
-            }
-        }
+    let invariant = crate::features::features().invariant_tsc;
+    let selected = select_tsc_frequency(
+        cpu::cpuid(0x15, 0),
+        cpu::cpuid(0x16, 0),
+        measured,
+        invariant,
+    )?;
+    if selected.disputed {
+        warn!(
+            target: "time",
+            "CPUID TSC frequency disagrees with the calibration; using {}",
+            selected.frequency.hz
+        );
     }
-    if let Some(hz) = measured {
-        return Some(TscFrequency {
-            hz,
-            source: TscSource::Calibration,
-        });
-    }
-    let leaf16 = cpu::cpuid(0x16, 0);
-    tsc_hz_from_leaf16(leaf16).map(|hz| TscFrequency {
-        hz,
-        source: TscSource::Cpuid16,
-    })
+    Some(selected.frequency)
 }

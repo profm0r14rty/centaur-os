@@ -2019,6 +2019,11 @@ const DEFAULT_CASES: &[&str] = &[
     "stack-overflow",
     "lockdep",
     "cpu-max",
+    "xapic",
+    "invtsc",
+    "no-invtsc",
+    "no-tsc-deadline",
+    "hpet-off",
     "pat",
     "input",
     "virtio-blk",
@@ -2055,6 +2060,11 @@ fn case_function(case: &str) -> Option<CaseFn> {
         "stack-overflow" => stack_overflow_case,
         "lockdep" => lockdep_case,
         "cpu-max" => cpu_max_case,
+        "xapic" => xapic_case,
+        "invtsc" => invtsc_case,
+        "no-invtsc" => no_invtsc_case,
+        "no-tsc-deadline" => no_tsc_deadline_case,
+        "hpet-off" => hpet_off_case,
         "pat" => pat_case,
         "input" => input_case,
         "virtio-blk" => virtio_blk_case,
@@ -2585,6 +2595,8 @@ fn normal_case() -> Result<(), String> {
             "QTEST: preempt ok",
             "QTEST: sync ok",
             "QTEST: pci ok devices=",
+            "QTEST: s5 a=",
+            "QTEST: ioapic count=1",
             "QTEST: rtc ok",
             "QTEST: input decode ok",
             "QTEST: process ok",
@@ -2708,6 +2720,77 @@ fn cpu_max_case() -> Result<(), String> {
         ],
         33,
         Some("max"),
+    )
+}
+
+/// The xAPIC fallback: hide x2APIC so the MMIO local-APIC path runs.
+fn xapic_case() -> Result<(), String> {
+    run_qtest_case_with_cpu(
+        "xapic",
+        &[],
+        &[
+            "QTEST: apic xapic",
+            "QTEST: pci ok devices=",
+            "QTEST: boot ok",
+        ],
+        33,
+        Some("qemu64,-x2apic"),
+    )
+}
+
+/// The invariant-TSC path: expose `invtsc` and require CPUID to be trusted.
+fn invtsc_case() -> Result<(), String> {
+    run_qtest_case_with_cpu(
+        "invtsc",
+        &[],
+        &[
+            "QTEST: tsc invariant",
+            "QTEST: timer deadline",
+            "QTEST: boot ok",
+        ],
+        33,
+        Some("max,invtsc=on"),
+    )
+}
+
+/// The non-invariant fallback: `invtsc` hidden, still using TSC-deadline.
+fn no_invtsc_case() -> Result<(), String> {
+    run_qtest_case_with_cpu(
+        "no-invtsc",
+        &[],
+        &[
+            "QTEST: tsc not invariant",
+            "QTEST: timer deadline",
+            "QTEST: boot ok",
+        ],
+        33,
+        Some("max,-invtsc"),
+    )
+}
+
+/// The periodic-LAPIC fallback: hide TSC-deadline from `-cpu max`.
+fn no_tsc_deadline_case() -> Result<(), String> {
+    run_qtest_case_with_cpu(
+        "no-tsc-deadline",
+        &[],
+        &["QTEST: timer periodic", "QTEST: boot ok"],
+        33,
+        Some("max,-tsc-deadline"),
+    )
+}
+
+/// The PIT calibration fallback: the q35 machine exposes no HPET.
+fn hpet_off_case() -> Result<(), String> {
+    run_qtest_full(
+        "hpet-off",
+        &[],
+        &["QTEST: hpet absent", "QTEST: boot ok"],
+        33,
+        None,
+        &["-machine".to_string(), "q35,hpet=off".to_string()],
+        true,
+        None,
+        60,
     )
 }
 

@@ -108,11 +108,20 @@ x2APIC MSRs when `CPUID.1:ECX[21]` is set and memory-mapped xAPIC otherwise.
 The spurious vector is `0xFF`, the task priority is zero, APIC errors use
 `0xFE`, and the timer vector is `0x40`.
 
-The I/O APIC redirection table is programmed through a per-device uncached
-mapping. Every entry starts masked. The legacy ISA IRQs are then programmed with
-the MADT interrupt-source overrides applied: an override can move an IRQ to
-another GSI and can change polarity and trigger mode. Device drivers will
-unmask entries as they claim interrupts.
+Every I/O APIC in the MADT gets its own guarded uncached mapping, and every
+redirection entry starts masked. The MADT entries are sorted by GSI base into
+`centaur_acpi::IoApicSet`; an ISA IRQ is first mapped through its interrupt
+source override to a GSI, then split by `locate` into the owning I/O APIC and
+its pin. The pin is checked against the redirection-table size read from that
+I/O APIC's version register. Polarity and trigger mode come from the override
+flags. Device drivers unmask entries as they claim interrupts.
+
+The redirection destination is the boot CPU's APIC id in the 8-bit RTE field.
+x2APIC ids above 254 cannot be encoded there without interrupt remapping, so
+such a platform logs a warning and leaves I/O APIC entries masked; the local
+APIC timer and IPIs still work. IPIs themselves are not limited: x2APIC carries
+a full 32-bit destination in `ICR[63:32]`, while the xAPIC path rejects ids that
+do not fit in `ICR2[31:24]`.
 
 ### The MMIO window
 
@@ -140,6 +149,11 @@ The normal boot runs two recoverable trap tests before enabling interrupts:
 
 * `int3` must return through the `#BP` gate.
 * `int 0` with a test hook set must be caught as `#DE` and return.
+
+`cargo xtask qtest` exercises the APIC and timer fallbacks with CPU flags:
+`xapic` hides x2APIC, `invtsc`/`no-invtsc` toggle the invariant-TSC bit,
+`no-tsc-deadline` hides `CPUID.1:ECX[24]`, and `hpet-off` boots a q35 machine
+with no HPET so the PIT calibration path runs.
 
 The `qtest-double-fault` build additionally deliberately corrupts `RSP` and
 pushes to it,

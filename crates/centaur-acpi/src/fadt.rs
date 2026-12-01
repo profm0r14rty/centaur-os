@@ -15,6 +15,8 @@ const FADT_MIN_LEN: usize = 129;
 const PM1A_CONTROL_BLOCK_OFFSET: usize = 64;
 const PM1B_CONTROL_BLOCK_OFFSET: usize = 68;
 const PM_TIMER_BLOCK_OFFSET: usize = 76;
+const DSDT_OFFSET: usize = 140;
+const X_DSDT_OFFSET: usize = 148;
 const CENTURY_OFFSET: usize = 108;
 const FLAGS_OFFSET: usize = 112;
 const RESET_REGISTER_OFFSET: usize = 116;
@@ -39,6 +41,11 @@ pub struct Fadt {
     pub reset_value: u8,
     /// `TMR_VAL_EXT`: the PM timer is 32 bits wide rather than 24.
     pub pm_timer_32_bit: bool,
+    /// Physical address of the DSDT (`X_DSDT` when present, else `DSDT`).
+    ///
+    /// The kernel reads the table only to scan for the `_S5` package; it never
+    /// interprets the AML.
+    pub dsdt_address: u64,
 }
 
 impl Fadt {
@@ -52,6 +59,15 @@ impl Fadt {
             return Err(AcpiError::BadLength);
         }
         let flags = read_u32(bytes, FLAGS_OFFSET)?;
+        let mut dsdt_address = bytes
+            .get(DSDT_OFFSET..DSDT_OFFSET + 4)
+            .map(|raw| u64::from(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
+            .unwrap_or(0);
+        if let Ok(extended) = GenericAddress::parse(bytes, X_DSDT_OFFSET) {
+            if extended.is_memory() && extended.address != 0 {
+                dsdt_address = extended.address;
+            }
+        }
         Ok(Self {
             pm_timer_block: read_u32(bytes, PM_TIMER_BLOCK_OFFSET)?,
             pm1a_control_block: read_u32(bytes, PM1A_CONTROL_BLOCK_OFFSET)?,
@@ -61,6 +77,7 @@ impl Fadt {
             reset_register: GenericAddress::parse(bytes, RESET_REGISTER_OFFSET)?,
             reset_value: bytes[RESET_VALUE_OFFSET],
             pm_timer_32_bit: flags & (1 << 8) != 0,
+            dsdt_address,
         })
     }
 }
@@ -121,6 +138,27 @@ mod tests {
     fn fadt_rejects_short_tables() {
         let bytes = table(&[0u8; 8]);
         assert_eq!(Fadt::parse(&bytes), Err(AcpiError::BadLength));
+    }
+
+    #[test]
+    fn fadt_prefers_the_extended_dsdt_address() {
+        let mut body = std::vec![0u8; 124];
+        body[DSDT_OFFSET - SDT_HEADER_LEN..DSDT_OFFSET - SDT_HEADER_LEN + 4]
+            .copy_from_slice(&0x1234_0000u32.to_le_bytes());
+        let gas = X_DSDT_OFFSET - SDT_HEADER_LEN;
+        body[gas] = 0; // system memory
+        body[gas + 1] = 64;
+        body[gas + 3] = 4;
+        body[gas + 4..gas + 12].copy_from_slice(&0x1_2345_6000u64.to_le_bytes());
+        let fadt = Fadt::parse(&table(&body)).expect("valid FADT");
+        assert_eq!(fadt.dsdt_address, 0x1_2345_6000);
+
+        // A zero X_DSDT falls back to the 32-bit DSDT field.
+        let mut body = std::vec![0u8; 124];
+        body[DSDT_OFFSET - SDT_HEADER_LEN..DSDT_OFFSET - SDT_HEADER_LEN + 4]
+            .copy_from_slice(&0x1234_0000u32.to_le_bytes());
+        let fadt = Fadt::parse(&table(&body)).expect("valid FADT");
+        assert_eq!(fadt.dsdt_address, 0x1234_0000);
     }
 
     #[test]

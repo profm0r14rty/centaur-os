@@ -504,7 +504,8 @@ extern "C" fn kmain_after_switch() -> ! {
     )))]
     {
         let fadt = acpi.as_ref().and_then(|acpi| acpi.fadt.as_ref());
-        power::init(fadt);
+        let sleep_types = acpi.as_ref().and_then(|acpi| acpi.s5);
+        power::init(fadt, sleep_types);
         if let Some(acpi) = &acpi {
             if pci::init(acpi) && !pci::self_test() {
                 warn!(target: "pci", "PCI self-test failed");

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - Phase R8
 
+### ACPI and timer robustness (MG R8.2)
+
+- The FADT parser now exposes the DSDT address (`X_DSDT` preferred). A minimal
+  AML shape scanner, `centaur_acpi::find_s5`, extracts the `_S5` package's two
+  sleep types without building a namespace or executing anything. `power`
+  uses the scanned values first and falls back to 5 then 0. QEMU's q35 DSDT
+  scans as `(0, 0)`.
+- The MADT may describe several I/O APICs. `centaur_acpi::IoApicSet` sorts them
+  by GSI base and routes a GSI to `(owner, pin)`; every I/O APIC is mapped and
+  fully masked before the ISA IRQs are programmed. An x2APIC id above 254
+  cannot be encoded in an RTE and leaves entries masked with a warning.
+- x2APIC IPIs carry the full 32-bit destination in `ICR[63:32]`; the xAPIC path
+  now rejects ids that do not fit instead of truncating them.
+- An invariant TSC (`CPUID.0x80000007:EDX[8]`) makes the kernel trust a
+  CPUID-derived frequency instead of requiring it to agree with calibration.
+  Non-invariant CPUs keep the factor-of-four cross-check.
+- `CPUID.1:ECX[24]` enables TSC-deadline mode on the boot CPU: the LVT is set
+  to TSC-deadline and `IA32_TSC_DEADLINE` is re-armed every tick. Without it
+  the LAPIC periodic mode is used.
+- The HPET period is validated (1..=100,000,000 fs); an implausible value
+  falls back to the PIT. `-machine q35,hpet=off` boots through the PIT path.
+- New qtest fallback cases: `xapic` (`-cpu qemu64,-x2apic`), `invtsc`
+  (`max,invtsc=on`), `no-invtsc` (`max,-invtsc`), `no-tsc-deadline`
+  (`max,-tsc-deadline`), and `hpet-off` (q35 with no HPET).
+
 ### Guarded per-device MMIO mappings (MG R8.1)
 
 - `mmio::ioremap(physical, length, cache_type)` replaces the fixed uncached

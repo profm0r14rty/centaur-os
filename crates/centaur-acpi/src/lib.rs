@@ -4,9 +4,12 @@
 //! The kernel uses ACPI tables only to discover platform hardware: the local
 //! and I/O APICs, interrupt-source overrides, the HPET, PCIe configuration
 //! windows, and the FADT's PM timer. There is deliberately no AML interpreter,
-//! no namespace, and no runtime method execution. Firmware AML is treated as
-//! opaque bytes and never parsed. This is a documented Phase 2 limitation:
-//! devices that require `_CRS`/`_PRT` evaluation will need a future AML subset.
+//! no namespace, and no runtime method execution.
+//!
+//! The single exception is [`aml::find_s5`]: a shape-matching scanner for the
+//! `Name (_S5, Package { ... })` definition, needed to power the machine off.
+//! It decodes one package and nothing else; devices that require `_CRS`/`_PRT`
+//! evaluation still need a future AML subset.
 //!
 //! Every parser operates on a byte slice and validates signatures, lengths, and
 //! the ACPI checksum before exposing fields. That makes the entire crate
@@ -18,15 +21,19 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod aml;
 pub mod fadt;
 pub mod gas;
+pub mod gsi;
 pub mod hpet;
 pub mod madt;
 pub mod mcfg;
 pub mod sdt;
 
+pub use aml::{find_s5, SleepTypes};
 pub use fadt::Fadt;
 pub use gas::GenericAddress;
+pub use gsi::{IoApic, IoApicSet, MAX_IOAPICS};
 pub use hpet::Hpet;
 pub use madt::{Madt, MadtEntry, MadtIter};
 pub use mcfg::{Mcfg, McfgEntry, McfgIter};

@@ -16,10 +16,11 @@ pub mod cpuid;
 pub mod descriptor;
 pub mod fpu;
 pub mod trap;
+pub mod x2apic;
 
 pub use cpuid::{
-    tsc_hz_from_leaf15, tsc_hz_from_leaf16, CpuFeatures, CpuIdentity, CpuidResult, TscFrequency,
-    TscSource,
+    select_tsc_frequency, tsc_hz_from_leaf15, tsc_hz_from_leaf16, CpuFeatures, CpuIdentity,
+    CpuidResult, TscFrequency, TscSelection, TscSource,
 };
 pub use descriptor::{
     tss_descriptor, user_code_descriptor, user_data_descriptor, DescriptorTablePointer, IdtEntry,
@@ -33,3 +34,4 @@ pub use fpu::{
 pub use trap::{
     page_fault_description, vector_has_error_code, vector_name, PageFaultError, TrapFrame,
 };
+pub use x2apic::{ioapic_destination, x2apic_icr, xapic_icr_high, BROADCAST_DESTINATION};

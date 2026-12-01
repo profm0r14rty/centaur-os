@@ -12,8 +12,10 @@ they are listed separately and included in the total.
 |---|---:|---:|---:|---:|---:|---:|
 | `centaur-abi` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-acpi` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-acpi::aml` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-acpi::fadt` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-acpi::gas` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-acpi::gsi` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-acpi::hpet` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-acpi::madt` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-acpi::mcfg` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -28,6 +30,7 @@ they are listed separately and included in the total.
 | `centaur-cpu::descriptor` | 7 | 7 | 0 | 0 | 0 | 7 |
 | `centaur-cpu::fpu` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-cpu::trap` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-cpu::x2apic` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-diff` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-elf` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-font` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -135,7 +138,7 @@ they are listed separately and included in the total.
 | `init::build` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::acpi` | 1 | 1 | 0 | 0 | 0 | 1 |
-| `kernel::apic` | 5 | 5 | 0 | 0 | 0 | 5 |
+| `kernel::apic` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::bench` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::block` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::bootmark` | 3 | 3 | 0 | 0 | 0 | 3 |
@@ -282,4 +285,4 @@ they are listed separately and included in the total.
 | `tools::text_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::trace_cmds` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::util` | 0 | 0 | 0 | 0 | 0 | 0 |
-| **total** | **554** | **554** | **37** | **37** | **62** | **653** |
+| **total** | **549** | **549** | **37** | **37** | **62** | **648** |

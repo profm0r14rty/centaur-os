@@ -46,6 +46,7 @@ they change; a later ADR supersedes an earlier one.
 | 0038 | [Pipe objects and stream negotiation](./../adr/0038-pipe-objects-and-stream-negotiation.md) | accepted |
 | 0039 | [Kernel-owned pending ring operations](./../adr/0039-async-ring-operations.md) | proposed |
 | 0040 | [Guarded per-device MMIO mappings](./../adr/0040-guarded-mmio-mappings.md) | accepted |
+| 0041 | [`_S5` by shape, not by interpreter; multi-I/O-APIC routing](./../adr/0041-s5-scanner-and-multi-ioapic.md) | accepted |
 
 ## Adding an ADR
 

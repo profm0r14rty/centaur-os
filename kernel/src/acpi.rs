@@ -7,7 +7,10 @@
 //! table pages are forgotten; no firmware structure is used at run time.
 
 use centaur_acpi::madt::MadtEntry;
-use centaur_acpi::{Fadt, Hpet, Madt, Mcfg, McfgEntry, Rsdp, SdtEntries, SdtHeader};
+use centaur_acpi::{
+    find_s5, Fadt, Hpet, IoApic, IoApicSet, Madt, Mcfg, McfgEntry, Rsdp, SdtEntries, SdtHeader,
+    SleepTypes,
+};
 use centaur_log::{info, warn};
 
 /// Maximum number of interrupt-source overrides retained.
@@ -26,17 +29,6 @@ pub struct Iso {
     pub flags: u16,
 }
 
-/// The first I/O APIC described by the MADT.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IoApicInfo {
-    /// I/O APIC id.
-    pub id: u8,
-    /// Physical base address.
-    pub address: u64,
-    /// First global system interrupt.
-    pub gsi_base: u32,
-}
-
 /// The platform description extracted from ACPI static tables.
 #[derive(Clone, Copy, Debug)]
 pub struct AcpiInfo {
@@ -44,8 +36,8 @@ pub struct AcpiInfo {
     pub lapic_address: u64,
     /// Boot processor APIC id (x2APIC ids fit in 32 bits).
     pub lapic_id: u32,
-    /// First I/O APIC, if present.
-    pub ioapic: Option<IoApicInfo>,
+    /// I/O APICs from the MADT, sorted by GSI base.
+    pub ioapics: IoApicSet,
     /// Interrupt source overrides.
     pub isos: [Option<Iso>; MAX_ISO],
     /// Number of valid entries in [`AcpiInfo::isos`].
@@ -62,6 +54,8 @@ pub struct AcpiInfo {
     pub mcfg_first: Option<u64>,
     /// Whether a MADT was found.
     pub madt_found: bool,
+    /// `_S5` sleep types scanned from the DSDT, when present.
+    pub s5: Option<SleepTypes>,
 }
 
 impl AcpiInfo {
@@ -133,7 +127,7 @@ pub fn init(rsdp_address: u64, hhdm: u64) -> Option<AcpiInfo> {
     let mut info = AcpiInfo {
         lapic_address: 0,
         lapic_id: u32::MAX,
-        ioapic: None,
+        ioapics: IoApicSet::empty(),
         isos: [None; MAX_ISO],
         iso_count: 0,
         hpet: None,
@@ -142,6 +136,7 @@ pub fn init(rsdp_address: u64, hhdm: u64) -> Option<AcpiInfo> {
         mcfg: [None; MAX_MCFG],
         mcfg_first: None,
         madt_found: false,
+        s5: None,
     };
 
     for address in entries {
@@ -189,6 +184,8 @@ pub fn init(rsdp_address: u64, hhdm: u64) -> Option<AcpiInfo> {
         );
         parse_table(table, &mut info);
     }
+
+    scan_dsdt(&mut info, hhdm);
 
     if !info.madt_found {
         warn!(target: "acpi", "no MADT found; APIC bring-up is unavailable");
@@ -273,6 +270,62 @@ fn parse_table(table: &[u8], info: &mut AcpiInfo) {
     }
 }
 
+/// Read the DSDT and scan it for the `_S5` package.
+///
+/// The table is only scanned, never interpreted. Failure is logged and leaves
+/// [`AcpiInfo::s5`] empty; the power driver then keeps its conventional
+/// fallback values.
+fn scan_dsdt(info: &mut AcpiInfo, hhdm: u64) {
+    let Some(fadt) = info.fadt else {
+        return;
+    };
+    if fadt.dsdt_address == 0 {
+        warn!(target: "acpi", "FADT has no DSDT address; _S5 scan skipped");
+        return;
+    }
+    let Some(virtual_address) = hhdm.checked_add(fadt.dsdt_address) else {
+        warn!(target: "acpi", "DSDT address overflows: {:#x}", fadt.dsdt_address);
+        return;
+    };
+    let Some(header_bytes) = bytes_at(virtual_address, 36) else {
+        warn!(target: "acpi", "unreadable DSDT header at {:#x}", fadt.dsdt_address);
+        return;
+    };
+    let Ok(header) = SdtHeader::parse(header_bytes) else {
+        warn!(target: "acpi", "bad DSDT header at {:#x}", fadt.dsdt_address);
+        return;
+    };
+    let Some(table) = bytes_at(virtual_address, header.length as usize) else {
+        warn!(
+            target: "acpi",
+            "unreadable DSDT at {:#x} (len {})",
+            fadt.dsdt_address,
+            header.length
+        );
+        return;
+    };
+    if let Err(error) = SdtHeader::validate(table) {
+        warn!(target: "acpi", "rejecting DSDT at {:#x}: {}", fadt.dsdt_address, error);
+        return;
+    }
+    match find_s5(table) {
+        Some(types) => {
+            info!(
+                target: "acpi",
+                "DSDT _S5 = ({}, {})",
+                types.sleep_a,
+                types.sleep_b
+            );
+            info.s5 = Some(types);
+        }
+        None => warn!(
+            target: "acpi",
+            "DSDT at {:#x} has no readable _S5 package; using fallback sleep types",
+            fadt.dsdt_address
+        ),
+    }
+}
+
 /// Copy one MADT entry into `info`.
 fn parse_madt_entry(entry: MadtEntry<'_>, info: &mut AcpiInfo) {
     match entry {
@@ -322,12 +375,17 @@ fn parse_madt_entry(entry: MadtEntry<'_>, info: &mut AcpiInfo) {
                 address,
                 gsi_base
             );
-            if info.ioapic.is_none() {
-                info.ioapic = Some(IoApicInfo {
+            if !info.ioapics.push(IoApic {
+                id,
+                address: u64::from(address),
+                gsi_base,
+            }) {
+                warn!(
+                    target: "acpi",
+                    "ignoring duplicate or excess I/O APIC id {} at {:#x}",
                     id,
-                    address: u64::from(address),
-                    gsi_base,
-                });
+                    address
+                );
             }
         }
         MadtEntry::InterruptSourceOverride {

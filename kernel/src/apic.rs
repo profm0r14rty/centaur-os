@@ -13,6 +13,8 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use centaur_acpi::MAX_IOAPICS;
+use centaur_cpu::{ioapic_destination, x2apic_icr, xapic_icr_high};
 use centaur_lock::IrqSpinLock;
 use centaur_log::{info, warn};
 use centaur_mm::PAGE_SIZE;
@@ -95,11 +97,16 @@ static LAPIC_BASE: AtomicU64 = AtomicU64::new(0);
 static LAPIC_MAPPING: IrqSpinLock<Option<IoMapping>> = IrqSpinLock::new(None);
 /// Boot processor APIC id.
 static LAPIC_ID_VALUE: AtomicU32 = AtomicU32::new(0);
-/// Virtual base of the first I/O APIC window, or zero.
-static IOAPIC_BASE: AtomicU64 = AtomicU64::new(0);
-/// Owns the first I/O APIC mapping.
-static IOAPIC_MAPPING: IrqSpinLock<Option<IoMapping>> = IrqSpinLock::new(None);
-/// Redirection-table index for each ISA IRQ, or `u32::MAX` when unmapped.
+/// Virtual base of each I/O APIC window, or zero when not mapped.
+static IOAPIC_BASE: [AtomicU64; MAX_IOAPICS] = [const { AtomicU64::new(0) }; MAX_IOAPICS];
+/// Highest redirection-table index on each I/O APIC.
+static IOAPIC_MAX_ENTRY: [AtomicU32; MAX_IOAPICS] = [const { AtomicU32::new(0) }; MAX_IOAPICS];
+/// Owns every I/O APIC mapping.
+static IOAPIC_MAPPING: IrqSpinLock<[Option<IoMapping>; MAX_IOAPICS]> =
+    IrqSpinLock::new([const { None }; MAX_IOAPICS]);
+/// I/O APIC slot owning each ISA IRQ, or `0xFF` when unmapped.
+static IRQ_IOAPIC: [AtomicU8; 16] = [const { AtomicU8::new(0xFF) }; 16];
+/// Redirection-table pin for each ISA IRQ, or `u32::MAX` when unmapped.
 static IRQ_ENTRY: [AtomicU32; 16] = [const { AtomicU32::new(u32::MAX) }; 16];
 /// Bring up the local APIC and I/O APIC. Returns `false` when the platform has
 /// no usable APIC description.
@@ -144,7 +151,16 @@ pub fn init(acpi: &AcpiInfo) -> bool {
         LAPIC_BASE.load(Ordering::Acquire),
     );
 
+    crate::kprintln!(
+        "QTEST: apic {}",
+        match mode {
+            Mode::X2Apic => "x2apic",
+            Mode::XApic => "xapic",
+            Mode::None => "none",
+        }
+    );
     init_ioapic(acpi);
+    crate::kprintln!("QTEST: ioapic count={}", acpi.ioapics.len());
     true
 }
 
@@ -246,9 +262,7 @@ fn read(register: u32) -> u32 {
             if base == 0 {
                 return 0;
             }
-            // SAFETY: `base` is the HHDM mapping of the local APIC MMIO page
-            // and `register` is one of its documented 32-bit registers.
-            unsafe { core::ptr::read_volatile((base + u64::from(register)) as *const u32) }
+            mmio::read32(base + u64::from(register))
         }
         Mode::None => 0,
     }
@@ -263,11 +277,7 @@ fn write(register: u32, value: u32) {
             if base == 0 {
                 return;
             }
-            // SAFETY: `base` is the HHDM mapping of the local APIC MMIO page
-            // and `register` is one of its documented 32-bit registers.
-            unsafe {
-                core::ptr::write_volatile((base + u64::from(register)) as *mut u32, value);
-            }
+            mmio::write32(base + u64::from(register), value);
         }
         Mode::None => {}
     }
@@ -314,24 +324,26 @@ pub fn timer_start_periodic(count: u32) {
     write(LAPIC_TIMER_INITIAL, count);
 }
 
+/// Put the LAPIC timer in TSC-deadline mode, unmasked.
+///
+/// The actual deadline is armed by writing `IA32_TSC_DEADLINE`; the LVT entry
+/// only selects the vector and the mode (`bits 18:17 == 10b`), leaving the
+/// mask bit (16) clear.
+pub fn timer_start_deadline() {
+    write(LAPIC_LVT_TIMER, u32::from(TIMER_VECTOR) | (2 << 17));
+}
+
 /// Send a fixed interrupt to one CPU.
 ///
 /// Returns `false` when the APIC is not enabled or the destination is invalid.
 /// The delivery-status poll is bounded so a wedged LAPIC cannot hang a panic.
 pub fn send_ipi(destination: u32, vector: u8) -> bool {
-    if destination == 0xFF {
-        return false;
-    }
-    let low = u64::from(vector) | u64::from(ICR_ASSERT);
-    send(destination, low)
+    send(destination, u32::from(vector) | ICR_ASSERT)
 }
 
 /// Send an NMI to one CPU.
 pub fn send_nmi(destination: u32) -> bool {
-    if destination == 0xFF {
-        return false;
-    }
-    send(destination, u64::from(ICR_NMI))
+    send(destination, ICR_NMI)
 }
 
 /// Broadcast an NMI to every other CPU.
@@ -348,18 +360,22 @@ pub fn broadcast_nmi() -> bool {
 
 /// Write one ICR command and wait for delivery to be accepted.
 ///
-/// The destination encoding differs between modes: x2APIC puts it in the low
-/// byte of the 64-bit command's upper half, while the xAPIC `ICR2` MMIO
-/// register keeps it in bits 24..31 of that dword.
-fn send(destination: u32, low: u64) -> bool {
+/// x2APIC carries a full 32-bit destination in bits 63..32 of the MSR, so ids
+/// above 255 work. xAPIC keeps the destination in bits 31..24 of `ICR2`; ids
+/// that do not fit (including the broadcast id 255 as a *unicast* target) are
+/// rejected. The local APIC filters its own id, so a broadcast is expressed
+/// with the destination-shorthand bits, not a destination field.
+fn send(destination: u32, low: u32) -> bool {
     match Mode::from_u8(MODE.load(Ordering::Acquire)) {
         Mode::X2Apic => {
-            cpu::wrmsr(X2APIC_ICR, (u64::from(destination) << 32) | low);
+            cpu::wrmsr(X2APIC_ICR, x2apic_icr(destination, low));
             true
         }
         Mode::XApic => {
-            let high = (destination & 0xFF) << 24;
-            send_xapic(high, low as u32)
+            let Some(high) = xapic_icr_high(destination) else {
+                return false;
+            };
+            send_xapic(high, low)
         }
         Mode::None => false,
     }
@@ -375,18 +391,15 @@ fn send_xapic(high: u32, low: u32) -> bool {
     if base == 0 {
         return false;
     }
-    // SAFETY: `base` is the HHDM mapping of the local APIC page and the ICR
-    // registers are architecture-defined 32-bit MMIO registers.
-    unsafe {
-        core::ptr::write_volatile((base + u64::from(LAPIC_ICR_HIGH)) as *mut u32, high);
-        core::ptr::write_volatile((base + u64::from(LAPIC_ICR_LOW)) as *mut u32, low);
-        for _ in 0..1_000_000u32 {
-            let status = core::ptr::read_volatile((base + u64::from(LAPIC_ICR_LOW)) as *const u32);
-            if status & ICR_DELIVERY_PENDING == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
+    mmio::write32(base + u64::from(LAPIC_ICR_HIGH), high);
+    mmio::write32(base + u64::from(LAPIC_ICR_LOW), low);
+    mmio::write_fence();
+    for _ in 0..1_000_000u32 {
+        let status = mmio::read32(base + u64::from(LAPIC_ICR_LOW));
+        if status & ICR_DELIVERY_PENDING == 0 {
+            return true;
         }
+        core::hint::spin_loop();
     }
     false
 }
@@ -419,29 +432,63 @@ fn disable_pic() {
     info!(target: "apic", "8259 PIC remapped to 0x20/0x28 and fully masked");
 }
 
-/// Program the first I/O APIC's redirection table.
+/// Program every I/O APIC's redirection table and route the legacy ISA IRQs.
+///
+/// Each MADT I/O APIC gets its own guarded mapping and its own full table of
+/// masked entries. An ISA IRQ is then routed through the MADT interrupt-source
+/// override to a GSI, and the GSI is split into (I/O APIC, pin) by
+/// [`centaur_acpi::IoApicSet::locate`]. The destination is the boot CPU's APIC
+/// id; ids above 254 cannot be encoded in an RTE and leave the entry masked
+/// (the local APIC timer does not need the I/O APIC).
 fn init_ioapic(acpi: &AcpiInfo) {
-    let Some(ioapic) = acpi.ioapic else {
+    if acpi.ioapics.is_empty() {
         warn!(target: "apic", "no I/O APIC in the MADT");
         return;
-    };
-    let Some(mapping) = mmio::ioremap(ioapic.address, PAGE_SIZE, CacheType::Uncached) else {
-        warn!(target: "apic", "cannot map the I/O APIC at {:#x}", ioapic.address);
+    }
+    let Some(destination) = ioapic_destination(id()) else {
+        warn!(
+            target: "apic",
+            "boot APIC id {} cannot be targeted by an I/O APIC; entries stay masked",
+            id()
+        );
         return;
     };
-    let base = mapping.base();
-    IOAPIC_BASE.store(base, Ordering::Release);
-    *IOAPIC_MAPPING.lock() = Some(mapping);
-    let version = ioapic_read(base, IOAPIC_VERSION);
-    let max_entry = ((version >> 16) & 0xFF) as u8;
 
-    // Mask every redirection entry before programming the ISA mappings. The
-    // redirection table starts at register 0x10, two registers per entry.
-    for entry in 0..=max_entry {
-        let low = IOAPIC_REDIRECTION + u32::from(entry) * 2;
-        ioapic_write(base, low, 1 << 16);
-        ioapic_write(base, low + 1, 0);
+    let mut mappings: [Option<IoMapping>; MAX_IOAPICS] = [const { None }; MAX_IOAPICS];
+    for (slot, ioapic) in acpi.ioapics.iter().enumerate() {
+        let Some(mapping) = mmio::ioremap(ioapic.address, PAGE_SIZE, CacheType::Uncached) else {
+            warn!(
+                target: "apic",
+                "cannot map I/O APIC {} at {:#x}",
+                ioapic.id,
+                ioapic.address
+            );
+            continue;
+        };
+        let base = mapping.base();
+        mappings[slot] = Some(mapping);
+        IOAPIC_BASE[slot].store(base, Ordering::Release);
+        let version = ioapic_read(base, IOAPIC_VERSION);
+        let max_entry = (version >> 16) & 0xFF;
+        IOAPIC_MAX_ENTRY[slot].store(max_entry, Ordering::Release);
+
+        // Mask every redirection entry before programming the ISA mappings.
+        for entry in 0..=max_entry {
+            let low = IOAPIC_REDIRECTION + entry * 2;
+            ioapic_write(base, low, 1 << 16);
+            ioapic_write(base, low + 1, 0);
+        }
+        info!(
+            target: "apic",
+            "I/O APIC slot {} id {} at {:#x} gsi base {}: {} redirection entries, all masked",
+            slot,
+            ioapic.id,
+            ioapic.address,
+            ioapic.gsi_base,
+            max_entry + 1
+        );
     }
+    *IOAPIC_MAPPING.lock() = mappings;
 
     // Program the legacy ISA IRQs. Overrides may move an IRQ to another GSI;
     // polarity and trigger mode come from the override flags. Entries stay
@@ -449,21 +496,23 @@ fn init_ioapic(acpi: &AcpiInfo) {
     for irq in 0..16u8 {
         let iso = acpi.iso_for(irq);
         let gsi = iso.map_or(u32::from(irq), |iso| iso.gsi);
-        let flags = iso.map_or(0, |iso| iso.flags);
-        if gsi < ioapic.gsi_base {
+        let Some((slot, pin)) = acpi.ioapics.locate(gsi) else {
+            warn!(target: "apic", "GSI {} has no I/O APIC", gsi);
+            continue;
+        };
+        let base = IOAPIC_BASE[slot].load(Ordering::Acquire);
+        let max_entry = IOAPIC_MAX_ENTRY[slot].load(Ordering::Acquire);
+        if base == 0 || pin > max_entry {
             warn!(
                 target: "apic",
-                "ISA IRQ {} maps below I/O APIC GSI base {}",
-                irq,
-                ioapic.gsi_base
+                "GSI {} maps to pin {} outside I/O APIC slot {}",
+                gsi,
+                pin,
+                slot
             );
             continue;
         }
-        let index = gsi - ioapic.gsi_base;
-        if index > u32::from(max_entry) {
-            warn!(target: "apic", "GSI {} outside I/O APIC range", gsi);
-            continue;
-        }
+        let flags = iso.map_or(0, |iso| iso.flags);
         let mut entry = u64::from(0x20 + irq) | (1 << 16); // masked, fixed, physical
         if flags & 1 != 0 {
             entry |= 1 << 13; // active low
@@ -471,47 +520,46 @@ fn init_ioapic(acpi: &AcpiInfo) {
         if flags & 2 != 0 {
             entry |= 1 << 15; // level triggered
         }
-        entry |= (u64::from(id()) & 0xFF) << 56;
-        let low = IOAPIC_REDIRECTION + index * 2;
+        entry |= u64::from(destination) << 56;
+        let low = IOAPIC_REDIRECTION + pin * 2;
         ioapic_write(base, low, entry as u32);
         ioapic_write(base, low + 1, (entry >> 32) as u32);
-        IRQ_ENTRY[irq as usize].store(index, Ordering::Release);
+        IRQ_IOAPIC[irq as usize].store(slot as u8, Ordering::Release);
+        IRQ_ENTRY[irq as usize].store(pin, Ordering::Release);
         if let Some(iso) = iso {
             info!(
                 target: "apic",
-                "I/O APIC: ISA IRQ {} -> GSI {} (vector {:#x}, flags {:#x})",
+                "I/O APIC: ISA IRQ {} -> GSI {} (slot {}, pin {}, vector {:#x}, flags {:#x})",
                 irq,
                 iso.gsi,
+                slot,
+                pin,
                 0x20 + irq,
                 iso.flags
             );
         }
     }
-
-    info!(
-        target: "apic",
-        "I/O APIC id {} at {:#x}: {} redirection entries, all masked",
-        ioapic.id,
-        ioapic.address,
-        u16::from(max_entry) + 1
-    );
 }
 
 /// Unmask one ISA IRQ and route it to `vector`.
 ///
 /// The polarity and trigger mode programmed by [`init_ioapic`] are preserved;
 /// only the vector and the mask bit change. Returns `false` when the IRQ has no
-/// redirection entry on the first I/O APIC.
+/// redirection entry on any I/O APIC.
 pub fn route_isa_irq(irq: u8, vector: u8) -> bool {
     let Some(entry) = IRQ_ENTRY.get(irq as usize) else {
         return false;
     };
-    let index = entry.load(Ordering::Acquire);
-    let base = IOAPIC_BASE.load(Ordering::Acquire);
-    if index == u32::MAX || base == 0 {
+    let slot = IRQ_IOAPIC[irq as usize].load(Ordering::Acquire);
+    let pin = entry.load(Ordering::Acquire);
+    if usize::from(slot) >= MAX_IOAPICS || pin == u32::MAX {
         return false;
     }
-    let low_register = IOAPIC_REDIRECTION + index * 2;
+    let base = IOAPIC_BASE[usize::from(slot)].load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    let low_register = IOAPIC_REDIRECTION + pin * 2;
     let low = ioapic_read(base, low_register);
     let high = ioapic_read(base, low_register + 1);
     let low = (low & !0xFF) | u32::from(vector);
@@ -521,31 +569,27 @@ pub fn route_isa_irq(irq: u8, vector: u8) -> bool {
     let readback = ioapic_read(base, low_register);
     info!(
         target: "apic",
-        "I/O APIC: ISA IRQ {} routed to vector {:#x} (entry {:#x}, mask {})",
+        "I/O APIC: ISA IRQ {} routed to vector {:#x} (slot {}, pin {}, entry {:#x}, mask {})",
         irq,
         vector,
+        slot,
+        pin,
         readback,
         readback >> 16 & 1
     );
     true
 }
 
-/// Read an I/O APIC register.
+/// Read an I/O APIC register through its owned mapping.
 fn ioapic_read(base: u64, register: u32) -> u32 {
-    // SAFETY: `base` is the HHDM mapping of the I/O APIC's two-register window;
-    // the offsets are the architecture-defined selection and data registers.
-    unsafe {
-        core::ptr::write_volatile((base + IOAPIC_IOREGSEL) as *mut u32, register);
-        core::ptr::read_volatile((base + IOAPIC_IOWIN) as *const u32)
-    }
+    mmio::write32(base + IOAPIC_IOREGSEL, register);
+    mmio::read_fence();
+    mmio::read32(base + IOAPIC_IOWIN)
 }
 
-/// Write an I/O APIC register.
+/// Write an I/O APIC register through its owned mapping.
 fn ioapic_write(base: u64, register: u32, value: u32) {
-    // SAFETY: as in `ioapic_read`; the caller passes a valid redirection-table
-    // index and the corresponding low/high half.
-    unsafe {
-        core::ptr::write_volatile((base + IOAPIC_IOREGSEL) as *mut u32, register);
-        core::ptr::write_volatile((base + IOAPIC_IOWIN) as *mut u32, value);
-    }
+    mmio::write32(base + IOAPIC_IOREGSEL, register);
+    mmio::write32(base + IOAPIC_IOWIN, value);
+    mmio::write_fence();
 }
