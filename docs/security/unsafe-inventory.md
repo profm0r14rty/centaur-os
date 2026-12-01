@@ -105,6 +105,7 @@ they are listed separately and included in the total.
 | `centaur-trace` | 4 | 4 | 1 | 1 | 0 | 5 |
 | `centaur-trace::chrome` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-trace::events` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-usb` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-value` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-vfs` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-vfs::cpio` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -210,6 +211,7 @@ they are listed separately and included in the total.
 | `kernel::virtio_net` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::vmo` | 2 | 2 | 2 | 2 | 0 | 4 |
 | `kernel::wait_many` | 2 | 2 | 0 | 0 | 1 | 3 |
+| `kernel::xhci` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bench_cmds` | 4 | 4 | 0 | 0 | 0 | 4 |
 | `tools::bin::bench` | 0 | 0 | 0 | 0 | 0 | 0 |

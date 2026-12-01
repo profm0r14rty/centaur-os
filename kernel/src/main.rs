@@ -97,6 +97,7 @@ mod virtio_blk;
 mod virtio_net;
 mod vmo;
 mod wait_many;
+mod xhci;
 
 use core::fmt::Write;
 
@@ -521,6 +522,7 @@ extern "C" fn kmain_after_switch() -> ! {
         pci::register_driver(virtio_blk::driver());
         pci::register_driver(nvme::driver());
         pci::register_driver(ahci::driver());
+        pci::register_driver(xhci::driver());
         pci::register_driver(virtio_net::driver());
         let attached = pci::probe_drivers();
         info!(target: "driver", "{} PCI driver(s) attached", attached);
@@ -688,6 +690,36 @@ extern "C" fn kmain_after_switch() -> ! {
             cpu::halt_loop();
         }
         warn!(target: "input", "qtest input sequence was not observed");
+    }
+
+    #[cfg(feature = "qtest-usb-input")]
+    {
+        use centaur_input::KeyCode;
+        if input::wait_for_presses(
+            &[KeyCode::A, KeyCode::B, KeyCode::C, KeyCode::ArrowLeft],
+            15_000,
+        ) && xhci::mouse_moved() > 0
+        {
+            crate::kprintln!(
+                "QTEST: usb input ok keys={} mouse={}",
+                xhci::keyboard_events(),
+                xhci::mouse_events()
+            );
+            cpu::isa_debug_exit(cpu::QTEST_USB_INPUT);
+            cpu::halt_loop();
+        }
+        warn!(target: "xhci", "qtest USB input sequence was not observed");
+    }
+
+    #[cfg(feature = "qtest-usb-hub")]
+    {
+        use centaur_input::KeyCode;
+        if input::wait_for_presses(&[KeyCode::A, KeyCode::B], 15_000) {
+            crate::kprintln!("QTEST: usb hub ok keys={}", xhci::keyboard_events());
+            cpu::isa_debug_exit(cpu::QTEST_USB_HUB);
+            cpu::halt_loop();
+        }
+        warn!(target: "xhci", "qtest USB hub sequence was not observed");
     }
 
     #[cfg(feature = "qtest-virtio-blk")]

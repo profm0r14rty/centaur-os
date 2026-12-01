@@ -16,7 +16,11 @@
 //! with the keyboard needs an auxiliary IRQ stream that Phase 6 does not use.
 
 use alloc::sync::Arc;
-#[cfg(feature = "qtest-input")]
+#[cfg(any(
+    feature = "qtest-input",
+    feature = "qtest-usb-input",
+    feature = "qtest-usb-hub"
+))]
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -107,6 +111,22 @@ impl InputDevice {
     pub fn pop(&self) -> Option<Event> {
         self.state.lock().queue.pop()
     }
+}
+
+/// Inject an event decoded outside the 8042 (USB HID).
+///
+/// The shared queue, modifier state, and repeat engine stay in one place, so
+/// userland cannot tell which transport produced an event.
+pub fn inject_event(event: Event) {
+    if !crate::sched::is_ready() {
+        return;
+    }
+    let mut state = DEVICE.force().state.lock();
+    if let Event::Key(key) = event {
+        let _ = state.modifiers.update(&key);
+        state.repeat.key(&key, timer::ticks());
+    }
+    state.queue.push(event);
 }
 
 /// Number of keyboard interrupts serviced.
@@ -316,6 +336,9 @@ pub fn on_tick() {
     if !crate::sched::is_ready() {
         return;
     }
+    // USB HID reports are drained from the xHCI event ring before taking the
+    // input lock; `inject_event` takes it itself.
+    crate::xhci::on_tick();
     let mut state = DEVICE.force().state.lock();
     drain(&mut state);
     if let Some(event) = state.repeat.poll(timer::ticks()) {
@@ -398,7 +421,11 @@ pub fn self_test() -> bool {
     passed
 }
 
-#[cfg(feature = "qtest-input")]
+#[cfg(any(
+    feature = "qtest-input",
+    feature = "qtest-usb-input",
+    feature = "qtest-usb-hub"
+))]
 /// Wait until every key in `codes` has been pressed, sleeping between polls.
 ///
 /// Used by the qtest input case, which injects keys through the QEMU monitor.

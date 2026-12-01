@@ -221,6 +221,14 @@ pub const QTEST_PAT: u8 = 0x20;
 #[cfg(feature = "qtest-ahci")]
 pub const QTEST_AHCI: u8 = 0x21;
 
+/// Exit code after the xHCI/USB HID input gate (QEMU exit 69).
+#[cfg(feature = "qtest-usb-input")]
+pub const QTEST_USB_INPUT: u8 = 0x22;
+
+/// Exit code after the USB hub enumeration gate (QEMU exit 71).
+#[cfg(feature = "qtest-usb-hub")]
+pub const QTEST_USB_HUB: u8 = 0x23;
+
 /// Execute `CPUID` with the supplied leaf and subleaf.
 pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
     let eax: u32;

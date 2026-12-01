@@ -2050,6 +2050,8 @@ const DEFAULT_CASES: &[&str] = &[
     "nvme",
     "ahci",
     "ahci-poll",
+    "usb-input",
+    "usb-hub",
     "cfs-ahci",
     "net-arp",
     "net-stack",
@@ -2094,6 +2096,8 @@ fn case_function(case: &str) -> Option<CaseFn> {
         "nvme" => nvme_case,
         "ahci" => ahci_case,
         "ahci-poll" => ahci_poll_case,
+        "usb-input" => usb_input_case,
+        "usb-hub" => usb_hub_case,
         "cfs-ahci" => cfs_ahci_case,
         "net-arp" => net_arp_case,
         "net-stack" => net_stack_case,
@@ -2520,6 +2524,8 @@ const MATRIX_CASES: &[&str] = &[
     "nvme",
     "ahci",
     "ahci-poll",
+    "usb-input",
+    "usb-hub",
     "cfs-ahci",
     "net-arp",
     "net-stack",
@@ -2950,6 +2956,58 @@ fn ahci_poll_case() -> Result<(), String> {
         true,
         None,
         240,
+    )
+}
+
+/// Enumerate a USB keyboard and mouse on xHCI, then inject keys and motion.
+fn usb_input_case() -> Result<(), String> {
+    let sequence = b"sendkey a\nsendkey b\nsendkey shift-c\nsendkey left\nmouse_move 5 -3\n";
+    let extra = vec![
+        "-machine".to_string(),
+        "q35,i8042=off".to_string(),
+        "-device".to_string(),
+        "qemu-xhci,id=xhci0".to_string(),
+        "-device".to_string(),
+        "usb-kbd,bus=xhci0.0".to_string(),
+        "-device".to_string(),
+        "usb-mouse,bus=xhci0.0".to_string(),
+    ];
+    run_qtest_full(
+        "usb-input",
+        &["qtest-usb-input"],
+        &["QTEST: usb ready", "QTEST: usb input ok keys="],
+        69,
+        None,
+        &extra,
+        true,
+        Some(("QTEST: usb ready", sequence)),
+        120,
+    )
+}
+
+/// Enumerate a keyboard behind one level of USB hub.
+fn usb_hub_case() -> Result<(), String> {
+    let sequence = b"sendkey a\nsendkey b\n";
+    let extra = vec![
+        "-machine".to_string(),
+        "q35,i8042=off".to_string(),
+        "-device".to_string(),
+        "qemu-xhci,id=xhci0".to_string(),
+        "-device".to_string(),
+        "usb-hub,bus=xhci0.0,port=3".to_string(),
+        "-device".to_string(),
+        "usb-kbd,bus=xhci0.0,port=3.1".to_string(),
+    ];
+    run_qtest_full(
+        "usb-hub",
+        &["qtest-usb-hub"],
+        &["QTEST: usb ready", "QTEST: usb hub ok keys="],
+        71,
+        None,
+        &extra,
+        true,
+        Some(("QTEST: usb ready", sequence)),
+        120,
     )
 }
 

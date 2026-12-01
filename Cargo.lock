@@ -293,6 +293,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "centaur-usb"
+version = "0.1.0"
+dependencies = [
+ "centaur-input",
+]
+
+[[package]]
 name = "centaur-utils"
 version = "0.1.0"
 dependencies = [
@@ -399,6 +406,7 @@ dependencies = [
  "centaur-term",
  "centaur-time",
  "centaur-trace",
+ "centaur-usb",
  "centaur-vfs",
  "centaur-virtio",
  "limine",

@@ -30,6 +30,7 @@ centaur-ring = { path = "../crates/centaur-ring" }
 centaur-sched = { path = "../crates/centaur-sched" }
 centaur-term = { path = "../crates/centaur-term" }
 centaur-time = { path = "../crates/centaur-time" }
+centaur-usb = { path = "../crates/centaur-usb" }
 centaur-trace = { path = "../crates/centaur-trace" }
 centaur-vfs = { path = "../crates/centaur-vfs" }
 centaur-virtio = { path = "../crates/centaur-virtio" }
@@ -65,6 +66,10 @@ qtest-nvme = []
 qtest-ahci = []
 # Same AHCI run with MSI disabled, forcing the completion-poll fallback.
 qtest-ahci-poll = ["qtest-ahci"]
+# Exercise xHCI enumeration and USB HID keyboard/mouse input (exit 69).
+qtest-usb-input = []
+# Exercise one level of USB hub below an xHCI root port (exit 71).
+qtest-usb-hub = []
 # Power off through ACPI and expect QEMU to exit cleanly (exit 0).
 qtest-shutdown = []
 # Exercise the SMP scheduler, IPIs, and TLB shootdown on 4 CPUs.

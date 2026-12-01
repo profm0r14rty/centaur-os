@@ -16,6 +16,7 @@ kernel input capability ── PS/2 controller ── 8042 / IRQ1
   ├── block registry ── virtio-blk ── modern virtio-pci ── split virtqueue
   │                  ├─ nvme       ── NVMe queues      ── PRP lists
   │                  └─ ahci       ── AHCI HBA/ports   ── command list + PRDT
+  └── input ─────────── xhci       ── USB HID boot     ── interrupt IN reports
   │
   └── PCI bus ── ECAM (MCFG) or legacy 0xCF8/0xCFC
                  │
@@ -298,6 +299,48 @@ The `BlockDevice` implementation exposes 512-byte sectors and is selected with
 `-device ich9-ahci` controller; `cfs-ahci` formats a CentaurFS image on that
 disk and boots with `root=ahci`.
 
+## xHCI and USB HID
+
+The xHCI function is matched by class `0x0C`, subclass `0x03`, programming
+interface `0x30`. The driver maps BAR0, stops the controller, performs `HCRST`,
+programs `CONFIG.MaxSlotsEn`, the DCBAA pointer, the command ring (`CRCR.RCS`),
+and the event ring segment table before starting `USBCMD.RS`.
+
+The command ring and every endpoint ring are producer rings with a Link TRB in
+the last slot; the event ring is consumed by cycle bit. TRB encoding, event
+decoding, descriptor walking, and HID report decoding live in `centaur-usb`
+with host tests. Contexts are 32 or 64 bytes depending on `HCCPARAMS1.CSZ`, and
+the DCBAA is indexed by slot id (slot 0 unused).
+
+Root-port enumeration is:
+
+1. read `PORTSC`; skip disconnected ports and power the port if needed,
+2. write `PR`, wait for `PRC`, clear the change bits,
+3. `Enable Slot`, store the device-context physical address in the DCBAA,
+4. `Address Device` with a slot context (speed, root port, context entries 1)
+   and an EP0 context (control, 64-byte packet, ring dequeue with DCS),
+5. read the device descriptor, then the configuration descriptor,
+6. `SET_CONFIGURATION(1)`, then HID `SET_PROTOCOL(boot)` and `SET_IDLE(0)`,
+7. `Configure Endpoint` with an interrupt IN endpoint, then queue the first
+   normal TRB on that endpoint.
+
+Control transfers use a Setup Stage TRB with `IDT`, one Data Stage TRB with
+`IOC`, and a Status Stage. The transfer event reports the **residual** length,
+so the driver computes `requested - residual` before parsing the descriptor.
+The same rule applies to every interrupt IN report: an 8-byte request whose
+event says `0` transferred all eight bytes, not none.
+
+Completions are polled from the timer tick and from the synchronous wait loops;
+no MSI/MSI-X is enabled. A keyboard or mouse report is decoded by
+`centaur-usb` and injected into the shared `InputDevice` queue, so userland sees
+USB and PS/2 events through one capability. The qtest boot disables the 8042 so
+the injected keys can only have come from USB.
+
+Hubs are enumerated one level deep: the hub descriptor gives the port count, the
+driver powers and resets each connected port, and addresses the downstream
+device with a route string and parent hub/port fields in its slot context. A
+nested hub is logged and skipped.
+
 ## Block devices
 
 `centaur-block` defines the synchronous, object-safe interface:
@@ -347,4 +390,7 @@ the FADT reset register, then the 8042 reset pulse, then a triple fault.
   - the same AHCI workload with MSI compiled out (`ahci-poll`), forcing the
     `PxCI` polling fallback,
   - a CentaurFS image mounted with `root=ahci`,
+  - xHCI enumeration of a keyboard and mouse, with keys and relative motion
+    injected through the QEMU monitor (`usb-input`),
+  - a keyboard behind one level of USB hub (`usb-hub`),
   - an ACPI shutdown that exits QEMU with status 0.

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - Phase R8
 
+### xHCI and USB HID (MG R8.4)
+
+- New `centaur-usb` crate: 16-byte TRB encoding (setup/data/status/normal/
+  link/commands), event decoding, `PORTSC` decoding, device/config descriptor
+  walking to a HID boot interface, boot keyboard/mouse report decoding, and a
+  HID usage-to-key map. 12 host tests.
+- `kernel/src/xhci.rs`: controller reset, DCBAA, command/event rings, root-port
+  reset and enumeration, slots, synchronous control transfers, `SET_CONFIGURATION`,
+  HID boot protocol, interrupt IN endpoints, one level of hub enumeration, and
+  report injection into the shared input queue. Completions are polled from the
+  timer tick; no MSI is used.
+- `kernel/src/input.rs`: `inject_event` feeds USB reports through the same
+  modifier/repeat/queue path as the PS/2 decoder.
+- New qtest cases: `usb-input` (keyboard + mouse on `qemu-xhci`, keys and
+  `mouse_move` injected with the 8042 disabled) and `usb-hub` (keyboard behind
+  one hub port).
+
 ### AHCI / SATA storage (MG R8.3)
 
 - New `centaur-ahci` crate: host-testable host/port register offsets and field

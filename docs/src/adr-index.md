@@ -48,6 +48,7 @@ they change; a later ADR supersedes an earlier one.
 | 0040 | [Guarded per-device MMIO mappings](./../adr/0040-guarded-mmio-mappings.md) | accepted |
 | 0041 | [`_S5` by shape, not by interpreter; multi-I/O-APIC routing](./../adr/0041-s5-scanner-and-multi-ioapic.md) | accepted |
 | 0042 | [AHCI as a single-slot, bounce-buffered block device](./../adr/0042-ahci-single-slot-driver.md) | accepted |
+| 0043 | [Polled xHCI with boot-protocol HID and one hub level](./../adr/0043-polled-xhci-hid.md) | accepted |
 
 ## Adding an ADR
 

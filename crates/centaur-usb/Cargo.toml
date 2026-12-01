@@ -1,0 +1,14 @@
+[package]
+name = "centaur-usb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-testable xHCI TRB, descriptor, and USB HID boot-protocol decoding"
+
+[dependencies]
+centaur-input = { path = "../centaur-input" }
+
+[dev-dependencies]
+
+[lints]
+workspace = true
