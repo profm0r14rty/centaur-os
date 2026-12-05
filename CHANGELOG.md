@@ -66,6 +66,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/etc/boot.toml`, with no test-only programs.
 - New ADR-0048 records the product-qtest harness and its timing semantics.
 
+### Human-facing product boot (Phase P0.4)
+
+- `cargo xtask run` now boots the product image by default with a GTK window
+  (SDL fallback), serial on stdio, KVM when usable (printed), 4 vCPUs, 1 GiB,
+  user-mode networking with `8080->80` and `2222->2222`, and a persistent
+  `target/centaur-root.img` created with product `mkdisk` on first use.
+- New `--disk PATH`, `--no-disk`, `--test-image`, and `--help` flags. The test
+  image keeps its old no-disk default; `--disk` creates a full test disk.
+- `--display` probing selects GTK then SDL and tells the user to use
+  `--headless` when neither exists. The QEMU window keeps the standard
+  `Ctrl-Alt-G`/`Ctrl-Alt-2` keyboard capture.
+- New Booting CentaurOS chapter with the exact UEFI and BIOS QEMU command
+  lines, networking, disk reset, keyboard capture, and troubleshooting.
+- New ADR-0049 records the run defaults.
+
 ### Boot splash (Phase B2)
 
 - New `centaur-gfx` `no_std` crate: mask-validated `PixelFormat`, rectangle,

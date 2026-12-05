@@ -282,6 +282,7 @@ struct RunConfig {
     bios: bool,
     headless: bool,
     gdb: bool,
+    memory_mb: u32,
     smp: u32,
     accel: Accel,
     cpu: Option<String>,
@@ -2129,34 +2130,66 @@ fn source_date_epoch() -> i64 {
 /// `run [--bios] [--headless] [--gdb] [--smp N] [--kvm|--no-kvm]` — boot the ISO
 /// under QEMU (UEFI by default), wiring the serial port to stdio.
 fn run_qemu(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        print_run_help();
+        return Ok(());
+    }
+
     let mut config = RunConfig {
         bios: false,
         headless: false,
         gdb: false,
-        smp: 1,
-        accel: default_accel(),
+        memory_mb: 1024,
+        smp: 4,
+        accel: Accel::Tcg,
         cpu: None,
     };
+    let mut accel_given = false;
+    let mut test_image = false;
+    let mut disk_choice: Option<PathBuf> = None;
+    let mut disk_given = false;
+    let mut no_disk = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--test-image" => test_image = true,
             "--bios" => config.bios = true,
             "--headless" => config.headless = true,
             "--gdb" => config.gdb = true,
-            "--kvm" => config.accel = Accel::Kvm,
-            "--no-kvm" => config.accel = Accel::Tcg,
+            "--kvm" => {
+                config.accel = Accel::Kvm;
+                accel_given = true;
+            }
+            "--no-kvm" => {
+                config.accel = Accel::Tcg;
+                accel_given = true;
+            }
+            "--no-disk" => no_disk = true,
+            "--disk" => {
+                i += 1;
+                let value = args.get(i).ok_or("--disk requires a path")?;
+                let path = PathBuf::from(value);
+                disk_choice = Some(if path.is_absolute() {
+                    path
+                } else {
+                    root().join(path)
+                });
+                disk_given = true;
+            }
             "--accel" => {
                 i += 1;
                 let value = args.get(i).ok_or("--accel requires kvm or tcg")?;
                 config.accel = Accel::parse(value)
                     .ok_or_else(|| format!("unknown --accel value `{value}`"))?;
+                accel_given = true;
             }
             "--smp" => {
                 i += 1;
                 config.smp = args
                     .get(i)
                     .and_then(|s| s.parse().ok())
-                    .ok_or("--smp requires a numeric argument")?;
+                    .filter(|count: &u32| *count > 0)
+                    .ok_or("--smp requires a positive integer")?;
             }
             "--cpu" => {
                 i += 1;
@@ -2166,15 +2199,137 @@ fn run_qemu(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    if no_disk && disk_given {
+        return Err("--disk and --no-disk are mutually exclusive".to_string());
+    }
+    if accel_given {
+        println!("xtask: accelerator: {} (forced)", config.accel.label());
+    } else {
+        config.accel = default_accel();
+    }
 
-    iso(&[])?;
+    // A product run gets a persistent disk by default; the legacy test image
+    // keeps its old no-disk default unless the user asks for one.
+    let disk = if no_disk {
+        None
+    } else if disk_given {
+        disk_choice
+    } else if test_image {
+        None
+    } else {
+        Some(root().join("target/centaur-root.img"))
+    };
+
+    if test_image {
+        step("build test image (release)");
+        iso_test(&[])?;
+    } else {
+        step("build product image (release)");
+        iso(&[])?;
+    }
+
+    if let Some(path) = &disk {
+        if path.exists() {
+            println!("xtask: disk: {} (existing)", path.display());
+        } else {
+            step("create run disk");
+            let disk_arg = path.display().to_string();
+            if test_image {
+                mkdisk(&[
+                    "--path".to_string(),
+                    disk_arg,
+                    "--size-mb".to_string(),
+                    "64".to_string(),
+                    "--full".to_string(),
+                    "--interactive".to_string(),
+                ])?;
+            } else {
+                mkdisk(&[
+                    "--product".to_string(),
+                    "--path".to_string(),
+                    disk_arg,
+                    "--size-mb".to_string(),
+                    "64".to_string(),
+                ])?;
+            }
+        }
+    }
+
     step("run");
     let mut cmd = qemu_command(&config, None)?;
+    if !config.headless {
+        let display = qemu_display()?;
+        if display == "sdl" {
+            println!("xtask: display: sdl (GTK unavailable)");
+        } else {
+            println!("xtask: display: {display}");
+        }
+        cmd.arg("-display").arg(display);
+    }
+    cmd.arg("-netdev")
+        .arg("user,id=net0,hostfwd=tcp::8080-:80,hostfwd=tcp::2222-:2222")
+        .arg("-device")
+        .arg("virtio-net-pci,netdev=net0");
+    if let Some(path) = &disk {
+        cmd.arg("-drive")
+            .arg(format!(
+                "if=none,id=run0,format=raw,file={}",
+                path.display()
+            ))
+            .arg("-device")
+            .arg("virtio-blk-pci,drive=run0");
+    }
+
     let status = cmd.status().map_err(|e| format!("run QEMU: {e}"))?;
     if status.success() {
         Ok(())
     } else {
         Err(format!("QEMU exited with status {status}"))
+    }
+}
+
+/// Print `cargo xtask run --help`.
+fn print_run_help() {
+    println!(
+        r#"
+CentaurOS product boot
+
+Usage: cargo xtask run [options]
+
+Options:
+  --test-image        boot the legacy development/test image instead of the product image
+  --disk PATH         attach a persistent CentaurFS disk; created on first use
+  --no-disk           do not attach a disk (the product default is target/centaur-root.img)
+  --bios              use SeaBIOS instead of UEFI/OVMF
+  --headless          no window; serial stays on stdio
+  --gdb               wait for a debugger (-s -S)
+  --smp N             virtual CPUs (default 4)
+  --kvm               force KVM
+  --no-kvm            force TCG
+  --accel kvm|tcg     accelerator (alternative to --kvm/--no-kvm)
+  --cpu MODEL         QEMU CPU model
+  -h, --help          this help
+
+Defaults: product image, GTK then SDL, 4 vCPUs, 1 GiB, user networking with
+hostfwd 8080->80 and 2222->2222, persistent disk target/centaur-root.img.
+"#
+    );
+}
+
+/// Pick a graphical QEMU backend: GTK when available, otherwise SDL.
+fn qemu_display() -> Result<&'static str, String> {
+    let output = Command::new("qemu-system-x86_64")
+        .args(["-display", "help"])
+        .output()
+        .map_err(|e| format!("probe QEMU displays: {e}"))?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    if text.lines().any(|line| line.trim() == "gtk") {
+        Ok("gtk")
+    } else if text.lines().any(|line| line.trim() == "sdl") {
+        Ok("sdl")
+    } else {
+        Err("neither GTK nor SDL display is available; use --headless".to_string())
     }
 }
 
@@ -4022,6 +4177,7 @@ fn run_product_session(
         bios: false,
         headless: true,
         gdb: false,
+        memory_mb: 512,
         smp,
         accel,
         cpu,
@@ -4250,6 +4406,7 @@ fn product_boot_case() -> Result<(), String> {
             return Err("product-boot: prompt disappeared from the serial log".to_string());
         }
     }
+    println!("qtest case 'product-boot' passed: product ISO, no test markers");
     Ok(())
 }
 
@@ -4305,6 +4462,7 @@ fn product_persist_case() -> Result<(), String> {
             read_prompt.as_millis(),
         );
     }
+    println!("qtest case 'product-persist' passed: file survived shutdown and reboot");
     Ok(())
 }
 
@@ -4606,6 +4764,7 @@ fn net_http_case_inner() -> Result<(), String> {
         bios: false,
         headless: true,
         gdb: false,
+        memory_mb: 512,
         smp: QTEST_SMP.load(Ordering::Relaxed),
         accel,
         cpu,
@@ -5625,6 +5784,7 @@ fn splash_screenshot_case(panic: bool) -> Result<(), String> {
         bios: false,
         headless: true,
         gdb: false,
+        memory_mb: 512,
         smp,
         accel,
         cpu: cpu.clone(),
@@ -5853,6 +6013,7 @@ fn run_qtest_full(
         bios: false,
         headless: true,
         gdb: false,
+        memory_mb: 512,
         smp,
         accel,
         cpu: selected_cpu,
@@ -6043,6 +6204,7 @@ fn crash_loop(args: &[String]) -> Result<(), String> {
             bios: false,
             headless: true,
             gdb: false,
+            memory_mb: 512,
             smp: 4,
             accel,
             cpu: None,
@@ -6689,6 +6851,7 @@ fn run_bench_vm(
         bios: false,
         headless: true,
         gdb: false,
+        memory_mb: 512,
         smp: 1,
         accel: if kvm { Accel::Kvm } else { Accel::Tcg },
         cpu: cpu.map(str::to_string),
@@ -7885,7 +8048,7 @@ fn qemu_command(config: &RunConfig, monitor: Option<&str>) -> Result<Command, St
     cmd.arg("-M")
         .arg("q35")
         .arg("-m")
-        .arg("512M")
+        .arg(format!("{}M", config.memory_mb))
         .arg("-cdrom")
         .arg(current_iso())
         .arg("-boot")

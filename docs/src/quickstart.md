@@ -86,17 +86,23 @@ cargo xtask run --bios  # legacy BIOS instead
 cargo xtask iso --test  # development/test image with the self-test driver
 ```
 
-`cargo xtask run` keeps the serial console on stdio and opens a graphical
-window for the framebuffer. Add `--headless` for a serial-only boot, `--gdb` to
-wait for a debugger, `--smp N` for more CPUs, or `--accel tcg` to force
-software emulation. Without `--accel`, xtask uses KVM when `/dev/kvm` is
-usable and prints which accelerator it chose. `--cpu host` pins KVM to the
-host CPU model; the default is QEMU's `qemu64`.
+`cargo xtask run` keeps the serial console on stdio, opens a GTK/SDL window,
+uses 4 vCPUs and 1 GiB, attaches user networking with `8080->80` and
+`2222->2222`, and reuses `target/centaur-root.img` as a persistent disk. Add
+`--headless` for serial-only, `--no-disk` for the initramfs product image,
+`--disk PATH` for another image, `--test-image` for the legacy test image,
+`--gdb` to wait for a debugger, or `--accel tcg` to force software emulation.
+Without `--accel`, xtask uses KVM when `/dev/kvm` is usable and prints the
+choice. `--cpu host` pins KVM to the host CPU model.
 
 ```sh
-cargo xtask run --accel kvm --cpu host --smp 4
+cargo xtask run --headless --no-kvm --smp 4
+cargo xtask run --disk qa.img
 cargo xtask qtest --matrix          # TCG qemu64/max and KVM host, -smp 1 and 4
 ```
+
+See [Booting CentaurOS](./booting.md) for the exact QEMU command lines,
+keyboard capture, networking, disk reset, and troubleshooting.
 
 ## Write a USB stick
 
