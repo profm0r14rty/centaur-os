@@ -49,6 +49,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing `/etc/services` and `/etc/interactive` path.
 - New ADR-0047 documents the boot configuration and PID-1 power broker.
 
+### Product qtests (Phase P0.3)
+
+- New `product-boot` qtest: builds the product ISO, waits for the fixed
+  `centaur> ` prompt on serial, injects `uname`, `ls`, `hwinfo`, and
+  `echo hi | wc` through the QEMU monitor, then issues `shutdown` and requires
+  ACPI power-off exit 0. Runs on KVM and TCG by default.
+- New `product-persist` qtest: builds a product CentaurFS disk with
+  `mkdisk --product`, writes `persist.txt`, shuts down, boots the same disk
+  again, reads the file back, and shuts down again.
+- The product harness records the host-side time from QEMU spawn to the first
+  prompt and prints `time_to_prompt_ms`. Product images still contain no test
+  markers, hooks, or debug-exit writes; assertions use shell output and QEMU
+  exit status only.
+- `mkdisk --product` writes product PID 1, the product utility set, and
+  `/etc/boot.toml`, with no test-only programs.
+- New ADR-0048 records the product-qtest harness and its timing semantics.
+
 ### Boot splash (Phase B2)
 
 - New `centaur-gfx` `no_std` crate: mask-validated `PixelFormat`, rectangle,

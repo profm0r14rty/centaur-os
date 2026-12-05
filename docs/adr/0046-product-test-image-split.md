@@ -34,8 +34,9 @@ runtime switch.
   Test-only binaries declare `required-features = ["selftest"]`, so a product
   build cannot emit them.
 - `cargo xtask iso` builds the product image. `cargo xtask iso --test` builds
-  the test image; `--features` implies `--test`. `qtest` always builds a test
-  image. `release` and `run` build product images.
+  the test image; `--features` implies `--test`. Ordinary `qtest` cases build a
+  test image; the P0.3 product cases are the explicit exception and build the
+  product ISO. `release` and `run` build product images.
 - `cargo xtask product-check`, also part of `check`, builds the kernel and
   product userland in isolated target directories (debug and release) and
   rejects any artifact containing `QTEST:`, qtest/self-test symbols,

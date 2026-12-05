@@ -32,6 +32,8 @@ const ISO_ROOT: &str = "iso_root";
 const ISO_OUTPUT: &str = "centaur.iso";
 /// Name of the kernel binary and of the crate.
 const KERNEL_BIN: &str = "chiron";
+/// Fixed product shell prompt used by the product qtests.
+const PRODUCT_PROMPT: &str = "centaur> ";
 /// Name of the userland `init` binary.
 const INIT_BIN: &str = "init";
 /// Every core utility built from `userland/tools`.
@@ -2367,6 +2369,8 @@ const DEFAULT_CASES: &[&str] = &[
     "splash-verbose",
     "splash-shell",
     "logcat",
+    "product-boot",
+    "product-persist",
 ];
 
 /// One qtest case function.
@@ -2437,6 +2441,8 @@ fn case_function(case: &str) -> Option<CaseFn> {
         "splash-verbose" => splash_verbose_case,
         "splash-shell" => splash_shell_case,
         "logcat" => logcat_case,
+        "product-boot" => product_boot_case,
+        "product-persist" => product_persist_case,
         _ => return None,
     };
     Some(function)
@@ -3940,6 +3946,366 @@ fn power_init_case() -> Result<(), String> {
     );
     POWEROFF_ISO.store(false, Ordering::Relaxed);
     result
+}
+
+/// One line typed into the product shell and a substring expected in the
+/// output before the next prompt.
+struct ProductStep {
+    command: &'static str,
+    expect: &'static str,
+}
+
+/// Serial state maintained by the product-session reader thread.
+struct ProductSerial {
+    text: String,
+    prompts: usize,
+    first_prompt: Option<Instant>,
+}
+
+/// Product cases run on KVM and TCG unless the caller forced one accelerator.
+fn product_accels() -> Result<Vec<Accel>, String> {
+    if let Some(accel) = QTEST_ACCEL.lock().ok().and_then(|guard| *guard) {
+        if accel == Accel::Kvm && !kvm_usable() {
+            return Err("product qtest requested KVM but /dev/kvm is unavailable".to_string());
+        }
+        return Ok(vec![accel]);
+    }
+    let mut accels = Vec::new();
+    if kvm_usable() {
+        accels.push(Accel::Kvm);
+    }
+    accels.push(Accel::Tcg);
+    Ok(accels)
+}
+
+/// Build the product ISO before a product case. An explicit `--iso` is used as
+/// supplied; otherwise the product profile is rebuilt without test features.
+fn ensure_product_iso() -> Result<(), String> {
+    if QTEST_ISO
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .is_some()
+    {
+        return Ok(());
+    }
+    iso(&[])
+}
+
+/// Boot the product image, wait for the fixed prompt, inject commands through
+/// the QEMU monitor, then issue `shutdown` and require QEMU exit 0.
+///
+/// Returns the full serial log and the host-side time from QEMU spawn to the
+/// first prompt.
+fn run_product_session(
+    name: &str,
+    accel: Accel,
+    steps: &[ProductStep],
+    disk: Option<&Path>,
+    timeout_secs: u64,
+) -> Result<(String, Duration), String> {
+    let cpu = QTEST_CPU.lock().ok().and_then(|guard| guard.clone());
+    let cpu_label = cpu
+        .clone()
+        .unwrap_or_else(|| "qemu64 (QEMU default)".to_string());
+    let smp = QTEST_SMP.load(Ordering::Relaxed);
+    remember_context(accel.label(), &cpu_label, smp);
+    step(&format!(
+        "qtest case '{name}' (headless UEFI, {}, cpu {cpu_label})",
+        accel.label()
+    ));
+
+    let socket = root().join(format!("target/qtest-{name}.mon"));
+    let _ = fs::remove_file(&socket);
+    let monitor_arg = format!("unix:{},server,nowait", socket.display());
+    let config = RunConfig {
+        bios: false,
+        headless: true,
+        gdb: false,
+        smp,
+        accel,
+        cpu,
+    };
+    let mut cmd = qemu_command(&config, Some(&monitor_arg))?;
+    if let Some(disk) = disk {
+        cmd.arg("-drive")
+            .arg(format!(
+                "if=none,id=product0,format=raw,file={}",
+                disk.display()
+            ))
+            .arg("-device")
+            .arg("virtio-blk-pci,drive=product0");
+    }
+    record_qemu_command(name, &cmd);
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .stdin(Stdio::null());
+
+    let log = root().join("target").join(format!("qtest-{name}.log"));
+    if let Some(parent) = log.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create log dir: {e}"))?;
+    }
+    let started = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn product QEMU: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "product QEMU has no serial pipe".to_string())?;
+    let state = Arc::new(Mutex::new(ProductSerial {
+        text: String::new(),
+        prompts: 0,
+        first_prompt: None,
+    }));
+    let reader_state = Arc::clone(&state);
+    let reader_log = log.clone();
+    let reader = thread::spawn(move || {
+        let Ok(mut file) = fs::File::create(&reader_log) else {
+            return;
+        };
+        let mut stdout = stdout;
+        let mut buffer = [0u8; 4096];
+        loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let _ = file.write_all(&buffer[..count]);
+                    let chunk = String::from_utf8_lossy(&buffer[..count]);
+                    if let Ok(mut state) = reader_state.lock() {
+                        state.text.push_str(&chunk);
+                        let prompts = state.text.matches(PRODUCT_PROMPT).count();
+                        state.prompts = prompts;
+                        if state.first_prompt.is_none() && prompts > 0 {
+                            state.first_prompt = Some(Instant::now());
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let deadline = started + Duration::from_secs(timeout_secs);
+    wait_product_prompts(&state, 1, &mut child, deadline, name)?;
+    let first_prompt = state
+        .lock()
+        .ok()
+        .and_then(|state| state.first_prompt)
+        .ok_or_else(|| format!("product case '{name}': first prompt timestamp missing"))?;
+    let time_to_prompt = first_prompt.saturating_duration_since(started);
+
+    let mut monitor = connect_monitor(&socket, deadline, name)?;
+    for step in steps {
+        let (offset, prompts) = state
+            .lock()
+            .map(|state| (state.text.len(), state.prompts))
+            .map_err(|_| format!("product case '{name}': serial state lock poisoned"))?;
+        monitor
+            .write_all(&sendkeys(&format!("{}\n", step.command)))
+            .map_err(|e| format!("inject `{}`: {e}", step.command))?;
+        monitor.flush().map_err(|e| format!("flush monitor: {e}"))?;
+        wait_product_prompts(&state, prompts + 1, &mut child, deadline, name)?;
+        if !step.expect.is_empty() {
+            let text = state
+                .lock()
+                .map(|state| state.text.clone())
+                .map_err(|_| format!("product case '{name}': serial state lock poisoned"))?;
+            let new_output = text.get(offset..).unwrap_or("");
+            if !new_output.contains(step.expect) {
+                return Err(format!(
+                    "product case '{name}': `{}` output did not contain `{}`:\n{}",
+                    step.command, step.expect, new_output
+                ));
+            }
+        }
+    }
+
+    monitor
+        .write_all(&sendkeys("shutdown\n"))
+        .map_err(|e| format!("inject shutdown: {e}"))?;
+    monitor
+        .flush()
+        .map_err(|e| format!("flush shutdown: {e}"))?;
+    let status = wait_product_exit(&mut child, deadline, name)?;
+    let _ = fs::remove_file(&socket);
+    let _ = reader.join();
+
+    if status.code() != Some(0) {
+        let text = state
+            .lock()
+            .map(|state| state.text.clone())
+            .unwrap_or_default();
+        return Err(format!(
+            "product case '{name}': expected ACPI power-off exit 0, got {status}\n{}",
+            tail(&text, 4000)
+        ));
+    }
+    let text = state
+        .lock()
+        .map(|state| state.text.clone())
+        .map_err(|_| format!("product case '{name}': serial state lock poisoned"))?;
+    Ok((text, time_to_prompt))
+}
+
+fn wait_product_prompts(
+    state: &Arc<Mutex<ProductSerial>>,
+    target: usize,
+    child: &mut std::process::Child,
+    deadline: Instant,
+    name: &str,
+) -> Result<(), String> {
+    loop {
+        if let Ok(state) = state.lock() {
+            if state.prompts >= target {
+                return Ok(());
+            }
+        }
+        if let Some(status) = child.try_wait().map_err(|e| format!("wait QEMU: {e}"))? {
+            let text = state
+                .lock()
+                .map(|state| state.text.clone())
+                .unwrap_or_default();
+            return Err(format!(
+                "product case '{name}': QEMU exited early with {status}\n{}",
+                tail(&text, 4000)
+            ));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "product case '{name}': timed out waiting for prompt"
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_product_exit(
+    child: &mut std::process::Child,
+    deadline: Instant,
+    name: &str,
+) -> Result<std::process::ExitStatus, String> {
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("wait QEMU: {e}"))? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "product case '{name}': timed out waiting for ACPI power-off"
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn tail(text: &str, limit: usize) -> &str {
+    let start = text.len().saturating_sub(limit);
+    text.get(start..).unwrap_or(text)
+}
+
+/// Boot the product image, run a few shell commands, and power off.
+fn product_boot_case() -> Result<(), String> {
+    ensure_product_iso()?;
+    for accel in product_accels()? {
+        let steps = [
+            ProductStep {
+                command: "uname",
+                expect: "CentaurOS",
+            },
+            ProductStep {
+                command: "ls",
+                expect: "bin",
+            },
+            ProductStep {
+                command: "hwinfo",
+                expect: "CentaurOS hardware report",
+            },
+            ProductStep {
+                command: "echo hi | wc",
+                expect: "words",
+            },
+        ];
+        let (log, time_to_prompt) = run_product_session(
+            &format!("product-boot-{}", accel.label().to_ascii_lowercase()),
+            accel,
+            &steps,
+            None,
+            180,
+        )?;
+        println!(
+            "product-boot: accelerator={} cpu={} time_to_prompt_ms={}",
+            accel.label(),
+            QTEST_CPU
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .unwrap_or_else(|| "qemu64 (QEMU default)".to_string()),
+            time_to_prompt.as_millis(),
+        );
+        if !log.contains(PRODUCT_PROMPT) {
+            return Err("product-boot: prompt disappeared from the serial log".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Create a file on a product CentaurFS disk, shut down, boot again, and read
+/// the file back.
+fn product_persist_case() -> Result<(), String> {
+    ensure_product_iso()?;
+    for accel in product_accels()? {
+        let disk = root().join(format!(
+            "target/product-persist-{}.img",
+            accel.label().to_ascii_lowercase()
+        ));
+        let _ = fs::remove_file(&disk);
+        mkdisk(&[
+            "--product".to_string(),
+            "--path".to_string(),
+            disk.display().to_string(),
+            "--size-mb".to_string(),
+            "64".to_string(),
+        ])?;
+        let write_steps = [ProductStep {
+            command: "echo persisted > persist.txt",
+            expect: "",
+        }];
+        let (_, write_prompt) = run_product_session(
+            &format!(
+                "product-persist-write-{}",
+                accel.label().to_ascii_lowercase()
+            ),
+            accel,
+            &write_steps,
+            Some(&disk),
+            240,
+        )?;
+        let read_steps = [ProductStep {
+            command: "cat persist.txt",
+            expect: "persisted",
+        }];
+        let (_, read_prompt) = run_product_session(
+            &format!(
+                "product-persist-read-{}",
+                accel.label().to_ascii_lowercase()
+            ),
+            accel,
+            &read_steps,
+            Some(&disk),
+            240,
+        )?;
+        println!(
+            "product-persist: accelerator={} first_prompt_ms={} second_prompt_ms={}",
+            accel.label(),
+            write_prompt.as_millis(),
+            read_prompt.as_millis(),
+        );
+    }
+    Ok(())
 }
 
 /// Translate text into QEMU monitor `sendkey` commands.
@@ -5818,6 +6184,7 @@ fn mkdisk(args: &[String]) -> Result<(), String> {
     let mut path = root().join("target/centaur-root.img");
     let mut megabytes = 16u64;
     let mut full = false;
+    let mut product = false;
     let mut interactive = false;
     let mut nettest = false;
     let mut fsstress_seconds = 20u64;
@@ -5825,6 +6192,7 @@ fn mkdisk(args: &[String]) -> Result<(), String> {
     while index < args.len() {
         match args[index].as_str() {
             "--full" => full = true,
+            "--product" => product = true,
             "--interactive" => interactive = true,
             "--net" => nettest = true,
             "--fsstress-seconds" => {
@@ -5852,6 +6220,15 @@ fn mkdisk(args: &[String]) -> Result<(), String> {
         }
         index += 1;
     }
+    if product {
+        if full || interactive || nettest {
+            return Err(
+                "--product cannot be combined with --full, --interactive, or --net".to_string(),
+            );
+        }
+        return mkdisk_product(&path, megabytes);
+    }
+
     step("build userland (release)");
     userland_package_in(None, "centaur-init", "build", &["--release"], &["selftest"])?;
     userland_package_in(
@@ -6028,6 +6405,65 @@ trace = false\n";
         megabytes,
         init_bytes.len(),
         reserved / 1024
+    );
+    Ok(())
+}
+
+/// Build a product CentaurFS image: product PID 1, product utilities, and
+/// `/etc/boot.toml`, with no test-only programs or markers.
+fn mkdisk_product(path: &Path, megabytes: u64) -> Result<(), String> {
+    step("build product userland (release)");
+    userland_package_in(None, "centaur-init", "build", &["--release"], &[])?;
+    userland_package_in(None, "centaur-utils", "build", &["--release"], &[])?;
+    let release = root().join("target/x86_64-centaur-user/release");
+    let init_bytes =
+        fs::read(release.join(INIT_BIN)).map_err(|e| format!("read product init: {e}"))?;
+    let boot_config =
+        fs::read(root().join("boot/boot.toml")).map_err(|e| format!("read boot.toml: {e}"))?;
+
+    step("mkfs-centaurfs (product)");
+    let total_bytes = megabytes as usize * 1024 * 1024;
+    let reserved = 64 * 1024;
+    let usable_bytes = total_bytes.saturating_sub(reserved);
+    let device = centaur_fs::mem::MemDevice::from_bytes(vec![0u8; usable_bytes], 512);
+    let mut filesystem =
+        centaur_fs::FileSystem::format(device.clone()).map_err(|e| format!("format: {e}"))?;
+    let bin = filesystem
+        .create(centaur_fs::ROOT_INO, "bin", centaur_fs::FileType::Directory)
+        .map_err(|e| format!("mkdir bin: {e}"))?;
+    let init = filesystem
+        .create(bin, "init", centaur_fs::FileType::File)
+        .map_err(|e| format!("create init: {e}"))?;
+    filesystem
+        .write(init, 0, &init_bytes)
+        .map_err(|e| format!("write init: {e}"))?;
+    for binary in PRODUCT_BINS {
+        let bytes =
+            fs::read(release.join(binary)).map_err(|e| format!("read product {binary}: {e}"))?;
+        put_image_file(&mut filesystem, bin, binary, &bytes)?;
+    }
+    let etc = filesystem
+        .create(centaur_fs::ROOT_INO, "etc", centaur_fs::FileType::Directory)
+        .map_err(|e| format!("mkdir etc: {e}"))?;
+    put_image_file(&mut filesystem, etc, "boot.toml", &boot_config)?;
+    put_image_file(&mut filesystem, etc, "hello.txt", b"hello from disk\n")?;
+    filesystem.fsync().map_err(|e| format!("fsync: {e}"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create disk dir: {e}"))?;
+    }
+    fs::write(path, device.image()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    file.set_len(total_bytes as u64)
+        .map_err(|e| format!("size {}: {e}", path.display()))?;
+    println!(
+        "product centaurfs image {} ({} MiB, init {} bytes, {} utilities)",
+        path.display(),
+        megabytes,
+        init_bytes.len(),
+        PRODUCT_BINS.len(),
     );
     Ok(())
 }

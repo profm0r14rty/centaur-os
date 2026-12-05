@@ -44,7 +44,8 @@ the shell if it exits. `shutdown` and `reboot` work from the shell.
 
 > `cargo xtask iso` builds the **product** image. Use `cargo xtask iso --test`
 > for the development image with the kernel and PID-1 self-test driver.
-> `cargo xtask qtest` always builds test images.
+> Ordinary `cargo xtask qtest` cases build test images; `product-boot` and
+> `product-persist` build and drive the product ISO.
 
 ## Build from source
 

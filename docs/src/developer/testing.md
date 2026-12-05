@@ -25,10 +25,11 @@ cargo audit
 
 ## Boot tests (`qtest`)
 
-`cargo xtask qtest` builds the real test ISO, boots it headless under QEMU with
-`isa-debug-exit`, and checks both serial markers and the QEMU exit code. Product
-images contain none of those markers or hooks; they are selected only by
-`cargo xtask iso --test`, `run --test-image`, and the qtest harness.
+Ordinary `cargo xtask qtest` cases build the test ISO, boot it headless under
+QEMU with `isa-debug-exit`, and check serial markers plus the QEMU exit code.
+The `product-boot` and `product-persist` cases build the product ISO instead and
+drive it through the serial console; they never expect a marker or a debug-exit
+code.
 
 ## Product/test boundary
 
@@ -38,6 +39,21 @@ rejects every artifact containing `QTEST:`, qtest/self-test symbols,
 `isa_debug_exit`, `BOOTSTEP`, or `BENCH:`, and fails if `cargo tree -e features`
 shows `selftest`, any `qtest-*`, `checkpoints`, or `lockdep`. The ADR is
 [ADR-0046](../../adr/0046-product-test-image-split.md).
+
+### Product qtests
+
+`product-boot` waits for the fixed `centaur> ` prompt on serial, then injects
+`uname`, `ls`, `hwinfo`, and `echo hi | wc` through the QEMU monitor and finally
+`shutdown`. It requires ACPI power-off exit 0. `product-persist` builds a product
+CentaurFS disk, writes `persist.txt`, shuts down, boots the same disk again,
+reads the file, and shuts down again.
+
+Both cases run on KVM and TCG by default; `--accel` restricts them to one. The
+harness records the host-side time from QEMU spawn to the first prompt and
+prints `time_to_prompt_ms`. The product binary contains no test marker, so the
+assertions come only from the shell output and the QEMU exit status. The product
+ISO is built by `cargo xtask iso`; an explicit `qtest --iso` is used as supplied.
+See [ADR-0048](../../adr/0048-product-qtests.md).
 
 ### Splash screenshots
 
@@ -193,6 +209,8 @@ cargo xtask qtest --case sysfuzz
 | `bootprofile` | 63 | boot-time Hoofprint event profile |
 | `cpu-max` | 33 | normal boot on `-cpu max` (SMEP/SMAP present) |
 | `pat` | 65 | IA32_PAT programming and readback |
+| `product-boot` | 0 | product shell, four commands, and ACPI power-off |
+| `product-persist` | 0 | product file write, shutdown, reboot, and read back |
 
 `cargo xtask crash-loop --iterations N` SIGKILLs QEMU while `fsstress` is
 running, runs `cfsck --repair` on the same image, and then requires a second

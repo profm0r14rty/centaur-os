@@ -158,7 +158,7 @@ cd centaur-os
 cargo xtask check       # fmt, clippy, host tests, kernel build, product-check
 cargo xtask run         # build the product ISO and boot it (UEFI)
 cargo xtask iso --test  # development/test image with the self-test driver
-cargo xtask qtest       # the full boot/test matrix (always test images)
+cargo xtask qtest       # boot/test matrix (product cases use the product ISO)
 ```
 
 See [Build from source](docs/src/developer/build.md),

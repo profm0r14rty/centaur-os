@@ -32,15 +32,16 @@ cargo xtask run                # build the product ISO and boot under QEMU
 cargo xtask run --bios --headless --no-kvm
 cargo xtask check              # the local gate, including product-check
 cargo xtask product-check      # prove the product binaries contain no tests
-cargo xtask qtest              # the full boot/test matrix (always test images)
+cargo xtask qtest              # boot/test matrix (product cases use the product ISO)
 ```
 
 `iso` builds the product image by default. It enables no kernel or userland
 test feature and ships only the product utility set. `iso --test` builds the
 legacy development image used by the qtests, with `selftest`, `checkpoints`,
-`/etc/interactive`, `/etc/poweroff`, and the test utilities. `qtest` always
-builds a test image, even when `--iso` is not supplied. `release` and `run`
-build product images.
+`/etc/interactive`, `/etc/poweroff`, and the test utilities. Ordinary `qtest`
+cases build a test image, even when `--iso` is not supplied; `product-boot` and
+`product-persist` build the product ISO. `release` and `run` build product
+images.
 
 The kernel is built with the `x86_64-centaur-kernel` target and linked by
 `kernel/linker.ld` as a static PIE at `0xffffffff80000000`. Userland is built
