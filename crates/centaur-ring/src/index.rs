@@ -34,6 +34,7 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::test_config::proptest_cases(256)))]
         #[test]
         fn used_never_exceeds_capacity_for_valid_indices(
             head in 0u32..=u32::MAX,

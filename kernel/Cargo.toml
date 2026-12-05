@@ -3,6 +3,7 @@ name = "chiron"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "The Chiron kernel for CentaurOS"
 
 [dependencies]

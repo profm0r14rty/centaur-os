@@ -3,6 +3,7 @@ name = "centaur-init"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "CentaurOS PID 1: prints a banner and exits"
 
 [[bin]]

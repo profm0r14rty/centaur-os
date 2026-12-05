@@ -311,6 +311,10 @@ impl<const WORDS: usize> BitmapAllocator<WORDS> {
             let Some(start) = self.find_free(candidate) else {
                 break;
             };
+            // `find_free` returns the first free frame at or after `candidate`;
+            // it is not necessarily aligned. Round the run start up so the
+            // returned address honours the documented `align` contract.
+            let start = start.div_ceil(align_frames) * align_frames;
             if start >= limit {
                 break;
             }
@@ -622,6 +626,18 @@ mod tests {
     }
 
     #[test]
+    fn contiguous_allocation_aligns_past_an_unaligned_free_frame() {
+        let mut allocator = allocator();
+        // Make frame 0 used so the first free frame is frame 1, which is not
+        // aligned to eight frames. The returned run must still be aligned.
+        assert_eq!(allocator.alloc_frame().unwrap().frame_number(), 0);
+        let base = allocator
+            .alloc_contiguous(2, 8 * PAGE_SIZE, false)
+            .expect("aligned run");
+        assert_eq!(base.frame_number(), 8);
+    }
+
+    #[test]
     fn reclaim_only_happens_once() {
         let mut allocator = BitmapAllocator::<16>::new();
         allocator
@@ -651,9 +667,13 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::test_config::proptest_cases(256)))]
         #[test]
         fn random_sequences_never_duplicate_frames(
-            operations in proptest::collection::vec((0u8..5, 0u64..600), 1..400)
+            operations in proptest::collection::vec(
+                (0u8..5, 0u64..600),
+                1..crate::test_config::proptest_size(400),
+            )
         ) {
             let mut allocator = allocator();
             let mut live = HashSet::new();

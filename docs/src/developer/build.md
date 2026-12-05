@@ -20,6 +20,13 @@ targets a custom JSON target specification and builds `core`, `alloc`, and
 `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`, and the `limine`
 tool. It defaults to `/usr/share/limine`.
 
+`cargo xtask doctor` prints the QEMU version, accelerators, chosen OVMF pair,
+every rejected firmware candidate, the ISO/mtools/Limine versions, `/dev/kvm`
+state, and free disk. It exits non-zero when a tool required by `--job` is
+missing. Firmware discovery reads QEMU's `*.json` descriptors first and falls
+back to same-size filename pairs; `CENTAUR_OVMF_CODE` and `CENTAUR_OVMF_VARS`
+override both (ADR-0053).
+
 ## Commands
 
 ```sh
@@ -75,7 +82,8 @@ The gate intentionally does not run QEMU; `cargo xtask qtest` does that. See
 - **`limine: command not found`** — put `$LIMINE_DIR` on `PATH` or set
   `LIMINE_DIR` to the build directory.
 - **No OVMF** — install `ovmf` (Debian/Ubuntu) or `edk2-ovmf` (Fedora); or use
-  `cargo xtask run --bios`.
+  `cargo xtask run --bios`. `cargo xtask doctor` lists every firmware candidate
+  it rejected and why.
 - **KVM does not boot** — the bench and test tools fall back to TCG. Force it
   with `--no-kvm`; timing numbers are only comparable within one accelerator.
 - **The ISO is stale** — `cargo xtask iso` removes and recreates `iso_root/`

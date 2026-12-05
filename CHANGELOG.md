@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - Phase R8
 
+### CI without KVM (Phase C1)
+
+- `xtask` discovers OVMF through QEMU firmware descriptors (Arch, Ubuntu 24.04,
+  Fedora layouts; fixture-tested), with same-size filename fallbacks and
+  `CENTAUR_OVMF_CODE`/`CENTAUR_OVMF_VARS` overrides. The old hard-coded
+  `OVMF_VARS.fd` probe is gone (ADR-0053).
+- `cargo xtask doctor` reports QEMU, accelerators, the chosen and rejected
+  firmware candidates, xorriso, mtools, Limine, `/dev/kvm`, and free disk.
+- Push CI is split into `check`, curated TCG `qtest-core`, `docs`,
+  `supply-chain`, and `miri-fast`; the full TCG sweep, full Miri, external link
+  checks, and fuzz smoke moved to the scheduled workflow. The KVM benchmark job
+  was removed and replaced by `ci-bench-schema` fixtures.
+- `crates/test-config.rs` cuts property and loop budgets under Miri;
+  `ci-miri-fast` covers the unsafe-bearing crates, `ci-miri-full` stays weekly.
+- `pin-project-lite` moved past the yanked 0.2.18; every workspace crate is
+  `publish = false`, deny bans registry wildcards while allowing path
+  dependencies, and Dependabot now groups cargo and action updates.
+- `ci/Dockerfile` plus `cargo xtask ci-container <job>` reproduce a hosted
+  runner without `/dev/kvm`.
+- Fixed the Docs job: mdbook 0.5.4 matches mdbook-mermaid 0.17.1, a private
+  intra-doc link in `centaur-vfs` and two kernel intra-doc links no longer trip
+  `RUSTDOCFLAGS=-D warnings`, and `typos` no longer scans the binary splash PPM
+  fixture.
+- `centaur-mm::alloc_contiguous` now rounds the *run start* up to the requested
+  alignment, not just the search cursor. Hosted-runner QEMU 8.2 exposed this in
+  the frame-allocator self-test (frame 0 is not free there).
+
 ### Regression hunt and ABI hardening (Phase F1)
 
 - `cargo xtask bisect-case <case> [--smp N]` builds the checkout and runs one

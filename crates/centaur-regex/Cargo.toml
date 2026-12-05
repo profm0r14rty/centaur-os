@@ -3,6 +3,7 @@ name = "centaur-regex"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "CentaurOS linear-time Thompson NFA regular expressions"
 
 [dev-dependencies]

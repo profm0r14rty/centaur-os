@@ -8,7 +8,7 @@
 //!
 //! Decoded events go into a fixed-size [`EventQueue`] inside an
 //! [`InputDevice`]. A handle to that device is a normal kernel object
-//! ([`KernelObject::Input`]), so userland reads events through the
+//! (`KernelObject::Input`), so userland reads events through the
 //! `input_read` syscall rather than touching the controller.
 //!
 //! The optional PS/2 mouse is deliberately left disabled; the packet decoder

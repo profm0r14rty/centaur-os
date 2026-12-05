@@ -3,6 +3,7 @@ name = "centaur-ring"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Submission/completion ring layout, codecs, and ordering model"
 
 [dev-dependencies]

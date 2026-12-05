@@ -3,6 +3,7 @@ name = "centaur-utils"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "CentaurOS core utilities, shell, log service, and fetch"
 
 [lib]

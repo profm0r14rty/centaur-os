@@ -18,6 +18,10 @@
 // `--cfg loom` is supplied through RUSTFLAGS for the model-check tests.
 #![allow(unexpected_cfgs)]
 
+#[cfg(test)]
+#[path = "../../test-config.rs"]
+mod test_config;
+
 extern crate alloc;
 
 use alloc::vec::Vec;
@@ -422,8 +426,12 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::test_config::proptest_cases(256)))]
         #[test]
-        fn every_timer_fires_exactly_once(delays in prop::collection::vec(0u64..50_000, 1..40)) {
+        fn every_timer_fires_exactly_once(delays in prop::collection::vec(
+                0u64..crate::test_config::iterations(50_000) as u64,
+                1..40,
+            )) {
             let mut wheel = TimerWheel::new(0);
             let mut expected: Vec<u64> = delays.to_vec();
             expected.sort_unstable();
@@ -431,7 +439,7 @@ mod tests {
                 wheel.insert(delay, id as u64);
             }
             let mut ids = Vec::new();
-            for tick in 1..=50_000u64 {
+            for tick in 1..=crate::test_config::iterations(50_000) as u64 {
                 for timer in wheel.advance(tick) {
                     ids.push(timer.id);
                 }
@@ -998,6 +1006,7 @@ mod smp_proptests {
     use proptest::prelude::*;
 
     proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::test_config::proptest_cases(256)))]
         #[test]
         fn run_queue_never_loses_or_duplicates(ids in prop::collection::vec(0u64..64, 0..32)) {
             let mut queue = RunQueue::<64>::new();

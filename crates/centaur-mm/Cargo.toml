@@ -3,6 +3,7 @@ name = "centaur-mm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Host-testable physical memory and page-table core for Chiron"
 
 [dev-dependencies]

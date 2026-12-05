@@ -265,8 +265,15 @@ MIRIFLAGS=-Zmiri-disable-isolation cargo miri test -p centaur-fs
 ```
 
 The weekly workflow runs each fuzz target for five minutes. `centaur-lock` is
-excluded from Miri because its IRQ wrappers use inline assembly; loom covers
-that protocol instead.
+excluded from full Miri because its IRQ wrappers use inline assembly; loom
+covers that protocol instead. The per-crate test budget lives in
+`crates/test-config.rs`, which is included with `#[path]` rather than a new
+dependency: under `cfg(miri)` it cuts property cases, collection sizes, and
+explicit loop counts.
+
+`cargo xtask ci-miri-fast` covers the unsafe-bearing crates (`cap`, `ring`,
+`lock`, `mm`, `sched`, `fs`, `abi`, `vfs`) in the push-CI budget.
+`cargo xtask ci-miri-full` keeps the long budgets and runs weekly.
 
 ## Benchmarks
 
@@ -278,6 +285,30 @@ This boots a benchmark image, collects in-guest TSC measurements plus host boot
 time, and writes `target/bench.json` and `target/bench.md`. With
 `--update-docs` it also updates `docs/benchmarks.md`. Never compare numbers
 from different accelerators (KVM versus TCG) or different host CPUs.
+
+Benchmarks need KVM and a quiet host, so they are not a push-CI gate.
+`cargo xtask ci-bench-schema` runs the generator against
+`tests/fixtures/bench_input.txt` and compares the JSON and Markdown with
+`bench_expected.json`/`bench_expected.md`.
+
+## CI jobs
+
+Every job starts with `cargo xtask ci-doctor --job <name>`, which writes
+`target/doctor-<job>.txt`; that report is uploaded as an artifact. Push CI has:
+
+| Job | Command | Notes |
+| --- | --- | --- |
+| check | `cargo xtask ci-check` | target 15 min |
+| qtest-core | `cargo xtask ci-qtest-core` | curated TCG list, target 25 min |
+| docs | `cargo xtask ci-docs` | internal links only |
+| supply-chain | `cargo xtask ci-supply-chain` | `cargo deny --locked check` + audit |
+| miri-fast | `cargo xtask ci-miri-fast` | unsafe-bearing crates, target 15 min |
+
+The scheduled workflow runs `ci-qtest-full-tcg` nightly, and
+`ci-miri-full`, `ci-fuzz-smoke --seconds 300`, and `ci-linkcheck-external`
+weekly. `cargo xtask ci-container <job>` runs the same command in
+`ci/Dockerfile`, which reproduces a hosted runner; it does not receive
+`/dev/kvm`, so qtests take the TCG path.
 
 ## CI jobs
 

@@ -3,6 +3,7 @@ name = "centaur-manifest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Application manifests, capability policy, and attenuation for CentaurOS"
 
 [dependencies]

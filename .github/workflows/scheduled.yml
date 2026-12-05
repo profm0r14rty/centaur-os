@@ -1,0 +1,165 @@
+name: Scheduled
+
+on:
+  schedule:
+    # Nightly: the full qtest sweep on TCG. It may run for hours.
+    - cron: "0 3 * * *"
+    # Weekly (Monday): long-form Miri, fuzz smoke, and external links.
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduled-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  qtest-full-tcg:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 3 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 480
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf xorriso mtools
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly-2026-11-26
+          components: rust-src, llvm-tools-preview
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          shared-key: centaur-ci
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: limine-cache
+        with:
+          path: limine-binary
+          key: limine-v12.11.1-493312624a0a7a3afadcf8e9993f5418a87258d6b54f9d7ebb914037fe089220
+      - name: Fetch Limine (pinned release + checksum)
+        if: steps.limine-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -sSL \
+            https://github.com/limine-bootloader/limine/releases/download/v12.11.1/limine-binary.tar.xz \
+            -o limine-binary.tar.xz
+          echo "493312624a0a7a3afadcf8e9993f5418a87258d6b54f9d7ebb914037fe089220  limine-binary.tar.xz" \
+            | sha256sum -c -
+          tar -xf limine-binary.tar.xz
+          make -C limine-binary
+      - name: Expose Limine to xtask
+        run: |
+          echo "LIMINE_DIR=$PWD/limine-binary" >> "$GITHUB_ENV"
+          echo "$PWD/limine-binary" >> "$GITHUB_PATH"
+      - name: Doctor
+        run: cargo xtask ci-doctor --job qtest-full-tcg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: doctor-qtest-full-${{ github.sha }}
+          path: target/doctor-*.txt
+          retention-days: 14
+          if-no-files-found: warn
+      # No /dev/kvm on hosted runners: this is deliberately TCG.
+      - name: Full boot suite (TCG)
+        run: cargo xtask ci-qtest-full-tcg
+      - name: Upload qtest reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qtest-full-report-${{ github.sha }}
+          path: |
+            target/qtest-report.json
+            target/qtest-report.xml
+            target/qtest-failures/
+          retention-days: 14
+          if-no-files-found: warn
+
+  miri-full:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 4 * * 1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly-2026-11-26
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          shared-key: centaur-ci
+      - name: Doctor
+        run: cargo xtask ci-doctor --job miri-full
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: doctor-miri-full-${{ github.sha }}
+          path: target/doctor-*.txt
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Miri over every host-testable crate
+        run: cargo xtask ci-miri-full
+
+  fuzz-smoke:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 4 * * 1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly-2026-11-26
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          workspaces: |
+            .
+            fuzz
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Doctor
+        run: cargo xtask ci-doctor --job fuzz-smoke
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: doctor-fuzz-${{ github.sha }}
+          path: target/doctor-*.txt
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Fuzz smoke (five minutes per target)
+        run: cargo xtask ci-fuzz-smoke --seconds 300
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-artifacts-${{ github.sha }}
+          path: fuzz/artifacts/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  linkcheck-external:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 4 * * 1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly-2026-11-26
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          shared-key: centaur-ci
+      - name: Doctor
+        run: cargo xtask ci-doctor --job check
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: doctor-linkcheck-${{ github.sha }}
+          path: target/doctor-*.txt
+          retention-days: 14
+          if-no-files-found: warn
+      - name: External link check
+        run: cargo xtask ci-linkcheck-external

@@ -3,6 +3,7 @@ name = "centaur-elf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Bounds-checked ELF64 parser for the Chiron kernel's program loader"
 
 [dependencies]

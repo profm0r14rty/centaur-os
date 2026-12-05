@@ -1,0 +1,12 @@
+# Representative input for the benchmark JSON/Markdown schema check.
+# Format: key=value; list values are comma-separated. This is not a timing
+# result: it only pins the shape of the generated documents.
+runs=3
+kvm=false
+cpu_model=qemu64
+qemu=QEMU emulator version 11.1.4
+date=1764979200
+host_boot_ms=120.0,130.0,140.0
+page_fault_ns=900.0,950.0,1000.0
+tcp_loopback_mbps=800.0,810.0,820.0
+cfs_virtio_iops=1000.0,1010.0,1020.0

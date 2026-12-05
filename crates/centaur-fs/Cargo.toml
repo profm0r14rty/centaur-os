@@ -3,6 +3,7 @@ name = "centaur-fs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "CentaurFS: copy-on-write B+tree filesystem with snapshots"
 
 [dependencies]

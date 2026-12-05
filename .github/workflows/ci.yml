@@ -21,14 +21,12 @@ env:
   RUST_CACHE_SHARED_KEY: centaur-ci
 
 jobs:
-  check-and-qtest:
+  check:
+    # Target: 15 minutes. Hosted runners are slow, so the hard stop is 25.
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf xorriso mtools
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: nightly-2026-11-26
@@ -36,79 +34,22 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           shared-key: ${{ env.RUST_CACHE_SHARED_KEY }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        id: limine-cache
-        with:
-          path: limine-binary
-          key: limine-v12.11.1-493312624a0a7a3afadcf8e9993f5418a87258d6b54f9d7ebb914037fe089220
-      - name: Fetch Limine (pinned release + checksum)
-        if: steps.limine-cache.outputs.cache-hit != 'true'
-        run: |
-          curl -sSL \
-            https://github.com/limine-bootloader/limine/releases/download/v12.11.1/limine-binary.tar.xz \
-            -o limine-binary.tar.xz
-          echo "493312624a0a7a3afadcf8e9993f5418a87258d6b54f9d7ebb914037fe089220  limine-binary.tar.xz" \
-            | sha256sum -c -
-          tar -xf limine-binary.tar.xz
-          make -C limine-binary
-      - name: Expose Limine to xtask
-        run: |
-          echo "LIMINE_DIR=$PWD/limine-binary" >> "$GITHUB_ENV"
-          echo "$PWD/limine-binary" >> "$GITHUB_PATH"
-
-      # Every build/test step is an xtask command so CI and a developer
-      # workstation run exactly the same code.
-      - name: Check (fmt, clippy, tests, kernel build)
-        run: cargo xtask ci-check
-      - name: Boot tests (TCG; GitHub runners have no /dev/kvm)
-        run: cargo xtask ci-qtest
-      - name: Upload qtest reports
+      - name: Doctor
+        run: cargo xtask ci-doctor --job check
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: qtest-report-${{ github.sha }}
-          path: |
-            target/qtest-report.json
-            target/qtest-report.xml
-            target/qtest-failures/
+          name: doctor-check-${{ github.sha }}
+          path: target/doctor-*.txt
+          retention-days: 14
           if-no-files-found: warn
+      - name: Check (fmt, clippy, tests, loom, unsafe audit, kernel build)
+        run: cargo xtask ci-check
 
-  miri:
+  qtest-core:
+    # Target: 25 minutes of TCG boots. The hard stop is 40.
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: nightly-2026-11-26
-          components: miri, rust-src
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        with:
-          shared-key: ${{ env.RUST_CACHE_SHARED_KEY }}
-      - name: Miri over every host-testable crate
-        run: cargo xtask ci-miri
-
-  supply-chain:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: nightly-2026-11-26
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        with:
-          shared-key: ${{ env.RUST_CACHE_SHARED_KEY }}
-      - name: Install cargo-deny and cargo-audit
-        run: |
-          cargo install cargo-deny --locked
-          cargo install cargo-audit --locked
-      - name: Dependency policy and advisory audit
-        run: cargo xtask ci-supply-chain
-
-  benchmarks:
-    runs-on: ubuntu-latest
-    # Benchmarks are trend data, not a correctness gate. Run them on main and
-    # on demand so a noisy shared runner cannot fail a pull request.
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install system dependencies
@@ -141,13 +82,77 @@ jobs:
         run: |
           echo "LIMINE_DIR=$PWD/limine-binary" >> "$GITHUB_ENV"
           echo "$PWD/limine-binary" >> "$GITHUB_PATH"
-      - name: Run benchmarks
-        run: cargo xtask ci-bench
-      - name: Upload benchmark JSON
+      - name: Doctor
+        run: cargo xtask ci-doctor --job qtest-core
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: doctor-qtest-core-${{ github.sha }}
+          path: target/doctor-*.txt
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Boot tests (curated TCG list, tests/ci-core.txt)
+        run: cargo xtask ci-qtest-core
+      - name: Upload qtest reports
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: benchmarks-${{ github.sha }}
+          name: qtest-core-report-${{ github.sha }}
           path: |
-            target/bench.json
-            target/bench.md
-          if-no-files-found: error
+            target/qtest-report.json
+            target/qtest-report.xml
+            target/qtest-failures/
+          retention-days: 14
+          if-no-files-found: warn
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly-2026-11-26
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          shared-key: ${{ env.RUST_CACHE_SHARED_KEY }}
+      - name: Install cargo-deny and cargo-audit
+        run: |
+          cargo install cargo-deny --locked
+          cargo install cargo-audit --locked
+      - name: Doctor
+        run: cargo xtask ci-doctor --job supply-chain
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: doctor-supply-chain-${{ github.sha }}
+          path: target/doctor-*.txt
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Dependency policy and advisory audit
+        run: cargo xtask ci-supply-chain
+
+  miri-fast:
+    # Target: 15 minutes over the unsafe-bearing crates.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly-2026-11-26
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          shared-key: ${{ env.RUST_CACHE_SHARED_KEY }}
+      - name: Doctor
+        run: cargo xtask ci-doctor --job miri-fast
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: doctor-miri-fast-${{ github.sha }}
+          path: target/doctor-*.txt
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Miri over unsafe-bearing crates
+        run: cargo xtask ci-miri-fast

@@ -568,9 +568,13 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::test_config::proptest_cases(256)))]
         #[test]
         fn random_alloc_free_never_overlaps(
-            operations in proptest::collection::vec((0u8..4, 1usize..5000, 0u8..6), 1..300)
+            operations in proptest::collection::vec(
+                (0u8..4, 1usize..crate::test_config::proptest_size(5000), 0u8..6),
+                1..crate::test_config::proptest_size(300),
+            )
         ) {
             let mut heap = heap();
             let mut live: Vec<(u64, usize, usize)> = Vec::new();

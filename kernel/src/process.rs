@@ -1,7 +1,7 @@
 //! Process model and the ELF program loader.
 //!
 //! A [`Process`] owns its user [`AddressSpace`] and is stored in a boxed
-//! registry so its address stays stable while [`Thread`](crate::thread::Thread)
+//! registry so its address stays stable while [`Thread`]
 //! objects hold raw pointers to it. The loader parses an ELF image with
 //! [`centaur_elf`], maps each `PT_LOAD` segment with its exact permissions, and
 //! builds a guard-paged user stack at a randomized base containing `argc`,

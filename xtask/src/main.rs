@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod firmware;
+
 /// Name of the custom target JSON, relative to the workspace root.
 const KERNEL_TARGET: &str = "targets/x86_64-centaur-kernel.json";
 /// Name of the userland target JSON, relative to the workspace root.
@@ -211,6 +214,9 @@ static QTEST_CPU: Mutex<Option<String>> = Mutex::new(None);
 static QTEST_MATRIX_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Effective accelerator/CPU/SMP of the most recent QEMU boot, for reports.
 static QTEST_LAST_CONTEXT: Mutex<Option<(String, String, u32)>> = Mutex::new(None);
+/// Upper bound (seconds) applied to every QEMU deadline in the current case.
+/// Zero means "use the case's own timeout".
+static QTEST_TIMEOUT_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Every qtest run in this process, used for the JSON/JUnit reports.
 static CASE_RECORDS: Mutex<Vec<CaseRecord>> = Mutex::new(Vec::new());
 
@@ -277,6 +283,16 @@ fn default_accel() -> Accel {
     } else {
         println!("xtask: accelerator: TCG (/dev/kvm is unavailable)");
         Accel::Tcg
+    }
+}
+
+/// Apply the per-case timeout cap from `tests/ci-core.txt`, if one is set.
+fn capped_timeout(requested: u64) -> u64 {
+    let cap = QTEST_TIMEOUT_CAP.load(Ordering::Relaxed);
+    if cap == 0 {
+        requested
+    } else {
+        requested.min(cap)
     }
 }
 
@@ -556,12 +572,21 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("product-check") => product_check(),
         Some("ci-check") => ci_check(),
         Some("ci-qtest") => ci_qtest(),
+        Some("ci-qtest-core") => ci_qtest_core(),
+        Some("ci-qtest-full-tcg") => ci_qtest_full_tcg(),
         Some("ci-miri") => ci_miri(),
+        Some("ci-miri-fast") => ci_miri_fast(),
+        Some("ci-miri-full") => ci_miri_full(),
         Some("ci-supply-chain") => ci_supply_chain(),
         Some("ci-docs") => ci_docs(),
+        Some("ci-linkcheck-external") => ci_linkcheck_external(),
         Some("ci-fuzz-smoke") => ci_fuzz_smoke(&args[1..]),
         Some("ci-bench") => ci_bench(&args[1..]),
+        Some("ci-bench-schema") => ci_bench_schema(),
         Some("ci-release-dry-run") => ci_release_dry_run(&args[1..]),
+        Some("ci-container") => ci_container(&args[1..]),
+        Some("ci-doctor") => ci_doctor(&args[1..]),
+        Some("doctor") => doctor(&args[1..]),
         Some("iso") => iso(&args[1..]),
         Some("run") => run_qemu(&args[1..]),
         Some("qtest") => qtest(&args[1..]),
@@ -587,7 +612,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("release") => release(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|fmt|clippy|test|check|product-check|ci-check|ci-qtest|ci-miri|ci-supply-chain|ci-docs|ci-fuzz-smoke|ci-bench|ci-release-dry-run|iso|run|qtest|phase-gate|bisect-case|bisect-plan|abi-check|loom|disk|mkdisk|bench|crash-loop|symbolize|gen-syscall-docs|gen-utility-docs|docs|linkcheck|brand-check|release>"
+                "usage: cargo xtask <build|fmt|clippy|test|check|product-check|ci-check|ci-qtest|ci-qtest-core|ci-qtest-full-tcg|ci-miri|ci-miri-fast|ci-miri-full|ci-supply-chain|ci-docs|ci-fuzz-smoke|ci-bench|ci-bench-schema|ci-release-dry-run|ci-container|ci-doctor|doctor|iso|run|qtest|phase-gate|bisect-case|bisect-plan|abi-check|loom|disk|mkdisk|bench|crash-loop|symbolize|gen-syscall-docs|gen-utility-docs|docs|linkcheck|brand-check|release>"
             );
             Err("unknown or missing subcommand".to_string())
         }
@@ -945,8 +970,172 @@ fn ci_qtest() -> Result<(), String> {
     qtest(&["--case".to_string(), "all".to_string()])
 }
 
+/// One case in `tests/ci-core.txt`.
+struct CiCase {
+    name: String,
+    smp: u32,
+    timeout_secs: u64,
+}
+
+/// `ci-qtest-core` — the small TCG sweep that fits a hosted runner.
+///
+/// The list lives in `tests/ci-core.txt` so a developer can run exactly the
+/// same cases locally. Each case carries its own vCPU count and timeout; the
+/// timeout caps the per-QEMU deadline inside the case implementation.
+fn ci_qtest_core() -> Result<(), String> {
+    let cases = read_ci_core_cases()?;
+    if let Ok(mut guard) = QTEST_ACCEL.lock() {
+        *guard = Some(Accel::Tcg);
+    }
+    let expected = expected_failures();
+    let mut failures = Vec::new();
+    for case in &cases {
+        QTEST_SMP.store(case.smp, Ordering::Relaxed);
+        QTEST_SMP_GIVEN.store(true, Ordering::Relaxed);
+        QTEST_TIMEOUT_CAP.store(case.timeout_secs, Ordering::Relaxed);
+        let result = run_case_recorded(&case.name, 1);
+        match (result, expected.get(&case.name)) {
+            (Ok(()), Some(entry)) => failures.push(format!(
+                "case={}: unexpectedly passed; remove it from tests/expected-fail.txt (was expected to fail in {})",
+                case.name, entry.phase
+            )),
+            (Ok(()), None) => {}
+            (Err(_), Some(entry)) => {
+                println!(
+                    "qtest case '{}' failed as expected ({}, -smp {}): {}",
+                    case.name, entry.phase, case.smp, entry.reason
+                );
+            }
+            (Err(error), None) => failures.push(format!("case={}: {error}", case.name)),
+        }
+    }
+    QTEST_TIMEOUT_CAP.store(0, Ordering::Relaxed);
+    let report = write_qtest_reports();
+    let outcome = if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "qtest-core had {} failure(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        ))
+    };
+    match (outcome, report) {
+        (Err(outcome), Err(report)) => Err(format!("{outcome}\n{report}")),
+        (Err(outcome), Ok(())) => Err(outcome),
+        (Ok(()), Err(report)) => Err(report),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+/// Read and validate `tests/ci-core.txt`.
+///
+/// Format: `<case> [smp=N] [timeout=SECONDS]`, `#` starts a comment.
+fn read_ci_core_cases() -> Result<Vec<CiCase>, String> {
+    const MAX_CASES: usize = 14;
+    let path = root().join("tests/ci-core.txt");
+    let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut cases = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let name = fields
+            .next()
+            .ok_or_else(|| format!("{}:{}: missing case name", path.display(), index + 1))?
+            .to_string();
+        let mut smp = 1u32;
+        let mut timeout_secs = 240u64;
+        for field in fields {
+            if let Some(value) = field.strip_prefix("smp=") {
+                smp = value.parse().map_err(|_| {
+                    format!("{}:{}: invalid smp=`{value}`", path.display(), index + 1)
+                })?;
+            } else if let Some(value) = field.strip_prefix("timeout=") {
+                timeout_secs = value.parse().map_err(|_| {
+                    format!(
+                        "{}:{}: invalid timeout=`{value}`",
+                        path.display(),
+                        index + 1
+                    )
+                })?;
+            } else {
+                return Err(format!(
+                    "{}:{}: unknown field `{field}`",
+                    path.display(),
+                    index + 1
+                ));
+            }
+        }
+        if smp == 0 || timeout_secs == 0 {
+            return Err(format!(
+                "{}:{}: smp and timeout must be positive",
+                path.display(),
+                index + 1
+            ));
+        }
+        if case_function(&name).is_none() {
+            return Err(format!(
+                "{}:{}: unknown qtest case `{name}`",
+                path.display(),
+                index + 1
+            ));
+        }
+        cases.push(CiCase {
+            name,
+            smp,
+            timeout_secs,
+        });
+    }
+    if cases.is_empty() {
+        return Err(format!("{} lists no cases", path.display()));
+    }
+    if cases.len() > MAX_CASES {
+        return Err(format!(
+            "{} lists {} cases; the hosted-runner budget is at most {MAX_CASES}",
+            path.display(),
+            cases.len()
+        ));
+    }
+    Ok(cases)
+}
+
+/// `ci-qtest-full-tcg` — the nightly full sweep on TCG (no KVM required).
+fn ci_qtest_full_tcg() -> Result<(), String> {
+    qtest(&[
+        "--accel".to_string(),
+        "tcg".to_string(),
+        "--case".to_string(),
+        "all".to_string(),
+    ])
+}
+
 /// `ci-miri` — run Miri over every host-testable crate.
 fn ci_miri() -> Result<(), String> {
+    ci_miri_full()
+}
+
+/// Crates with unsafe code that Miri must see on every push.
+const MIRI_FAST_CRATES: &[&str] = &[
+    "centaur-abi",
+    "centaur-cap",
+    "centaur-fs",
+    "centaur-lock",
+    "centaur-mm",
+    "centaur-ring",
+    "centaur-sched",
+    "centaur-vfs",
+];
+
+/// `ci-miri-fast` — the 15-minute Miri budget over unsafe-bearing crates.
+fn ci_miri_fast() -> Result<(), String> {
+    run_miri(MIRI_FAST_CRATES, 8)
+}
+
+/// `ci-miri-full` — the weekly long-form Miri run over every host crate.
+fn ci_miri_full() -> Result<(), String> {
     const CRATES: &[&str] = &[
         "centaur-abi",
         "centaur-acpi",
@@ -976,15 +1165,20 @@ fn ci_miri() -> Result<(), String> {
         "centaur-time",
         "centaur-trace",
     ];
-    for krate in CRATES {
-        step(&format!("miri: {krate}"));
+    run_miri(CRATES, 32)
+}
+
+/// Run `cargo miri test` for each crate with the requested property budget.
+fn run_miri(crates: &[&str], proptest_cases: u32) -> Result<(), String> {
+    for krate in crates {
+        step(&format!("miri: {krate} (PROPTEST_CASES={proptest_cases})"));
         let status = Command::new("cargo")
             .args(["miri", "test", "-p", krate])
             .current_dir(root())
             // The async test reactor uses a mock integer address; the
             // production crates use real provenance.
             .env("MIRIFLAGS", "-Zmiri-disable-isolation")
-            .env("PROPTEST_CASES", "32")
+            .env("PROPTEST_CASES", proptest_cases.to_string())
             .status()
             .map_err(|e| format!("run miri for {krate}: {e}"))?;
         if !status.success() {
@@ -997,19 +1191,401 @@ fn ci_miri() -> Result<(), String> {
 /// `ci-supply-chain` — dependency policy and advisory audit.
 fn ci_supply_chain() -> Result<(), String> {
     step("cargo deny");
-    cargo(&["deny", "check"])?;
+    cargo(&["deny", "--locked", "check"])?;
     step("cargo audit");
     cargo(&["audit"])
 }
 
 /// `ci-docs` — syscall reference, spelling, book, rustdoc, and link check.
 fn ci_docs() -> Result<(), String> {
+    // The hosted job sets this, but the container and a local run must behave
+    // the same way: a broken intra-doc link is an error.
+    let existing = env::var("RUSTDOCFLAGS").unwrap_or_default();
+    if !existing.contains("-D warnings") {
+        env::set_var("RUSTDOCFLAGS", format!("{existing} -D warnings").trim());
+    }
     step("syscall docs check");
     gen_syscall_docs(&["--check".to_string()])?;
     step("typos");
     run("typos", &[])?;
     docs(&[])?;
     linkcheck()
+}
+
+/// `ci-doctor --job NAME` — the CI wrapper around `doctor`.
+///
+/// It runs `doctor` in a child process so the full report can be uploaded as
+/// an artifact even when a required tool is missing.
+fn ci_doctor(args: &[String]) -> Result<(), String> {
+    let job = args
+        .iter()
+        .position(|arg| arg == "--job")
+        .and_then(|index| args.get(index + 1))
+        .cloned()
+        .unwrap_or_else(|| "boot".to_string());
+    let target = root().join("target");
+    fs::create_dir_all(&target).map_err(|e| format!("create target dir: {e}"))?;
+    let report = target.join(format!("doctor-{job}.txt"));
+
+    let executable = env::current_exe().map_err(|e| format!("locate xtask binary: {e}"))?;
+    let output = Command::new(&executable)
+        .arg("doctor")
+        .args(args)
+        .current_dir(root())
+        .output()
+        .map_err(|e| format!("run doctor: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    print!("{stdout}");
+    eprint!("{stderr}");
+    let text = format!("{stdout}{stderr}");
+    fs::write(&report, &text).map_err(|e| format!("write {}: {e}", report.display()))?;
+    println!("doctor report: {}", report.display());
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!("doctor failed for job `{job}`"))
+    }
+}
+
+/// `doctor [--job NAME]` — report the host toolchain and boot prerequisites.
+///
+/// Every CI job runs this before its real command and uploads the output. The
+/// exit status is non-zero only when a tool required by `--job` is missing or
+/// unusable; `--job` defaults to `boot`, which requires the full QEMU,
+/// firmware, ISO, and Limine stack.
+fn doctor(args: &[String]) -> Result<(), String> {
+    let mut job = "boot".to_string();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--job" => {
+                job = args
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or("--job requires a job name")?;
+                index += 1;
+            }
+            other => return Err(format!("unknown `doctor` flag: {other}")),
+        }
+        index += 1;
+    }
+    let required = doctor_requirements(&job)?;
+
+    println!("CentaurOS doctor");
+    println!("  job: {job}");
+    println!("  os: {}", os_description());
+    println!("  cwd: {}", root().display());
+
+    let (qemu_ok, qemu_version) = tool_status("qemu-system-x86_64", &["--version"]);
+    print_status("qemu", qemu_ok, &qemu_version, required.contains(&"qemu"));
+    if qemu_ok {
+        println!("  accelerators:");
+        for line in qemu_accelerators() {
+            println!("    {line}");
+        }
+        println!(
+            "  /dev/kvm: {}",
+            if kvm_usable() {
+                "usable (read/write)"
+            } else if Path::new("/dev/kvm").exists() {
+                "present but not usable by this user (TCG will be used)"
+            } else {
+                "absent (TCG will be used)"
+            }
+        );
+    }
+
+    let discovery = firmware::discover();
+    let firmware_ok = discovery.firmware.is_some();
+    if let Some(firmware) = &discovery.firmware {
+        println!(
+            "  firmware: {} + {} ({}; formats {} / {})",
+            firmware.code.display(),
+            firmware.vars.display(),
+            discovery.origin,
+            firmware.code_format,
+            firmware.vars_format
+        );
+    } else {
+        println!("  firmware: NONE");
+    }
+    for candidate in &discovery.candidates {
+        let status = if candidate.accepted.is_some() {
+            "accepted"
+        } else {
+            "rejected"
+        };
+        println!("    {status}: {} — {}", candidate.label, candidate.detail);
+    }
+    print_status(
+        "firmware",
+        firmware_ok,
+        if firmware_ok {
+            "bootable UEFI pair selected"
+        } else {
+            "no bootable UEFI pair (see rejected candidates above)"
+        },
+        required.contains(&"firmware"),
+    );
+
+    let (xorriso_ok, xorriso_version) = tool_status("xorriso", &["-version"]);
+    print_status(
+        "xorriso",
+        xorriso_ok,
+        &xorriso_version,
+        required.contains(&"xorriso"),
+    );
+    let (mtools_ok, mtools_version) = tool_status("mformat", &["-V"]);
+    print_status(
+        "mtools",
+        mtools_ok,
+        &mtools_version,
+        required.contains(&"mtools"),
+    );
+    let limine_path = limine_dir().join("limine");
+    let limine_program = if limine_path.is_file() {
+        limine_path.to_str().unwrap_or("limine")
+    } else {
+        "limine"
+    };
+    let (limine_ok, limine_version) = tool_status(limine_program, &["--version"]);
+    print_status(
+        "limine",
+        limine_ok,
+        &limine_version,
+        required.contains(&"limine"),
+    );
+
+    let (mdbook_ok, mdbook_version) = tool_status("mdbook", &["--version"]);
+    print_status(
+        "mdbook",
+        mdbook_ok,
+        &mdbook_version,
+        required.contains(&"mdbook"),
+    );
+    let (mermaid_ok, mermaid_version) = tool_status("mdbook-mermaid", &["--version"]);
+    print_status(
+        "mdbook-mermaid",
+        mermaid_ok,
+        &mermaid_version,
+        required.contains(&"mdbook-mermaid"),
+    );
+    let (typos_ok, typos_version) = tool_status("typos", &["--version"]);
+    print_status(
+        "typos",
+        typos_ok,
+        &typos_version,
+        required.contains(&"typos"),
+    );
+    let (deny_ok, deny_version) = tool_status("cargo", &["deny", "--version"]);
+    print_status(
+        "cargo-deny",
+        deny_ok,
+        &deny_version,
+        required.contains(&"cargo-deny"),
+    );
+    let (audit_ok, audit_version) = tool_status("cargo", &["audit", "--version"]);
+    print_status(
+        "cargo-audit",
+        audit_ok,
+        &audit_version,
+        required.contains(&"cargo-audit"),
+    );
+    let (miri_ok, miri_version) = tool_status("cargo", &["miri", "--version"]);
+    print_status(
+        "cargo-miri",
+        miri_ok,
+        &miri_version,
+        required.contains(&"miri"),
+    );
+    let (fuzz_ok, fuzz_version) = tool_status("cargo", &["fuzz", "--version"]);
+    print_status(
+        "cargo-fuzz",
+        fuzz_ok,
+        &fuzz_version,
+        required.contains(&"cargo-fuzz"),
+    );
+    let engine = container_engine();
+    print_status(
+        "container engine",
+        engine.is_some(),
+        &engine
+            .clone()
+            .map(|(name, version)| format!("{name}: {version}"))
+            .unwrap_or_else(|| "neither podman nor docker was found".to_string()),
+        required.contains(&"container"),
+    );
+
+    let disk = free_disk();
+    println!("  free disk: {disk}");
+
+    let mut missing = Vec::new();
+    if required.contains(&"qemu") && !qemu_ok {
+        missing.push("qemu");
+    }
+    if required.contains(&"firmware") && !firmware_ok {
+        missing.push("firmware");
+    }
+    if required.contains(&"xorriso") && !xorriso_ok {
+        missing.push("xorriso");
+    }
+    if required.contains(&"mtools") && !mtools_ok {
+        missing.push("mtools");
+    }
+    if required.contains(&"limine") && !limine_ok {
+        missing.push("limine");
+    }
+    if required.contains(&"mdbook") && !mdbook_ok {
+        missing.push("mdbook");
+    }
+    if required.contains(&"mdbook-mermaid") && !mermaid_ok {
+        missing.push("mdbook-mermaid");
+    }
+    if required.contains(&"typos") && !typos_ok {
+        missing.push("typos");
+    }
+    if required.contains(&"cargo-deny") && !deny_ok {
+        missing.push("cargo-deny");
+    }
+    if required.contains(&"cargo-audit") && !audit_ok {
+        missing.push("cargo-audit");
+    }
+    if required.contains(&"miri") && !miri_ok {
+        missing.push("cargo-miri");
+    }
+    if required.contains(&"cargo-fuzz") && !fuzz_ok {
+        missing.push("cargo-fuzz");
+    }
+    if required.contains(&"container") && engine.is_none() {
+        missing.push("container engine");
+    }
+
+    if missing.is_empty() {
+        println!("doctor: OK (all tools required by job `{job}` are present)");
+        Ok(())
+    } else {
+        Err(format!(
+            "doctor: missing required tool(s) for job `{job}`: {}",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// Tools each CI job needs.
+fn doctor_requirements(job: &str) -> Result<Vec<&'static str>, String> {
+    Ok(match job {
+        "check" => vec![],
+        "boot" | "qtest" | "qtest-core" | "qtest-full-tcg" | "bench" | "release" => {
+            vec!["qemu", "firmware", "xorriso", "mtools", "limine"]
+        }
+        "docs" => vec!["mdbook", "mdbook-mermaid", "typos"],
+        "supply-chain" => vec!["cargo-deny", "cargo-audit"],
+        "miri-fast" | "miri-full" => vec!["miri"],
+        "fuzz-smoke" => vec!["cargo-fuzz"],
+        "container" => vec!["container"],
+        other => {
+            return Err(format!(
+                "unknown doctor job `{other}` (expected check, boot, qtest-core, \
+                 qtest-full-tcg, docs, supply-chain, miri-fast, miri-full, \
+                 fuzz-smoke, bench, release, or container)"
+            ))
+        }
+    })
+}
+
+/// Print one `[ok]`/`[missing]` tool line.
+fn print_status(name: &str, ok: bool, detail: &str, required: bool) {
+    let marker = if ok { "ok" } else { "missing" };
+    let suffix = if required { "required" } else { "optional" };
+    println!("  [{marker}] {name} ({suffix}): {detail}");
+}
+
+/// Run a tool with version arguments and return whether it worked plus a
+/// one-line description.
+fn tool_status(program: &str, args: &[&str]) -> (bool, String) {
+    match Command::new(program).args(args).output() {
+        Ok(output) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if text.trim().is_empty() {
+                text = String::from_utf8_lossy(&output.stderr).into_owned();
+            }
+            let line = text
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("no version output")
+                .to_string();
+            (output.status.success(), line)
+        }
+        Err(error) => (false, format!("not found: {error}")),
+    }
+}
+
+/// List the accelerators this QEMU binary was built with.
+fn qemu_accelerators() -> Vec<String> {
+    let output = Command::new("qemu-system-x86_64")
+        .args(["-accel", "help"])
+        .output();
+    let Ok(output) = output else {
+        return vec!["could not run qemu-system-x86_64 -accel help".to_string()];
+    };
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.ends_with(':'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A one-line OS description from `/etc/os-release`.
+fn os_description() -> String {
+    let Ok(text) = fs::read_to_string("/etc/os-release") else {
+        return "unknown".to_string();
+    };
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}=")))
+            .map(|value| value.trim_matches('"').to_string())
+    };
+    match (field("NAME"), field("VERSION_ID")) {
+        (Some(name), Some(version)) => format!("{name} {version}"),
+        (Some(name), None) => name,
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Available space on the filesystem holding the workspace.
+fn free_disk() -> String {
+    let output = Command::new("df")
+        .args(["-h", "."])
+        .current_dir(root())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let line = text.lines().nth(1).unwrap_or("").trim().to_string();
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 4 {
+                format!("{} available on {}", fields[3], fields[5])
+            } else {
+                line
+            }
+        }
+        _ => "could not run df".to_string(),
+    }
+}
+
+/// The container engine to use, preferring podman.
+fn container_engine() -> Option<(&'static str, String)> {
+    for name in ["podman", "docker"] {
+        let (ok, version) = tool_status(name, &["--version"]);
+        if ok {
+            return Some((name, version));
+        }
+    }
+    None
 }
 
 /// `ci-fuzz-smoke [--seconds N]` — short fuzz run for every target.
@@ -1066,6 +1642,127 @@ fn ci_bench(args: &[String]) -> Result<(), String> {
     let mut bench_args = vec!["--runs".to_string(), "1".to_string()];
     bench_args.extend_from_slice(args);
     bench(&bench_args)
+}
+
+/// `ci-bench-schema` — check the benchmark generators against their fixture.
+///
+/// Benchmark numbers need KVM and are measured locally; the schema check makes
+/// sure the JSON and Markdown the local run writes are still what consumers
+/// expect.
+fn ci_bench_schema() -> Result<(), String> {
+    step("benchmark schema");
+    cargo(&["test", "-p", "xtask", "bench_schema", "--", "--nocapture"])
+}
+
+/// `ci-container <job>` — run one CI command inside the parity image.
+///
+/// The repository is mounted read-write and `target/` lives in a named volume.
+/// `/dev/kvm` is deliberately not passed through: the point is to reproduce a
+/// hosted runner, which only has TCG.
+fn ci_container(args: &[String]) -> Result<(), String> {
+    let job = args
+        .first()
+        .ok_or("usage: cargo xtask ci-container <job>")?
+        .clone();
+    const JOBS: &[&str] = &[
+        "check",
+        "qtest-core",
+        "qtest-full-tcg",
+        "docs",
+        "supply-chain",
+        "miri-fast",
+        "miri-full",
+        "fuzz-smoke",
+        "bench-schema",
+        "linkcheck-external",
+    ];
+    if !JOBS.contains(&job.as_str()) {
+        return Err(format!(
+            "ci-container: unknown job `{job}` (expected {})",
+            JOBS.join(", ")
+        ));
+    }
+    if args.len() > 1 {
+        return Err(format!("ci-container: unexpected argument `{}`", args[1]));
+    }
+
+    let (engine, _) =
+        container_engine().ok_or("ci-container: neither podman nor docker is installed")?;
+    let tag = "centaur-ci:local";
+    let dockerfile = root().join("ci/Dockerfile");
+    if !dockerfile.is_file() {
+        return Err(format!("ci-container: {} is missing", dockerfile.display()));
+    }
+
+    step(&format!("container build ({engine})"));
+    let status = Command::new(engine)
+        .args([
+            "build",
+            "-t",
+            tag,
+            "-f",
+            dockerfile.to_str().unwrap_or("ci/Dockerfile"),
+        ])
+        .arg(root())
+        .status()
+        .map_err(|e| format!("run {engine} build: {e}"))?;
+    if !status.success() {
+        return Err(format!("ci-container: {engine} build failed: {status}"));
+    }
+
+    let uid = command_output("id", &["-u"]).unwrap_or_else(|| "1000".to_string());
+    let gid = command_output("id", &["-g"]).unwrap_or_else(|| "1000".to_string());
+    let mut run = Command::new(engine);
+    run.arg("run")
+        .arg("--rm")
+        .arg("-v")
+        .arg(format!("{}:/workspace", root().display()))
+        .arg("-v")
+        .arg("centaur-ci-target:/workspace/target")
+        .arg("-w")
+        .arg("/workspace")
+        .arg("-e")
+        .arg("CARGO_TERM_COLOR=always")
+        .arg("-e")
+        .arg("HOME=/tmp/home");
+    if engine == "podman" {
+        // Rootless podman maps the container user to the invoking host user,
+        // so files written into the bind mount stay owned by the developer.
+        run.arg("--userns=keep-id");
+    } else {
+        run.arg("--user").arg(format!("{uid}:{gid}"));
+    }
+    run.arg(tag)
+        .arg("cargo")
+        .arg("xtask")
+        .arg(format!("ci-{job}"))
+        .current_dir(root());
+
+    step(&format!("container run: ci-{job} ({engine})"));
+    let status = run
+        .status()
+        .map_err(|e| format!("run {engine} for ci-{job}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "ci-container: ci-{job} failed inside {engine}: {status}"
+        ))
+    }
+}
+
+/// The first non-empty line of a command's stdout.
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()?
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
 }
 
 /// `ci-release-dry-run [version]` — build and boot-test the release ISO
@@ -4608,6 +5305,7 @@ fn run_product_session(
     disk: Option<&Path>,
     timeout_secs: u64,
 ) -> Result<(String, Duration), String> {
+    let timeout_secs = capped_timeout(timeout_secs);
     let cpu = QTEST_CPU.lock().ok().and_then(|guard| guard.clone());
     let cpu_label = cpu
         .clone()
@@ -6409,6 +7107,7 @@ fn run_qtest_full(
     inject: Option<(&str, &[u8])>,
     timeout_secs: u64,
 ) -> Result<(), String> {
+    let timeout_secs = capped_timeout(timeout_secs);
     let boot_existing = QTEST_ISO.lock().ok().and_then(|guard| guard.clone());
     if boot_existing.is_none() {
         iso_test(features)?;
@@ -7469,6 +8168,19 @@ fn render_bench_markdown(
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
+    render_bench_markdown_at(samples, host_boot_ms, runs, kvm, cpu_model, qemu, date)
+}
+
+/// Build the human-readable report with a fixed timestamp (for fixtures).
+fn render_bench_markdown_at(
+    samples: &BTreeMap<String, Vec<f64>>,
+    host_boot_ms: &[f64],
+    runs: usize,
+    kvm: bool,
+    cpu_model: &str,
+    qemu: &str,
+    date: u64,
+) -> String {
     let mut text = String::from("# CentaurOS benchmarks\n\n");
     text.push_str("Generated by `cargo xtask bench --update-docs`. Do not edit by hand.\n\n");
     text.push_str("## Methodology\n\n");
@@ -7973,6 +8685,23 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
 
 /// `linkcheck` — verify every relative Markdown link and `include` directive.
 fn linkcheck() -> Result<(), String> {
+    let files = linkcheck_files()?;
+    let mut headings: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    let mut checked = 0usize;
+    for file in &files {
+        let text = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+        checked += check_file_links(file, &text, &mut headings)?;
+    }
+    println!(
+        "link check: {} files, {} links, 0 broken",
+        files.len(),
+        checked
+    );
+    Ok(())
+}
+
+/// The Markdown files covered by both internal and external link checks.
+fn linkcheck_files() -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for directory in ["docs/src", "docs/adr", "docs/security", "docs/design"] {
         collect_markdown(&root().join(directory), &mut files)?;
@@ -7993,19 +8722,113 @@ fn linkcheck() -> Result<(), String> {
     }
     files.sort();
     files.dedup();
+    Ok(files)
+}
 
-    let mut headings: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
-    let mut checked = 0usize;
+/// `ci-linkcheck-external` — fetch every external Markdown link (weekly job).
+///
+/// Push CI checks internal links only, so a flaky third-party host cannot fail
+/// a pull request. This command is scheduled weekly and on demand.
+fn ci_linkcheck_external() -> Result<(), String> {
+    let files = linkcheck_files()?;
+    let mut sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for file in &files {
         let text = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
-        checked += check_file_links(file, &text, &mut headings)?;
+        let mut in_fence = false;
+        for (index, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            for url in external_urls(line) {
+                sources
+                    .entry(url)
+                    .or_default()
+                    .push(format!("{}:{}", file.display(), index + 1));
+            }
+        }
     }
-    println!(
-        "link check: {} files, {} links, 0 broken",
-        files.len(),
-        checked
-    );
-    Ok(())
+
+    let mut failures = Vec::new();
+    for (url, locations) in &sources {
+        step(&format!("external link: {url}"));
+        let output = Command::new("curl")
+            .args([
+                "-sS",
+                "-L",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "--max-time",
+                "20",
+                "--retry",
+                "2",
+                url,
+            ])
+            .output()
+            .map_err(|e| format!("run curl for {url}: {e}"))?;
+        let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let ok = output.status.success()
+            && code
+                .parse::<u16>()
+                .map(|value| (200..400).contains(&value))
+                .unwrap_or(false);
+        if ok {
+            println!("  {url}: {code}");
+        } else {
+            failures.push(format!(
+                "{url}: HTTP {} ({}) at {}",
+                if code.is_empty() { "?" } else { &code },
+                output.status,
+                locations.join(", ")
+            ));
+        }
+    }
+    if failures.is_empty() {
+        println!("external link check: {} URLs, 0 broken", sources.len());
+        Ok(())
+    } else {
+        Err(format!(
+            "external link check: {} broken URL(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        ))
+    }
+}
+
+/// Extract bare `http(s)` URLs from one Markdown line (links and autolinks).
+fn external_urls(line: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut rest = line;
+    loop {
+        let next = rest
+            .find("http://")
+            .into_iter()
+            .chain(rest.find("https://"))
+            .min();
+        let Some(position) = next else {
+            break;
+        };
+        let after = &rest[position..];
+        let end = after
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ')' | '>' | ']' | '"' | '\''))
+            .unwrap_or(after.len());
+        let url = after[..end]
+            .trim_end_matches(['.', ',', ';', ':'])
+            .to_string();
+        if !url.is_empty() {
+            urls.push(url);
+        }
+        rest = &after[end..];
+        if rest.is_empty() {
+            break;
+        }
+    }
+    urls
 }
 
 /// Recursively collect Markdown files under `directory`.
@@ -8505,48 +9328,147 @@ fn qemu_command(config: &RunConfig, monitor: Option<&str>) -> Result<Command, St
     }
     cmd.arg("-accel").arg(config.accel.qemu_spec());
     if !config.bios {
-        let (code, vars) = find_ovmf()?;
+        let discovery = firmware::discover();
+        let Some(firmware) = discovery.firmware else {
+            return Err(discovery.failure_message());
+        };
         let vars_copy = root().join(ISO_ROOT).join("OVMF_VARS.fd");
-        fs::copy(&vars, &vars_copy).map_err(|e| format!("copy OVMF vars: {e}"))?;
+        fs::copy(&firmware.vars, &vars_copy)
+            .map_err(|e| format!("copy OVMF vars {}: {e}", firmware.vars.display()))?;
         cmd.arg("-drive")
             .arg(format!(
-                "if=pflash,format=raw,readonly=on,file={}",
-                code.display()
+                "if=pflash,format={},readonly=on,file={}",
+                firmware.code_format,
+                firmware.code.display()
             ))
             .arg("-drive")
-            .arg(format!("if=pflash,format=raw,file={}", vars_copy.display()));
+            .arg(format!(
+                "if=pflash,format={},file={}",
+                firmware.vars_format,
+                vars_copy.display()
+            ));
     }
     cmd.current_dir(root());
     Ok(cmd)
 }
 
-/// Probe known locations for OVMF firmware, returning `(code, vars)` paths.
-fn find_ovmf() -> Result<(PathBuf, PathBuf), String> {
-    const CODE: &[&str] = &[
-        "/usr/share/edk2/x64/OVMF_CODE.fd",
-        "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
-        "/usr/share/OVMF/OVMF_CODE.fd",
-        "/usr/share/OVMF/OVMF_CODE.4m.fd",
-        "/usr/share/edk2-ovmf/OVMF_CODE.fd",
-        "/usr/share/ovmf/OVMF.fd",
-        "/usr/share/qemu/OVMF.fd",
-    ];
-    const VARS: &[&str] = &[
-        "/usr/share/edk2/x64/OVMF_VARS.fd",
-        "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
-        "/usr/share/OVMF/OVMF_VARS.fd",
-        "/usr/share/OVMF/OVMF_VARS.4m.fd",
-        "/usr/share/edk2-ovmf/OVMF_VARS.fd",
-    ];
-    let code = CODE
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
-        .ok_or("no OVMF firmware (OVMF_CODE.fd) found in known paths")?;
-    let vars = VARS
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
-        .ok_or("no OVMF vars (OVMF_VARS.fd) found in known paths")?;
-    Ok((code, vars))
+#[cfg(test)]
+mod bench_schema {
+    use super::*;
+
+    /// Generated benchmark output must not drift silently. The fixture input
+    /// and both expected documents are plain text so a reviewer can diff them.
+    #[test]
+    fn bench_schema_generators_match_fixture() {
+        let directory = root().join("tests/fixtures");
+        let input = fs::read_to_string(directory.join("bench_input.txt"))
+            .expect("read tests/fixtures/bench_input.txt");
+        let update = env::var_os("CENTAUR_UPDATE_FIXTURES").is_some();
+
+        let mut runs = 1usize;
+        let mut kvm = false;
+        let mut cpu_model = String::new();
+        let mut qemu = String::new();
+        let mut date = 0u64;
+        let mut host_boot_ms = Vec::new();
+        let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        for line in input.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line.split_once('=').expect("fixture line is key=value");
+            let value = value.trim();
+            match key.trim() {
+                "runs" => runs = value.parse().expect("runs is a number"),
+                "kvm" => kvm = value.parse().expect("kvm is a boolean"),
+                "cpu_model" => cpu_model = value.to_string(),
+                "qemu" => qemu = value.to_string(),
+                "date" => date = value.parse().expect("date is a number"),
+                "host_boot_ms" => {
+                    host_boot_ms = value
+                        .split(',')
+                        .map(|item| item.trim().parse().expect("host_boot_ms is numeric"))
+                        .collect();
+                }
+                other => {
+                    samples.insert(
+                        other.to_string(),
+                        value
+                            .split(',')
+                            .map(|item| item.trim().parse().expect("sample is numeric"))
+                            .collect(),
+                    );
+                }
+            }
+        }
+
+        let json = render_bench_json(&samples, &host_boot_ms, runs, kvm, &cpu_model, &qemu);
+        let markdown =
+            render_bench_markdown_at(&samples, &host_boot_ms, runs, kvm, &cpu_model, &qemu, date);
+
+        if update {
+            fs::create_dir_all(&directory).expect("create fixture directory");
+            fs::write(directory.join("bench_expected.json"), &json).expect("write JSON fixture");
+            fs::write(directory.join("bench_expected.md"), &markdown)
+                .expect("write markdown fixture");
+            return;
+        }
+
+        let expected_json = fs::read_to_string(directory.join("bench_expected.json"))
+            .expect("read tests/fixtures/bench_expected.json");
+        let expected_markdown = fs::read_to_string(directory.join("bench_expected.md"))
+            .expect("read tests/fixtures/bench_expected.md");
+        assert_eq!(
+            json, expected_json,
+            "bench JSON generator changed; update tests/fixtures/bench_expected.json with \
+             CENTAUR_UPDATE_FIXTURES=1 cargo test -p xtask bench_schema"
+        );
+        assert_eq!(
+            markdown, expected_markdown,
+            "bench markdown generator changed; update tests/fixtures/bench_expected.md with \
+             CENTAUR_UPDATE_FIXTURES=1 cargo test -p xtask bench_schema"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ci_unit_tests {
+    use super::*;
+
+    #[test]
+    fn external_urls_stops_at_markdown_punctuation() {
+        let urls = external_urls(
+            "see [the docs](https://example.com/a?b=c#d) and <http://example.org/x>.",
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/a?b=c#d".to_string(),
+                "http://example.org/x".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn doctor_jobs_require_the_right_tools() {
+        assert_eq!(doctor_requirements("check").unwrap(), Vec::<&str>::new());
+        assert!(doctor_requirements("qtest-core")
+            .unwrap()
+            .contains(&"firmware"));
+        assert!(doctor_requirements("docs").unwrap().contains(&"mdbook"));
+        assert!(doctor_requirements("not-a-job").is_err());
+    }
+
+    #[test]
+    fn ci_core_list_is_within_budget() {
+        let cases = read_ci_core_cases().unwrap();
+        assert!(!cases.is_empty());
+        assert!(cases.len() <= 14);
+        for case in &cases {
+            assert!(case.timeout_secs > 0);
+            assert!(case.smp > 0);
+            assert!(case_function(&case.name).is_some());
+        }
+    }
 }

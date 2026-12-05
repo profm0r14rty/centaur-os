@@ -10,6 +10,7 @@ extend-exclude = [
     "target",
     "iso_root",
     "dist",
+    "crates/centaur-gfx/tests/fixtures",
 ]
 
 [default.extend-words]

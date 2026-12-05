@@ -16,6 +16,10 @@
 
 #![no_std]
 
+#[cfg(test)]
+#[path = "../../test-config.rs"]
+mod test_config;
+
 /// The ABI version, bumped whenever the kernel/user boundary changes.
 pub const ABI_VERSION: u32 = 17;
 

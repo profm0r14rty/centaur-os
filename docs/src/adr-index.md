@@ -58,6 +58,7 @@ they change; a later ADR supersedes an earlier one.
 | 0050 | [Keep multiprocessor boots in xAPIC mode](./../adr/0050-x2apic-and-smp-bringup.md) | accepted |
 | 0051 | [A return trampoline for user thread entries](./../adr/0051-user-thread-return-trampoline.md) | accepted |
 | 0052 | [A distinct errno for capability and policy denials](./../adr/0052-capability-denied-errno.md) | accepted |
+| 0053 | [CI for a runner without KVM](./../adr/0053-ci-without-kvm.md) | accepted |
 
 ## Adding an ADR
 

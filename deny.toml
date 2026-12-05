@@ -25,8 +25,10 @@ confidence-threshold = 0.93
 [bans]
 multiple-versions = "warn"
 # Internal path dependencies intentionally omit a version (ADR-0004); the v0
-# workspace is built as one unit. External crates must still pin a requirement.
-wildcards = "warn"
+# workspace is built as one unit. Path dependencies are exempt, but a wildcard
+# requirement on a registry crate is still denied.
+wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

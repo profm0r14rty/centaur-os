@@ -3,6 +3,7 @@ name = "centaur-ahci"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Host-testable AHCI command, FIS, PRDT, and IDENTIFY decoding"
 
 [dependencies]

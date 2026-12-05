@@ -1,0 +1,26 @@
+# Curated boot-suite for a hosted runner without /dev/kvm.
+#
+# `cargo xtask ci-qtest-core` runs exactly these cases on TCG. Keep this list
+# short: the hosted-runner budget is 25 minutes, and the parser refuses more
+# than 14 entries. The full sweep stays on the nightly `qtest-full-tcg` job.
+#
+# Format: <case> [smp=N] [timeout=SECONDS]
+#   smp     virtual CPUs for this case (default 1)
+#   timeout upper bound in seconds for this case's QEMU session
+#
+# Cases that need a virtio-blk interrupt or slirp TCP under QEMU 8.2 (the
+# hosted Ubuntu 24.04 QEMU) are deliberately not in the push set: they are
+# covered by the nightly full sweep, where a driver regression is still seen
+# but cannot make every pull request red. The push set covers boot, panic and
+# shutdown, the thread-return regression, lockdep, CPU features, boot options,
+# the in-kernel TCP loopback, the product image, and a two-vCPU boot.
+normal            smp=1 timeout=180
+panic             smp=1 timeout=120
+shutdown          smp=1 timeout=120
+thread-ret        smp=1 timeout=180
+lockdep           smp=1 timeout=120
+cpu-max           smp=1 timeout=180
+bootopts          smp=1 timeout=180
+net-tcp           smp=1 timeout=180
+product-boot      smp=1 timeout=240
+smp               smp=2 timeout=240

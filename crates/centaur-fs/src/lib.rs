@@ -14,6 +14,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(test)]
+#[path = "../../test-config.rs"]
+mod test_config;
+
 extern crate alloc;
 
 mod btree;

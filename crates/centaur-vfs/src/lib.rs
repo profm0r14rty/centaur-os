@@ -23,6 +23,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(test)]
+#[path = "../../test-config.rs"]
+mod test_config;
+
 extern crate alloc;
 
 pub mod cpio;
@@ -493,7 +497,7 @@ fn walk_components(
 
 /// Resolve `path` relative to the directory `start`.
 ///
-/// Every path is canonicalised first (see [`canonical_components`]), then
+/// Every path is canonicalised first (see `canonical_components`), then
 /// walked component by component. Components are checked as they are walked, so
 /// a missing directory before a `..` is an error rather than a lexical no-op.
 /// A `..` at `start` returns [`FsError::Escape`]; no lookup can reach above the
@@ -981,6 +985,7 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::test_config::proptest_cases(256)))]
         #[test]
         fn hostile_paths_never_panic(path in "[-./a-zA-Z0-9]{0,80}") {
             let (root, mounts) = setup();

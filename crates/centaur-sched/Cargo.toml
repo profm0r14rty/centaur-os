@@ -3,6 +3,7 @@ name = "centaur-sched"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Host-testable scheduling policy and timer wheel for Chiron"
 
 [dependencies]

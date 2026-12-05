@@ -3,6 +3,7 @@ name = "centaur-shell-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "CentaurOS shell: lexer, parser, typed evaluator, and line editor"
 
 [dependencies]

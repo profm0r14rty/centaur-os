@@ -3,6 +3,7 @@ name = "centaur-input"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Host-testable PS/2 scancode, keymap, repeat, and input-queue logic"
 
 [dependencies]

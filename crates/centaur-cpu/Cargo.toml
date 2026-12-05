@@ -3,6 +3,7 @@ name = "centaur-cpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Host-testable x86-64 descriptor, trap-frame, and CPUID logic for Chiron"
 
 [lints]

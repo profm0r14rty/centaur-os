@@ -233,6 +233,15 @@ pub fn self_test() -> bool {
             frame.get(),
             contiguous_ok,
         );
+    } else {
+        crate::kqtest!(
+            "QTEST: frame allocator self-test failed zeroed={} freed={} double_free={} contiguous={} frame={:#x}",
+            zeroed,
+            freed,
+            double_free,
+            contiguous_ok,
+            frame.get(),
+        );
     }
     passed
 }

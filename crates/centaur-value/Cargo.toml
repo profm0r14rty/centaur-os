@@ -3,6 +3,7 @@ name = "centaur-value"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "CentaurOS typed values and table rendering"
 
 [dev-dependencies]

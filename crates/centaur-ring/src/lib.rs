@@ -23,6 +23,10 @@
 #![allow(unexpected_cfgs)]
 #![deny(missing_docs)]
 
+#[cfg(test)]
+#[path = "../../test-config.rs"]
+mod test_config;
+
 extern crate alloc;
 
 pub mod cqe;

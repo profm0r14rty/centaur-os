@@ -3,6 +3,7 @@ name = "centaur-font"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "PSF1/PSF2 console font parser for CentaurOS"
 
 [lints]

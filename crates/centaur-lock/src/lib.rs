@@ -21,6 +21,10 @@
 // know about when it computes the lint configuration.
 #![allow(unexpected_cfgs)]
 
+#[cfg(test)]
+#[path = "../../test-config.rs"]
+mod test_config;
+
 extern crate alloc;
 
 #[cfg(test)]
@@ -392,7 +396,7 @@ mod tests {
         for _ in 0..4 {
             let lock = Arc::clone(&lock);
             handles.push(thread::spawn(move || {
-                for _ in 0..10_000 {
+                for _ in 0..crate::test_config::iterations(10_000) {
                     *lock.lock() += 1;
                 }
             }));
@@ -400,7 +404,10 @@ mod tests {
         for handle in handles {
             handle.join().expect("worker thread panicked");
         }
-        assert_eq!(*lock.lock(), 40_000);
+        assert_eq!(
+            *lock.lock(),
+            4 * crate::test_config::iterations(10_000) as u64
+        );
     }
 
     #[test]
@@ -870,7 +877,7 @@ mod phase4_tests {
         for _ in 0..4 {
             let lock = Arc::clone(&lock);
             handles.push(thread::spawn(move || {
-                for _ in 0..10_000 {
+                for _ in 0..crate::test_config::iterations(10_000) {
                     *lock.lock() += 1;
                 }
             }));
@@ -878,7 +885,10 @@ mod phase4_tests {
         for handle in handles {
             handle.join().expect("worker panicked");
         }
-        assert_eq!(*lock.lock(), 40_000);
+        assert_eq!(
+            *lock.lock(),
+            4 * crate::test_config::iterations(10_000) as u64
+        );
     }
 
     #[test]

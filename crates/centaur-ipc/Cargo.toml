@@ -3,6 +3,7 @@ name = "centaur-ipc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Pure IPC policy: bounded message queues and futex wait tables"
 
 [dev-dependencies]

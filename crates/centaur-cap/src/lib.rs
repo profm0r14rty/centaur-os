@@ -17,6 +17,10 @@
 #![no_std]
 #![deny(missing_docs)]
 
+#[cfg(test)]
+#[path = "../../test-config.rs"]
+mod test_config;
+
 extern crate alloc;
 
 use alloc::sync::{Arc, Weak};
@@ -672,6 +676,7 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::test_config::proptest_cases(256)))]
         #[test]
         fn random_sequences_never_increase_rights_or_alias(
             ops in proptest::collection::vec(0u8..=3u8, 1..64),

@@ -3,6 +3,7 @@ name = "centaur-tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Host tools for CentaurFS: mkfs-centaurfs and cfsck"
 
 [dependencies]

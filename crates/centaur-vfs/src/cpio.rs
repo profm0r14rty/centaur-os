@@ -290,8 +290,11 @@ mod tests {
 
     #[cfg(test)]
     proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::test_config::proptest_cases(256)))]
         #[test]
-        fn arbitrary_input_never_panics(bytes in proptest::collection::vec(0u8..=255, 0..512)) {
+        fn arbitrary_input_never_panics(
+            bytes in proptest::collection::vec(0u8..=255, 0..crate::test_config::proptest_size(512)),
+        ) {
             let _ = parse(&bytes);
         }
     }

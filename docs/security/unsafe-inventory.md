@@ -223,6 +223,7 @@ they are listed separately and included in the total.
 | `kernel::vmo` | 2 | 2 | 2 | 2 | 0 | 4 |
 | `kernel::wait_many` | 2 | 2 | 0 | 0 | 1 | 3 |
 | `kernel::xhci` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `test-config.rs::` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bench_cmds` | 4 | 4 | 0 | 0 | 0 | 4 |
 | `tools::bin::bench` | 0 | 0 | 0 | 0 | 0 | 0 |

@@ -3,6 +3,7 @@ name = "centaur-vfs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Capability-relative VFS, tmpfs, and cpio newc initramfs for CentaurOS"
 
 [dependencies]

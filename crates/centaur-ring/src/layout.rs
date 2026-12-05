@@ -126,6 +126,7 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::test_config::proptest_cases(256)))]
         #[test]
         fn layout_is_monotonic(sq in 1u32..=4096, cq in 1u32..=16384) {
             if sq.is_power_of_two() && cq.is_power_of_two() && cq >= sq {

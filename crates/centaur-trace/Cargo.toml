@@ -3,6 +3,7 @@ name = "centaur-trace"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Hoofprint: fixed-size lock-free per-CPU tracing rings for CentaurOS"
 
 [dependencies]

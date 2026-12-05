@@ -3,6 +3,7 @@ name = "centaur-net"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Host-testable Ethernet, ARP, IPv4, UDP, DHCP, DNS, and TCP for CentaurOS"
 
 [dependencies]

@@ -1,0 +1,9 @@
+{
+  "methodology": {"runs": 3, "kvm": false, "cpu_model": "qemu64", "qemu": "QEMU emulator version 11.1.4"},
+  "results": {
+    "host_boot_ms": {"median": 130.000, "p99": 140.000, "unit": "ms"},
+    "cfs_virtio_iops": {"median": 1010.000, "p99": 1020.000, "unit": "ops/s", "samples": [1000.000, 1010.000, 1020.000]},
+    "page_fault_ns": {"median": 950.000, "p99": 1000.000, "unit": "ns", "samples": [900.000, 950.000, 1000.000]},
+    "tcp_loopback_mbps": {"median": 810.000, "p99": 820.000, "unit": "MiB/s", "samples": [800.000, 810.000, 820.000]}
+  }
+}

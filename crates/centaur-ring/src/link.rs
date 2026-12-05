@@ -183,6 +183,7 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::test_config::proptest_cases(256)))]
         #[test]
         fn every_member_is_accounted_for(members in 1u32..=64, fail_after in 0u32..=80) {
             let mut chain = Chain::new(members);

@@ -183,10 +183,11 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::test_config::proptest_cases(256)))]
         #[test]
         fn a_full_stash_never_exceeds_its_capacity(
             capacity in 1usize..=64,
-            values in proptest::collection::vec(0u64..1000, 0..512),
+            values in proptest::collection::vec(0u64..1000, 0..crate::test_config::proptest_size(512)),
         ) {
             let mut stash = Stash::new(capacity);
             let mut accepted = 0u64;

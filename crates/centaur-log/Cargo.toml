@@ -3,6 +3,7 @@ name = "centaur-log"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Kernel logging levels, filtering, and record formatting for CentaurOS"
 
 [lints]
