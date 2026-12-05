@@ -565,7 +565,7 @@ fn resolve_handle(
     // SAFETY: `process` is live and resolve_handle_locked serialises the table.
     let (object, rights) = unsafe { resolve_handle_locked(process, handle) }?;
     if !rights.contains(required) {
-        return Err(Error::Eperm);
+        return Err(Error::Ecapdenied);
     }
     Ok(object)
 }
@@ -610,7 +610,7 @@ pub unsafe fn dup_handle(
         .dup(handle, rights_mask)
         .map_err(|error| match error {
             centaur_cap::CapError::BadHandle => Error::Ebadf,
-            centaur_cap::CapError::MissingRight => Error::Eperm,
+            centaur_cap::CapError::MissingRight => Error::Ecapdenied,
         })
 }
 
@@ -692,7 +692,7 @@ pub unsafe fn detach_handle(
         .detach_checked(handle, required, mask)
         .map_err(|error| match error {
             centaur_cap::CapError::BadHandle => Error::Ebadf,
-            centaur_cap::CapError::MissingRight => Error::Eperm,
+            centaur_cap::CapError::MissingRight => Error::Ecapdenied,
         })
 }
 
@@ -866,11 +866,11 @@ pub fn proc_spawn(
     // SAFETY: `parent` is the live caller.
     if unsafe { (*parent).pid } != 1 {
         if info.spawn_cap == 0 {
-            return Err(Error::Eperm);
+            return Err(Error::Ecapdenied);
         }
         let object = resolve_handle(parent, info.spawn_cap, Rights::READ)?;
         let KernelObject::Spawn(cap) = object else {
-            return Err(Error::Eperm);
+            return Err(Error::Ecapdenied);
         };
         let program = if info.program_len != 0 {
             copy_spawn_text(info.program, info.program_len)?
@@ -881,7 +881,7 @@ pub fn proc_spawn(
                 .into()
         };
         if !cap.allows(&program) {
-            return Err(Error::Eperm);
+            return Err(Error::Ecapdenied);
         }
     }
 
@@ -1121,6 +1121,10 @@ pub fn kill(parent: *mut Process, proc_handle: u64) -> Result<u64, Error> {
 
 /// `thread_create`: spawn a new thread in the current process at `entry_rip`.
 ///
+/// `return_rip` becomes the initial return address on the new thread's stack,
+/// so a thread entry that returns lands in a userland trampoline that calls
+/// `thread_exit` instead of jumping to address zero (the old argc slot).
+///
 /// `affinity_mask == 0` allows every online CPU. A non-zero mask is intersected
 /// with the online set and rejected when the intersection is empty, so userland
 /// cannot create a thread that can never run.
@@ -1128,6 +1132,7 @@ pub fn thread_create(
     parent: *mut Process,
     entry_rip: u64,
     affinity_mask: u64,
+    return_rip: u64,
 ) -> Result<u64, Error> {
     let parent = non_null_process(parent)?;
     // SAFETY: `parent` is live.
@@ -1139,9 +1144,8 @@ pub fn thread_create(
     let stack_top = random_stack_top();
     // SAFETY: `parent` is live and owns its address space; the space has its
     // own lock for concurrent threads.
-    let user_rsp =
-        unsafe { build_user_stack(&(*parent).address_space, stack_top, &[], &[], entry_rip) }
-            .ok_or(Error::Enomem)?;
+    let user_rsp = unsafe { build_thread_stack(&(*parent).address_space, stack_top, return_rip) }
+        .ok_or(Error::Enomem)?;
     let kernel_stack = stack::alloc(sched::THREAD_STACK_SIZE).ok_or(Error::Enomem)?;
     let new_thread = Arc::new(thread::Thread::new_user(
         0,
@@ -1266,14 +1270,8 @@ fn copy_page(bytes: &[u8], segment: &Segment, page: u64, physical: PhysAddr) {
     }
 }
 
-/// Build a guard-paged user stack at `stack_top`, returning the initial `RSP`.
-fn build_user_stack(
-    space: &AddressSpace,
-    stack_top: u64,
-    args: &[&[u8]],
-    env: &[&[u8]],
-    entry: u64,
-) -> Option<u64> {
+/// Map a guard-paged user stack at `stack_top` and return its base.
+fn map_user_stack(space: &AddressSpace, stack_top: u64) -> Option<u64> {
     let stack_base = stack_top.checked_sub(USER_STACK_SIZE)?;
     let base_address = VirtAddr::try_new(stack_base)?;
     space
@@ -1294,6 +1292,18 @@ fn build_user_stack(
             return None;
         }
     }
+    Some(stack_base)
+}
+
+/// Build the initial user stack for a new process, returning the initial `RSP`.
+fn build_user_stack(
+    space: &AddressSpace,
+    stack_top: u64,
+    args: &[&[u8]],
+    env: &[&[u8]],
+    entry: u64,
+) -> Option<u64> {
+    map_user_stack(space, stack_top)?;
 
     let auxv = [(AT_PAGESZ, PAGE_SIZE), (AT_ENTRY, entry), (AT_NULL, 0)];
     let argc = args.len();
@@ -1346,6 +1356,19 @@ fn build_user_stack(
     debug_assert_eq!(offset, control_bytes);
 
     write_user_bytes(space, rsp, &buffer)?;
+    Some(rsp)
+}
+
+/// Build the initial stack for a user thread, returning the initial `RSP`.
+///
+/// A thread entry is an ordinary System V function: it expects a return address
+/// at `[RSP]` and `RSP % 16 == 8` on entry. We place `return_rip` there so a
+/// returning entry reaches a userland `thread_exit` trampoline instead of
+/// popping `argc` (zero) and jumping to address zero.
+fn build_thread_stack(space: &AddressSpace, stack_top: u64, return_rip: u64) -> Option<u64> {
+    map_user_stack(space, stack_top)?;
+    let rsp = stack_top.checked_sub(8)?;
+    write_user_bytes(space, rsp, &return_rip.to_le_bytes())?;
     Some(rsp)
 }
 
@@ -1524,7 +1547,7 @@ pub fn lifecycle_self_test() -> bool {
     let no_kill = parent
         .handles
         .insert(KernelObject::Process(Arc::clone(&child)), Rights::WAIT);
-    passed &= kill(parent_ptr, no_kill.to_raw()) == Err(Error::Eperm);
+    passed &= kill(parent_ptr, no_kill.to_raw()) == Err(Error::Ecapdenied);
 
     // --- wait returns the exit status ---
     let child_ptr = Arc::as_ptr(&child).cast_mut();

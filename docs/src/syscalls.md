@@ -50,6 +50,33 @@ The dispatcher rejects an unknown number with `ENOSYS`. Every handler returns
 
 Unknown numbers return `-ENOSYS`.
 
+### ABI version handshake
+
+`info(INFO_ABI_VERSION, 0, buf, 4)` returns the kernel's `ABI_VERSION` as a
+little-endian `u32`. `centaurlib` calls it before `user_main` and exits with
+status 126 and a `fatal: ABI mismatch` message when the kernel and userland
+disagree, instead of misinterpreting a syscall number or jumping to a null
+handler. `cargo xtask check` also verifies that the kernel and userland ELFs
+carry the same `centaur-abi-v<N>` tag emitted by `centaur-abi`.
+
+### Capability denials
+
+A request that is well-formed but not authorised returns `ECAPDENIED`
+(errno 1000), never `EINVAL`. This covers a missing capability right, a net
+scope rule, a spawn allowlist entry, and a filesystem permission. Tools print
+`permission denied by policy: <rule>` so a policy denial is distinguishable
+from a malformed argument.
+
+### Threads
+
+`thread_create(entry, affinity_mask, return_to)` creates a thread that starts
+at `entry` with `return_to` as its initial return address. Userland passes its
+`thread_exit` trampoline, so a thread entry that returns exits cleanly instead
+of popping the old `argc` word (zero) and faulting at address zero. A zero
+`affinity_mask` allows every online CPU; a non-empty mask is intersected with
+the online set.
+
+
 `proc_spawn(vmo, spawn_info, len)` takes an ABI `SpawnInfo` record with pointers
 to a capability-transfer array, NUL-separated arguments, NUL-separated
 environment entries, and an optional output process handle. The kernel copies
@@ -58,8 +85,8 @@ every buffer before use. ABI v9 changed this call from the v8
 
 `info(kind, argument, buffer, len)` writes one record: `INFO_UPTIME_NS` (u64),
 `INFO_WALLCLOCK` (`WallClock`), `INFO_MEMORY` (`MemoryInfo`), `INFO_PROCESS`
-(`ProcessInfo` + name), `INFO_VERSION` (text), `INFO_CONSOLE_SET` (PID-1
-console sink mask), or `INFO_PROCESS_COUNT` (the
+(`ProcessInfo` + name), `INFO_VERSION` (text), `INFO_ABI_VERSION` (u32),
+`INFO_CONSOLE_SET` (PID-1 console sink mask), or `INFO_PROCESS_COUNT` (the
 return value). `mkdir` and `unlink` resolve the final component relative to the
 directory handle and require `WRITE`.
 

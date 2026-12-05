@@ -63,7 +63,11 @@ fn thread_limit() -> bool {
     let mut count = 1u64; // the main thread
     let mut last_error = 0i64;
     for _ in 0..128 {
-        let id = sys::thread_create(blocked_worker, 0);
+        let id = sys::thread_create(
+            blocked_worker,
+            0,
+            centaurlib::thread::exit_trampoline as *const () as u64,
+        );
         if id < 0 {
             last_error = id;
             break;

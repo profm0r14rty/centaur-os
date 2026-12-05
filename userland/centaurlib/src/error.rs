@@ -30,6 +30,8 @@ impl Error {
     pub const EPIPE: Self = Self(32);
     /// The stream mode does not match the requested operation.
     pub const EPROTO: Self = Self(71);
+    /// A capability, scope, or policy rule denied the operation.
+    pub const ECAPDENIED: Self = Self(1000);
 
     /// Build an error from a negative syscall return value.
     ///
@@ -66,6 +68,7 @@ impl Error {
             32 => "broken pipe",
             34 => "result too large",
             71 => "protocol error",
+            1000 => "permission denied by policy",
             38 => "not implemented",
             110 => "timed out",
             _ => "unknown error",

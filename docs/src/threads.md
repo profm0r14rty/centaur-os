@@ -103,6 +103,12 @@ A thread that exits is marked `Dead`, switches away, and is never selected
 again. Its stack and `Thread` object are intentionally leaked: the switch is
 still running on that stack.
 
+A user thread cannot use that kernel trampoline: it enters ring 3 directly. The
+kernel therefore writes `return_to` into the initial user-stack return slot.
+Userland passes its `thread_exit` thunk, so returning from a user thread entry
+exits the thread instead of popping `argc` (zero) and taking an instruction
+fetch fault at address zero.
+
 ## Preemption uses the same switch
 
 When the timer interrupt calls `schedule`, the interrupted thread's full trap

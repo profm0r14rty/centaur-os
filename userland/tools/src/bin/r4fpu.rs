@@ -178,8 +178,16 @@ fn wait(counter: &AtomicU64, target: u64) {
 #[no_mangle]
 extern "C" fn user_main() {
     let cpu_count = 4u64;
-    let a = sys::thread_create(worker_a, 1 << 0);
-    let b = sys::thread_create(worker_b, 1 << 1);
+    let a = sys::thread_create(
+        worker_a,
+        1 << 0,
+        centaurlib::thread::exit_trampoline as *const () as u64,
+    );
+    let b = sys::thread_create(
+        worker_b,
+        1 << 1,
+        centaurlib::thread::exit_trampoline as *const () as u64,
+    );
     if a < 0 || b < 0 {
         println!("QTEST: fpu FAILED thread_create a={a} b={b}");
         centaurlib::exit(1);
@@ -199,8 +207,16 @@ extern "C" fn user_main() {
 
     if avx_available() {
         ERRORS.store(0, Ordering::Release);
-        let a = sys::thread_create(worker_avx_a, 1 << 2);
-        let b = sys::thread_create(worker_avx_b, 1 << 3);
+        let a = sys::thread_create(
+            worker_avx_a,
+            1 << 2,
+            centaurlib::thread::exit_trampoline as *const () as u64,
+        );
+        let b = sys::thread_create(
+            worker_avx_b,
+            1 << 3,
+            centaurlib::thread::exit_trampoline as *const () as u64,
+        );
         if a < 0 || b < 0 {
             println!("QTEST: fpu FAILED avx thread_create a={a} b={b}");
             centaurlib::exit(3);

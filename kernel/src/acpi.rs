@@ -45,6 +45,12 @@ pub struct AcpiInfo {
     pub lapic_address: u64,
     /// Boot processor APIC id (x2APIC ids fit in 32 bits).
     pub lapic_id: u32,
+    /// Number of enabled local APICs in the MADT.
+    ///
+    /// Used to keep the bootstrap processor in xAPIC mode until every
+    /// application processor is online: Limine releases parked APs through the
+    /// memory-mapped local APIC, which x2APIC mode disables.
+    pub lapic_count: usize,
     /// I/O APICs from the MADT, sorted by GSI base.
     pub ioapics: IoApicSet,
     /// Interrupt source overrides.
@@ -136,6 +142,7 @@ pub fn init(rsdp_address: u64, hhdm: u64) -> Option<AcpiInfo> {
     let mut info = AcpiInfo {
         lapic_address: 0,
         lapic_id: u32::MAX,
+        lapic_count: 0,
         ioapics: IoApicSet::empty(),
         isos: [None; MAX_ISO],
         iso_count: 0,
@@ -355,6 +362,9 @@ fn parse_madt_entry(entry: MadtEntry<'_>, info: &mut AcpiInfo) {
             if enabled && (info.lapic_id == u32::MAX || processor_id == 0) {
                 info.lapic_id = u32::from(apic_id);
             }
+            if enabled {
+                info.lapic_count += 1;
+            }
         }
         MadtEntry::X2Apic {
             processor_id,
@@ -371,6 +381,9 @@ fn parse_madt_entry(entry: MadtEntry<'_>, info: &mut AcpiInfo) {
             );
             if enabled && (info.lapic_id == u32::MAX || processor_id == 0) {
                 info.lapic_id = apic_id;
+            }
+            if enabled {
+                info.lapic_count += 1;
             }
         }
         MadtEntry::IoApic {

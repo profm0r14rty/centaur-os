@@ -7,6 +7,7 @@ description = "Build, test, and run tooling for CentaurOS"
 publish = false
 
 [dependencies]
+centaur-abi = { path = "../crates/centaur-abi" }
 centaur-fs = { path = "../crates/centaur-fs" }
 centaur-gfx = { path = "../crates/centaur-gfx" }
 centaur-vfs = { path = "../crates/centaur-vfs" }

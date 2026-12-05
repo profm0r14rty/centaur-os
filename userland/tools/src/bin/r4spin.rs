@@ -38,7 +38,11 @@ extern "C" fn user_main() {
     let mode = centaurlib::args::arg(1).unwrap_or("immediate");
     match mode {
         "spin" => {
-            let id = sys::thread_create(spin_forever, 1 << 1);
+            let id = sys::thread_create(
+                spin_forever,
+                1 << 1,
+                centaurlib::thread::exit_trampoline as *const () as u64,
+            );
             if id < 0 {
                 centaurlib::exit(1);
             }
@@ -51,7 +55,11 @@ extern "C" fn user_main() {
                 centaurlib::exit(2);
             }
             CHANNEL.store(handles[0], Ordering::Release);
-            let id = sys::thread_create(blocked_receiver, 1 << 1);
+            let id = sys::thread_create(
+                blocked_receiver,
+                1 << 1,
+                centaurlib::thread::exit_trampoline as *const () as u64,
+            );
             if id < 0 {
                 centaurlib::exit(3);
             }

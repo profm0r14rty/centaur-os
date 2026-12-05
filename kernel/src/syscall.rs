@@ -159,7 +159,7 @@ pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         Some(Syscall::Wait) => process::wait(process::current_process(), frame.rdi),
         Some(Syscall::Kill) => process::kill(process::current_process(), frame.rdi),
         Some(Syscall::ThreadCreate) => {
-            process::thread_create(process::current_process(), frame.rdi, frame.rsi)
+            process::thread_create(process::current_process(), frame.rdi, frame.rsi, frame.rdx)
         }
         Some(Syscall::InputRead) => {
             input_read(cap::current_process(), frame.rdi, frame.rsi, frame.rdx)
@@ -451,6 +451,9 @@ fn info(kind: u64, argument: u64, buffer: u64, length: u64) -> Result<u64, Error
             write_value(buffer, length, &bytes)
         }
         INFO_VERSION => write_value(buffer, length, centaur_abi::VERSION_STRING.as_bytes()),
+        centaur_abi::INFO_ABI_VERSION => {
+            write_value(buffer, length, &centaur_abi::ABI_VERSION.to_le_bytes())
+        }
         INFO_PROCESS_COUNT => Ok(process::process_count()),
         centaur_abi::INFO_HWINFO => {
             let mut text = alloc::string::String::new();
@@ -2383,7 +2386,7 @@ fn net_ping(
     let cap = socket::resolve_net(process, net, centaur_abi::RIGHT_READ)?;
     let destination = centaur_net::Ipv4Addr::from_u32(address as u32);
     if !cap.allows_ping(destination) {
-        return Err(Error::Eperm);
+        return Err(Error::Ecapdenied);
     }
     let sequence = (crate::timer::ticks() & 0xFFFF) as u16;
     let rtt = crate::net::ping(destination, 0xCAFE, sequence, timeout_ms.min(10_000))

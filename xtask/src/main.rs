@@ -139,6 +139,7 @@ const USER_BINS: &[&str] = &[
     "r4spin",
     "r5test",
     "r6pipe",
+    "threadret",
     "grep",
     "sort",
     "uniq",
@@ -192,6 +193,8 @@ static R4KILL_ISO: AtomicBool = AtomicBool::new(false);
 static R5_ISO: AtomicBool = AtomicBool::new(false);
 /// Include `/etc/r6pipe`, so init runs the pipe/structured-stream suite.
 static R6PIPE_ISO: AtomicBool = AtomicBool::new(false);
+/// Include `/etc/threadret`, so init runs the returning-thread regression.
+static THREADRET_ISO: AtomicBool = AtomicBool::new(false);
 /// CPU count for the next `qtest` case (`qtest --smp N`).
 static QTEST_SMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 /// Whether `--smp` was supplied explicitly (so a case default cannot override it).
@@ -430,10 +433,117 @@ fn step(name: &str) {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    // `bisect-case` is also used by `git bisect run`, where the exit status is
+    // the bisect verdict. Handle it before the generic error path so it can
+    // return 0/1/125 instead of 1 for every failure.
+    if args.first().map(String::as_str) == Some("bisect-case") {
+        std::process::exit(bisect_case(&args[1..]));
+    }
     if let Err(e) = dispatch(&args) {
         eprintln!("xtask error: {e}");
         std::process::exit(1);
     }
+}
+
+/// Commit that closed Phase R3. Used by the printed bisect plan.
+const R3_COMMIT: &str = "1499079";
+
+/// `bisect-case <case> [--smp N]` — build this checkout and run one case.
+///
+/// Exit status is the `git bisect run` contract: 0 means the case passed, 1
+/// means it ran and failed, and 125 means the checkout could not be built (or
+/// the case is unknown), so bisect should skip it. KVM is mandatory.
+fn bisect_case(args: &[String]) -> i32 {
+    let mut case: Option<String> = None;
+    let mut smp = 1u32;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--smp" => {
+                index += 1;
+                let Some(value) = args.get(index).and_then(|value| value.parse().ok()) else {
+                    eprintln!("bisect-case: --smp requires a number");
+                    return 125;
+                };
+                smp = value;
+            }
+            flag if flag.starts_with("--") => {
+                eprintln!("bisect-case: unknown flag `{flag}`");
+                return 125;
+            }
+            value => {
+                if case.replace(value.to_string()).is_some() {
+                    eprintln!("bisect-case: exactly one case name is required");
+                    return 125;
+                }
+            }
+        }
+        index += 1;
+    }
+    let Some(case) = case else {
+        eprintln!("usage: cargo xtask bisect-case <case> [--smp N]");
+        return 125;
+    };
+    if case_function(&case).is_none() {
+        eprintln!("bisect-case: unknown qtest case `{case}`");
+        return 125;
+    }
+    if !kvm_usable() {
+        eprintln!("bisect-case: /dev/kvm is not usable; skip this revision");
+        return 125;
+    }
+    if let Ok(mut guard) = QTEST_ACCEL.lock() {
+        *guard = Some(Accel::Kvm);
+    }
+    QTEST_SMP.store(smp, Ordering::Relaxed);
+    QTEST_SMP_GIVEN.store(true, Ordering::Relaxed);
+    if let Ok(mut guard) = QTEST_CPU.lock() {
+        *guard = None;
+    }
+
+    // Build once up front so a compiler failure is distinguishable from a test
+    // failure. The case itself may rebuild with its own feature set.
+    step(&format!("bisect-case: build ({case}, KVM, -smp {smp})"));
+    if let Err(error) = iso_test(&[]) {
+        eprintln!("bisect-case: cannot build this checkout: {error}");
+        return 125;
+    }
+    if let Ok(mut guard) = QTEST_ISO.lock() {
+        *guard = None;
+    }
+
+    match run_case_recorded(&case, 1) {
+        Ok(()) => {
+            println!("bisect-case: PASS {case} (KVM, -smp {smp})");
+            0
+        }
+        Err(error) => {
+            eprintln!("bisect-case: FAIL {case} (KVM, -smp {smp}): {error}");
+            1
+        }
+    }
+}
+
+/// Print the commands for a `git bisect` run from R3 to the current HEAD.
+fn print_bisect_plan() {
+    println!("commits since R3 ({R3_COMMIT}):");
+    let _ = Command::new("git")
+        .args(["log", "--oneline", &format!("{R3_COMMIT}..HEAD")])
+        .current_dir(root())
+        .status();
+    println!();
+    println!("Run (do not run these for me):");
+    println!("  git bisect start HEAD {R3_COMMIT}");
+    println!("  git bisect run cargo xtask bisect-case cfs-full");
+    println!("  git bisect reset");
+    println!("  git bisect start HEAD {R3_COMMIT}");
+    println!("  git bisect run cargo xtask bisect-case net-http");
+    println!("  git bisect reset");
+    println!();
+    println!("If an intermediate checkout predates `bisect-case`, build the runner");
+    println!("once at HEAD and run the prebuilt binary instead:");
+    println!("  cargo build -p xtask --release");
+    println!("  git bisect run target/release/xtask bisect-case cfs-full");
 }
 
 fn dispatch(args: &[String]) -> Result<(), String> {
@@ -455,6 +565,12 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("iso") => iso(&args[1..]),
         Some("run") => run_qemu(&args[1..]),
         Some("qtest") => qtest(&args[1..]),
+        Some("phase-gate") => phase_gate(&args[1..]),
+        Some("bisect-plan") => {
+            print_bisect_plan();
+            Ok(())
+        }
+        Some("abi-check") => abi_check(),
         Some("soak") => soak(&args[1..]),
         Some("crash-loop") => crash_loop(&args[1..]),
         Some("loom") => loom(),
@@ -471,7 +587,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("release") => release(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|fmt|clippy|test|check|product-check|ci-check|ci-qtest|ci-miri|ci-supply-chain|ci-docs|ci-fuzz-smoke|ci-bench|ci-release-dry-run|iso|run|qtest|loom|disk|mkdisk|bench|crash-loop|symbolize|gen-syscall-docs|gen-utility-docs|docs|linkcheck|brand-check|release>"
+                "usage: cargo xtask <build|fmt|clippy|test|check|product-check|ci-check|ci-qtest|ci-miri|ci-supply-chain|ci-docs|ci-fuzz-smoke|ci-bench|ci-release-dry-run|iso|run|qtest|phase-gate|bisect-case|bisect-plan|abi-check|loom|disk|mkdisk|bench|crash-loop|symbolize|gen-syscall-docs|gen-utility-docs|docs|linkcheck|brand-check|release>"
             );
             Err("unknown or missing subcommand".to_string())
         }
@@ -643,6 +759,40 @@ fn product_check() -> Result<(), String> {
         scanned += 1;
     }
 
+    // Build-time ABI consistency: both sides must have been compiled against
+    // the same `centaur-abi` revision. The tag is emitted into a kept section
+    // by the crate itself, so this also catches a stale userland object.
+    step("product-check: ABI tag");
+    for profile in ["debug", "release"] {
+        for (label, path) in [
+            (
+                "kernel",
+                base.join(format!("x86_64-centaur-kernel/{profile}"))
+                    .join(KERNEL_BIN),
+            ),
+            (
+                "userland",
+                base.join(format!("x86_64-centaur-user/{profile}"))
+                    .join(INIT_BIN),
+            ),
+        ] {
+            let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            if !contains_bytes(&bytes, &centaur_abi::CENTAUR_ABI_TAG) {
+                return Err(format!(
+                    "product-check: {label} {profile} artifact {} is missing the ABI tag for version {}",
+                    path.display(),
+                    centaur_abi::ABI_VERSION
+                ));
+            }
+        }
+    }
+    println!(
+        "product-check: ABI tag {} present in kernel and userland",
+        core::str::from_utf8(&centaur_abi::CENTAUR_ABI_TAG)
+            .unwrap_or("centaur-abi")
+            .trim_end_matches('\0')
+    );
+
     step("product-check: feature graph");
     for package in ["chiron", "centaur-init", "centaur-utils"] {
         let output = Command::new("cargo")
@@ -673,6 +823,111 @@ fn product_check() -> Result<(), String> {
     }
 
     println!("product-check: OK ({scanned} artifacts, no forbidden test tokens, no test features)");
+    Ok(())
+}
+
+/// `abi-check` — prove the kernel and userland ELFs carry the same ABI tag.
+///
+/// `check` already covers this through `product-check`; this subcommand is the
+/// focused entry point for CI and for a quick after-edit sanity check.
+fn abi_check() -> Result<(), String> {
+    step("abi-check: build kernel");
+    kernel("build", &[], &[])?;
+    step("abi-check: build userland");
+    userland_package_in(None, "centaur-init", "build", &[], &["selftest"])?;
+    let kernel_elf = root()
+        .join("target/x86_64-centaur-kernel/debug")
+        .join(KERNEL_BIN);
+    let init_elf = root()
+        .join("target/x86_64-centaur-user/debug")
+        .join(INIT_BIN);
+    for (label, path) in [("kernel", &kernel_elf), ("userland", &init_elf)] {
+        let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if !contains_bytes(&bytes, &centaur_abi::CENTAUR_ABI_TAG) {
+            return Err(format!(
+                "abi-check: {label} {} is missing the ABI tag for version {}; rebuild both sides",
+                path.display(),
+                centaur_abi::ABI_VERSION
+            ));
+        }
+    }
+    println!(
+        "abi-check: kernel and userland both carry centaur-abi version {}",
+        centaur_abi::ABI_VERSION
+    );
+    Ok(())
+}
+
+/// `phase-gate` — `check` plus the full KVM `-smp 4` qtest sweep.
+///
+/// Writes `target/phase-gate.json` with one record per case. An expected-fail
+/// case (see `tests/expected-fail.txt`) counts as a known red, but the gate
+/// fails if it unexpectedly passes.
+fn phase_gate(args: &[String]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err("phase-gate takes no arguments".to_string());
+    }
+    if !kvm_usable() {
+        return Err("phase-gate: /dev/kvm is not usable; the gate requires KVM".to_string());
+    }
+    if let Ok(mut guard) = QTEST_ACCEL.lock() {
+        *guard = Some(Accel::Kvm);
+    }
+    if let Ok(mut guard) = QTEST_CPU.lock() {
+        *guard = None;
+    }
+    QTEST_SMP.store(4, Ordering::Relaxed);
+    QTEST_SMP_GIVEN.store(true, Ordering::Relaxed);
+    if let Ok(mut guard) = CASE_RECORDS.lock() {
+        guard.clear();
+    }
+
+    let check_result = check();
+    let qtest_result = run_cases("all", 1);
+    write_phase_gate_report()?;
+    match (check_result, qtest_result) {
+        (Ok(()), Ok(())) => {
+            println!("phase-gate: PASS (KVM, -smp 4, report target/phase-gate.json)");
+            Ok(())
+        }
+        (Err(check), Ok(())) => Err(format!("phase-gate: check failed: {check}")),
+        (Ok(()), Err(qtest)) => Err(format!("phase-gate: qtest failed: {qtest}")),
+        (Err(check), Err(qtest)) => Err(format!(
+            "phase-gate: check failed: {check}\nphase-gate: qtest failed: {qtest}"
+        )),
+    }
+}
+
+/// Write `target/phase-gate.json` from the recorded qtest cases.
+fn write_phase_gate_report() -> Result<(), String> {
+    let records = CASE_RECORDS
+        .lock()
+        .map_err(|_| "phase-gate: case records lock poisoned".to_string())?
+        .clone();
+    let expected = expected_failures();
+    let mut out = String::from("{\n  \"accelerator\": \"KVM\",\n  \"smp\": 4,\n  \"cases\": [\n");
+    for (index, record) in records.iter().enumerate() {
+        let result = if record.passed {
+            "pass"
+        } else if expected.contains_key(&record.case) {
+            "expected-fail"
+        } else {
+            "fail"
+        };
+        out.push_str(&format!(
+            "    {{\"case\": {}, \"accelerator\": {}, \"cpu\": {}, \"smp\": {}, \"result\": {}, \"duration_ms\": {}}}{}\n",
+            json_string(&record.case),
+            json_string(&record.accelerator),
+            json_string(&record.cpu),
+            record.smp,
+            json_string(result),
+            record.duration_ms,
+            if index + 1 == records.len() { "" } else { "," }
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    let path = root().join("target/phase-gate.json");
+    fs::write(&path, out).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -1883,7 +2138,7 @@ expect 20\n";
             files.push(file("etc/poweroff", b"1\n", false));
         }
         if NETTEST_ISO.load(Ordering::Relaxed) {
-            files.push(file("etc/nettest", b"10.0.2.2:8090\n", false));
+            files.push(file("etc/nettest", nettest_target().as_bytes(), false));
         }
         if SYSFUZZ_ISO.load(Ordering::Relaxed) {
             files.push(file("etc/sysfuzz", b"300 0x5EED123456789ABC\n", false));
@@ -1911,6 +2166,9 @@ expect 20\n";
         }
         if R6PIPE_ISO.load(Ordering::Relaxed) {
             files.push(file("etc/r6pipe", b"1\n", false));
+        }
+        if THREADRET_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/threadret", b"1\n", false));
         }
     }
 
@@ -2412,6 +2670,54 @@ fn qtest(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// One tracked expected failure: the phase that fixes it and why.
+#[derive(Clone, Debug)]
+struct ExpectedFail {
+    phase: String,
+    reason: String,
+}
+
+/// Read `tests/expected-fail.txt`.
+///
+/// Format: one `case phase reason...` line per entry; `#` starts a comment.
+fn expected_failures() -> BTreeMap<String, ExpectedFail> {
+    let mut map = BTreeMap::new();
+    let path = root().join("tests/expected-fail.txt");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return map;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let (Some(case), Some(phase)) = (fields.next(), fields.next()) else {
+            eprintln!(
+                "qtest: ignoring malformed expected-fail line in {}: {line}",
+                path.display()
+            );
+            continue;
+        };
+        let reason = fields.collect::<Vec<_>>().join(" ");
+        if reason.is_empty() {
+            eprintln!(
+                "qtest: ignoring expected-fail line without a reason in {}: {line}",
+                path.display()
+            );
+            continue;
+        }
+        map.insert(
+            case.to_string(),
+            ExpectedFail {
+                phase: phase.to_string(),
+                reason,
+            },
+        );
+    }
+    map
+}
+
 /// Run one case (or the default `all` set) `repeat` times.
 ///
 /// Failures do not abort the sweep: a flake hunt needs every iteration to run
@@ -2424,12 +2730,34 @@ fn run_cases(case: &str, repeat: usize) -> Result<(), String> {
         vec![case]
     };
     let mut failures = Vec::new();
-    let mut record = |name: &str, iteration: usize, result: Result<(), String>| {
-        if let Err(error) = result {
+    let expected = expected_failures();
+    let mut record = |name: &str, iteration: usize, result: Result<(), String>| match (
+        result,
+        expected.get(name),
+    ) {
+        (Ok(()), Some(entry)) => {
+            let line = format!(
+                    "case={name} iteration={iteration}: unexpectedly passed; remove it from tests/expected-fail.txt (was expected to fail in {})",
+                    entry.phase
+                );
+            eprintln!("qtest failure: {line}");
+            failures.push(line);
+        }
+        (Err(error), Some(entry)) => {
+            println!(
+                "qtest case '{name}' failed as expected ({}, -smp {}): {}",
+                entry.phase,
+                QTEST_SMP.load(Ordering::Relaxed),
+                entry.reason
+            );
+            eprintln!("qtest expected failure: case={name} iteration={iteration}: {error}");
+        }
+        (Err(error), None) => {
             let line = format!("case={name} iteration={iteration}: {error}");
             eprintln!("qtest failure: {line}");
             failures.push(line);
         }
+        (Ok(()), None) => {}
     };
 
     if names.len() == 1 && repeat > 1 {
@@ -2475,6 +2803,8 @@ fn run_cases(case: &str, repeat: usize) -> Result<(), String> {
 /// The cases run by `qtest --case all`.
 const DEFAULT_CASES: &[&str] = &[
     "normal",
+    "thread-ret",
+    "r4-kill",
     "panic",
     "double-fault",
     "ro-page",
@@ -2579,6 +2909,7 @@ fn case_function(case: &str) -> Option<CaseFn> {
         "r4-kill" => r4_kill_case,
         "r5" => r5_case,
         "r6-pipe" => r6_pipe_case,
+        "thread-ret" => thread_ret_case,
         "stress" => stress_case,
         "soak" => soak_case,
         "trace" => trace_case,
@@ -2607,9 +2938,17 @@ fn case_function(case: &str) -> Option<CaseFn> {
 fn run_case(case: &str) -> Result<(), String> {
     if case == "all" {
         let mut failures = Vec::new();
+        let expected = expected_failures();
         for name in DEFAULT_CASES {
-            if let Err(error) = run_case_recorded(name, 1) {
-                failures.push(format!("case={name}: {error}"));
+            match run_case_recorded(name, 1) {
+                Ok(()) if expected.contains_key(*name) => failures.push(format!(
+                    "case={name}: unexpectedly passed; remove it from tests/expected-fail.txt"
+                )),
+                Ok(()) => {}
+                Err(error) if expected.contains_key(*name) => {
+                    println!("qtest case '{name}' failed as expected: {error}");
+                }
+                Err(error) => failures.push(format!("case={name}: {error}")),
             }
         }
         if failures.is_empty() {
@@ -2635,6 +2974,7 @@ struct CaseRecord {
     smp: u32,
     iteration: usize,
     passed: bool,
+    expected: bool,
     duration_ms: u64,
     detail: String,
 }
@@ -2680,6 +3020,7 @@ fn run_case_recorded(case: &str, iteration: usize) -> Result<(), String> {
     let duration = started.elapsed();
     let (accelerator, cpu, smp) = last_context();
     let passed = result.is_ok();
+    let expected = !passed && expected_failures().contains_key(case);
     let detail = result.as_ref().err().cloned().unwrap_or_else(String::new);
     if !passed {
         if let Err(error) = save_failure_artifacts(case, iteration, &detail) {
@@ -2694,6 +3035,7 @@ fn run_case_recorded(case: &str, iteration: usize) -> Result<(), String> {
             smp,
             iteration,
             passed,
+            expected,
             duration_ms: duration.as_millis().try_into().unwrap_or(u64::MAX),
             detail,
         });
@@ -2858,7 +3200,11 @@ fn write_qtest_reports() -> Result<(), String> {
     }
     let dir = root().join("target");
     fs::create_dir_all(&dir).map_err(|e| format!("create target dir: {e}"))?;
-    let failures = records.iter().filter(|record| !record.passed).count();
+    let failures = records
+        .iter()
+        .filter(|record| !record.passed && !record.expected)
+        .count();
+    let expected_failures = records.iter().filter(|record| record.expected).count();
     let total_ms: u64 = records.iter().map(|record| record.duration_ms).sum();
     let generated = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2879,6 +3225,7 @@ fn write_qtest_reports() -> Result<(), String> {
     let _ = writeln!(json, "    \"runs\": {},", records.len());
     let _ = writeln!(json, "    \"passed\": {},", records.len() - failures);
     let _ = writeln!(json, "    \"failed\": {failures},");
+    let _ = writeln!(json, "    \"expected_failures\": {expected_failures},");
     let _ = writeln!(json, "    \"duration_ms\": {total_ms}");
     let _ = writeln!(json, "  }},");
     let _ = writeln!(json, "  \"cases\": [");
@@ -2895,6 +3242,7 @@ fn write_qtest_reports() -> Result<(), String> {
         let _ = writeln!(json, "      \"smp\": {},", record.smp);
         let _ = writeln!(json, "      \"iteration\": {},", record.iteration);
         let _ = writeln!(json, "      \"passed\": {},", record.passed);
+        let _ = writeln!(json, "      \"expected\": {},", record.expected);
         let _ = writeln!(json, "      \"duration_ms\": {},", record.duration_ms);
         let _ = writeln!(json, "      \"detail\": {}", json_string(&record.detail));
         let _ = writeln!(json, "    }}{comma}");
@@ -2921,7 +3269,14 @@ fn write_qtest_reports() -> Result<(), String> {
             xml_escape(&name),
             record.duration_ms as f64 / 1000.0
         );
-        if !record.passed {
+        if record.expected {
+            let message = record.detail.lines().next().unwrap_or("expected failure");
+            let _ = writeln!(
+                xml,
+                "    <skipped message=\"expected-fail: {}\"/>",
+                xml_escape(message)
+            );
+        } else if !record.passed {
             let message = record.detail.lines().next().unwrap_or("failed");
             let _ = writeln!(
                 xml,
@@ -3576,6 +3931,82 @@ fn cfs_case() -> Result<(), String> {
     Ok(())
 }
 
+/// Host loopback port that the guest's `fetch` test targets.
+///
+/// A fresh ephemeral port per case avoids `EADDRINUSE` from a previous test
+/// server whose accepted connection is still in `TIME_WAIT`.
+static NET_FETCH_PORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8090);
+
+/// The `10.0.2.2:PORT` target written to `/etc/nettest`.
+fn nettest_target() -> String {
+    format!("10.0.2.2:{}", NET_FETCH_PORT.load(Ordering::Relaxed))
+}
+
+/// A one-page HTTP server with a drop guard.
+///
+/// Binding port zero gives every case its own port, so a leftover accepted
+/// connection cannot collide with the next case. `Drop` stops the accept loop
+/// and joins the thread before the port is reused by the caller.
+struct HostHttpServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl HostHttpServer {
+    fn start(body: &'static [u8]) -> Result<Self, String> {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind host test server: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("host test server address: {e}"))?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("host test server nonblocking: {e}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let join = thread::spawn(move || {
+            while !thread_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        // A hanging client must not pin the accept loop forever;
+                        // the drop guard joins this thread.
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut request = [0u8; 1024];
+                        let _ = stream.read(&mut request);
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            port,
+            stop,
+            join: Some(join),
+        })
+    }
+}
+
+impl Drop for HostHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 /// Run the shell/utilities/async/fsstress suite on a CentaurFS root.
 fn cfs_full_case() -> Result<(), String> {
     let disk = root().join("target/qtest-cfs-full.img");
@@ -3707,6 +4138,8 @@ fn cfs_shell_case() -> Result<(), String> {
 
 /// Network tools (ifconfig/ping/fetch) on a CentaurFS root.
 fn cfs_net_case() -> Result<(), String> {
+    let host_server = HostHttpServer::start(b"cfs-net-hello\n")?;
+    NET_FETCH_PORT.store(u32::from(host_server.port), Ordering::Relaxed);
     let disk = root().join("target/qtest-cfs-net.img");
     let _ = fs::remove_file(&disk);
     mkdisk(&[
@@ -3717,22 +4150,6 @@ fn cfs_net_case() -> Result<(), String> {
         "--full".to_string(),
         "--net".to_string(),
     ])?;
-    let host_server =
-        TcpListener::bind("127.0.0.1:8090").map_err(|e| format!("bind cfs-net server: {e}"))?;
-    thread::spawn(move || {
-        if let Ok((mut stream, _)) = host_server.accept() {
-            let mut request = [0u8; 1024];
-            let _ = stream.read(&mut request);
-            let body = b"cfs-net-hello\n";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.write_all(body);
-            let _ = stream.flush();
-        }
-    });
     let extra = vec![
         "-drive".to_string(),
         format!("if=none,id=cfsnet1,format=raw,file={}", disk.display()),
@@ -3853,7 +4270,7 @@ fn r4_fpu_case() -> Result<(), String> {
         QTEST_SMP.store(4, Ordering::Relaxed);
     }
     R4FPU_ISO.store(true, Ordering::Relaxed);
-    run_qtest_full(
+    let result = run_qtest_full(
         "r4-fpu",
         &[],
         &[
@@ -3870,7 +4287,9 @@ fn r4_fpu_case() -> Result<(), String> {
         true,
         None,
         300,
-    )
+    );
+    R4FPU_ISO.store(false, Ordering::Relaxed);
+    result
 }
 
 /// R4.1: AVX state survives interleaved context switches (`-cpu max`).
@@ -3879,7 +4298,7 @@ fn r4_fpu_avx_case() -> Result<(), String> {
         QTEST_SMP.store(4, Ordering::Relaxed);
     }
     R4FPU_AVX_ISO.store(true, Ordering::Relaxed);
-    run_qtest_full(
+    let result = run_qtest_full(
         "r4-fpu-avx",
         &[],
         &[
@@ -3895,7 +4314,9 @@ fn r4_fpu_avx_case() -> Result<(), String> {
         true,
         None,
         300,
-    )
+    );
+    R4FPU_AVX_ISO.store(false, Ordering::Relaxed);
+    result
 }
 
 /// R4.2: four user threads, futex mutex, and targeted TLB shootdown.
@@ -3904,7 +4325,7 @@ fn r4_smp_case() -> Result<(), String> {
         QTEST_SMP.store(4, Ordering::Relaxed);
     }
     R4SMP_ISO.store(true, Ordering::Relaxed);
-    run_qtest_full(
+    let result = run_qtest_full(
         "r4-smp",
         &["qtest-r4"],
         &[
@@ -3921,7 +4342,9 @@ fn r4_smp_case() -> Result<(), String> {
         true,
         None,
         420,
-    )
+    );
+    R4SMP_ISO.store(false, Ordering::Relaxed);
+    result
 }
 
 /// R4.3: thread limit, kill of spinning/blocked threads, 10k spawn/kill baseline.
@@ -3930,7 +4353,7 @@ fn r4_kill_case() -> Result<(), String> {
         QTEST_SMP.store(4, Ordering::Relaxed);
     }
     R4KILL_ISO.store(true, Ordering::Relaxed);
-    run_qtest_full(
+    let result = run_qtest_full(
         "r4-kill",
         &[],
         &[
@@ -3947,7 +4370,9 @@ fn r4_kill_case() -> Result<(), String> {
         true,
         None,
         900,
-    )
+    );
+    R4KILL_ISO.store(false, Ordering::Relaxed);
+    result
 }
 
 /// R5: subtree caps, revocation, scoped spawn, and scoped network access.
@@ -3997,6 +4422,30 @@ fn r6_pipe_case() -> Result<(), String> {
         300,
     );
     R6PIPE_ISO.store(false, Ordering::Relaxed);
+    result
+}
+
+/// Regression: a user thread entry that returns exits cleanly instead of
+/// faulting at address zero.
+fn thread_ret_case() -> Result<(), String> {
+    THREADRET_ISO.store(true, Ordering::Relaxed);
+    let result = run_qtest_full(
+        "thread-ret",
+        &[],
+        &[
+            "QTEST: threadret start",
+            "QTEST: thread return ok",
+            "QTEST: threadret status=0",
+            "QTEST: boot ok",
+        ],
+        33,
+        None,
+        &[],
+        true,
+        None,
+        180,
+    );
+    THREADRET_ISO.store(false, Ordering::Relaxed);
     result
 }
 
@@ -4733,6 +5182,10 @@ fn net_http_case_inner() -> Result<(), String> {
         "qtest case 'net-http' (headless UEFI, {}, cpu {cpu_label})",
         accel.label()
     ));
+    // The guest fetches from this host-side server through slirp. Start it
+    // before building the ISO so `/etc/nettest` carries the chosen port.
+    let host_server = HostHttpServer::start(b"host-server-hello\n")?;
+    NET_FETCH_PORT.store(u32::from(host_server.port), Ordering::Relaxed);
     // This case builds the ISO directly instead of going through
     // `run_qtest_full`, so it does not get `qtest-checkpoints`. Keep the
     // splash off explicitly: qtest output must never depend on it.
@@ -4740,25 +5193,6 @@ fn net_http_case_inner() -> Result<(), String> {
     let build = iso_test(&[]);
     set_cmdline(None);
     build?;
-
-    // The guest fetches http://10.0.2.2:8090/hello, which slirp forwards to
-    // this host-side server.
-    let host_server =
-        TcpListener::bind("127.0.0.1:8090").map_err(|e| format!("bind host test server: {e}"))?;
-    thread::spawn(move || {
-        if let Ok((mut stream, _)) = host_server.accept() {
-            let mut request = [0u8; 1024];
-            let _ = stream.read(&mut request);
-            let body = b"host-server-hello\n";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.write_all(body);
-            let _ = stream.flush();
-        }
-    });
 
     let config = RunConfig {
         bios: false,
@@ -6528,7 +6962,7 @@ expect total\n";
             put_image_file(&mut filesystem, etc, "interactive", b"1\n")?;
         }
         if nettest {
-            put_image_file(&mut filesystem, etc, "nettest", b"10.0.2.2:8090\n")?;
+            put_image_file(&mut filesystem, etc, "nettest", nettest_target().as_bytes())?;
         }
         for (name, data) in [
             ("big.log", vec![b'X'; 2048]),

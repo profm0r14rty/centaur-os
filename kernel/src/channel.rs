@@ -366,7 +366,7 @@ unsafe fn resolve_transfer(
             .rights(transfer.handle)
             .ok_or(Error::Ebadf)?;
         if !rights.contains(Rights::TRANSFER) {
-            return Err(Error::Eperm);
+            return Err(Error::Ecapdenied);
         }
         Ok((object, rights & transfer.rights))
     }
@@ -621,7 +621,7 @@ pub fn self_test() -> bool {
     };
     // SAFETY: as above.
     passed &= unsafe {
-        send_from_process(alice_ptr, &alice_end, b"no", &[refused], false) == Err(Error::Eperm)
+        send_from_process(alice_ptr, &alice_end, b"no", &[refused], false) == Err(Error::Ecapdenied)
     };
     passed &= alice.handles.get(no_transfer).is_some();
 

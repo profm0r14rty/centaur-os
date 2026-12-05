@@ -116,6 +116,35 @@ Every `qtest` invocation also writes `target/qtest-report.json` (machine
 readable) and `target/qtest-report.xml` (JUnit, for CI). CI uploads both plus
 any failure directories.
 
+### Expected failures and the phase gate
+
+`tests/expected-fail.txt` lists the only cases allowed to fail, with the phase
+that will fix them:
+
+```text
+# case      phase  reason
+r4-kill     F2     delayed kernel-stack reclamation ...
+```
+
+A listed case that fails is reported as expected and does not fail the run. A
+listed case that **passes** fails the run, so the entry cannot rot. `cargo
+xtask phase-gate` runs `check` and the full KVM `-smp 4` sweep, then writes
+`target/phase-gate.json` (`case`, `accelerator`, `cpu`, `smp`, `result`,
+`duration_ms`).
+
+### Bisecting a regression
+
+```sh
+cargo xtask bisect-plan                       # print the commit range and commands
+cargo xtask bisect-case cfs-full              # 0 pass, 1 fail, 125 cannot build
+cargo xtask bisect-case net-http --smp 4
+```
+
+`bisect-case` forces KVM, builds the checkout, and runs exactly one case, so it
+is suitable for `git bisect run`. Build the runner once at HEAD
+(`cargo build -p xtask --release`) if an intermediate checkout predates the
+subcommand, and invoke `target/release/xtask bisect-case` directly.
+
 ### Accelerator, CPU model, and SMP
 
 `run` and `qtest` choose **KVM** when `/dev/kvm` is usable and fall back to

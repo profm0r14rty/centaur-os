@@ -74,6 +74,26 @@ extern "C" fn start_rust(stack_pointer: u64) -> ! {
     // entering ring 3, and the stack lives for the whole process.
     unsafe { args::init(stack_pointer) };
     io::init();
+    // Refuse to run against a kernel built from a different ABI. Without this
+    // check a mismatch shows up as a wrong syscall number or a jump to a null
+    // handler rather than a diagnostic.
+    let kernel_abi = sys::abi_version();
+    if kernel_abi != i64::from(centaur_abi::ABI_VERSION) {
+        if kernel_abi < 0 {
+            println!(
+                "fatal: ABI mismatch: kernel does not report an ABI version (errno {}); userland expects {}",
+                -kernel_abi,
+                centaur_abi::ABI_VERSION
+            );
+        } else {
+            println!(
+                "fatal: ABI mismatch: kernel {} userland {}; rebuild userland against this kernel",
+                kernel_abi,
+                centaur_abi::ABI_VERSION
+            );
+        }
+        exit(126);
+    }
     // SAFETY: the binary that links this crate defines `user_main`.
     unsafe { user_main() };
     exit(0)

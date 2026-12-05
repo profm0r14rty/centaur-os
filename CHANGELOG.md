@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - Phase R8
 
+### Regression hunt and ABI hardening (Phase F1)
+
+- `cargo xtask bisect-case <case> [--smp N]` builds the checkout and runs one
+  case on KVM, returning 0/1/125 for `git bisect run`; `bisect-plan` prints the
+  R3-to-HEAD command sequence.
+- Fixed a user-thread entry that returned by popping `argc` (zero) and faulting
+  at address zero (`fsstress`, PID 12). `thread_create` now takes a return
+  trampoline (`ABI 17`), and `thread-ret` is a dedicated qtest.
+- Fixed sockets: a freshly created socket is closed/unbound instead of
+  `LISTEN`, so `connect` no longer fails with `EINVAL`; `net-http` and
+  `cfs-net` pass again.
+- Host test servers bind an ephemeral port with a drop guard, eliminating the
+  `Address already in use` failure left by a failed case.
+- Multiprocessor boots stay in xAPIC mode; enabling x2APIC first made Limine's
+  AP release fault. `cpu-max` still covers x2APIC on one CPU (ADR-0050).
+- Capability, net-scope, spawn-allowlist, and filesystem permission denials
+  return `ECAPDENIED` (1000), never `EINVAL`; tools print
+  `permission denied by policy: <rule>` (ADR-0052).
+- `centaurlib` checks the kernel ABI version at startup and exits 126 with a
+  clear message on mismatch; `check` verifies a shared `centaur-abi-v<N>` tag in
+  both ELFs.
+- `qtest --case all` honours a tracked `tests/expected-fail.txt`; a listed case
+  that passes fails the run. `cargo xtask phase-gate` runs `check` plus the KVM
+  `-smp 4` sweep and writes `target/phase-gate.json`.
+
 ### Product/test image split (Phase P0.1)
 
 - Product builds now enable no test feature. `selftest` compiles the kernel

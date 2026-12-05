@@ -894,7 +894,7 @@ pub fn map_error(error: FsError) -> Error {
         FsError::IsDirectory => Error::Eisdir,
         FsError::Exists => Error::Eexist,
         FsError::NotEmpty => Error::Enotempty,
-        FsError::Permission => Error::Eperm,
+        FsError::Permission => Error::Ecapdenied,
         FsError::ReadOnly => Error::Erofs,
         FsError::InvalidArgument | FsError::Escape => Error::Einval,
         FsError::NameTooLong => Error::Enametoolong,

@@ -254,6 +254,15 @@ impl Socket {
         socket
     }
 
+    /// Create an unbound, closed socket.
+    ///
+    /// A fresh socket is not listening: `bind`/`listen` turns it into a
+    /// passive opener, while `connect` turns it into an active opener. Starting
+    /// every socket in `LISTEN` made `connect` fail with `EINVAL`.
+    pub fn new_unbound(cfg: Config, local: Endpoint, iss: Seq) -> Self {
+        Self::base(cfg, local, remote_zero(), iss)
+    }
+
     fn base(cfg: Config, local: Endpoint, remote: Endpoint, iss: Seq) -> Self {
         Self {
             cfg,
@@ -1246,6 +1255,12 @@ mod tests {
             time_wait_us: 1_000,
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn a_new_socket_is_closed_not_listening() {
+        let socket = Socket::new_unbound(config(), Endpoint::new(A, 49_152), Seq(1));
+        assert_eq!(socket.state(), State::Closed);
     }
 
     fn pair() -> (Socket, Socket) {

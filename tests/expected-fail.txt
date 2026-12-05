@@ -1,0 +1,9 @@
+# Tracked expected failures for the qtest sweep.
+#
+# Format: <case> <phase> <reason>
+# `cargo xtask qtest --case all` and `cargo xtask phase-gate` treat a listed
+# case's failure as a known red. A listed case that PASSES fails the run, so
+# this file cannot rot: remove the entry in the phase that fixes the cause.
+#
+# Case        Phase  Reason
+r4-kill       F2     delayed kernel-stack reclamation leaves the 10k spawn/kill frame baseline above the allowed delta

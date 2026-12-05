@@ -169,8 +169,9 @@ fn net() -> bool {
     let address = Ipv4Addr::new([10, 0, 2, 2]).to_u32();
     let denied = sys::socket_connect(socket, address, 81);
     let allowed = sys::socket_connect(socket, address, 80);
-    let ok = denied == -(centaur_abi::Error::Eperm as i64)
-        && allowed != -(centaur_abi::Error::Eperm as i64);
+    let ok = denied == -(centaur_abi::Error::Ecapdenied as i64)
+        && denied != -(centaur_abi::Error::Einval as i64)
+        && allowed != -(centaur_abi::Error::Ecapdenied as i64);
     let _ = sys::cap_drop(socket);
     println!("QTEST: r5 net denied={denied} allowed={allowed} ok={ok}");
     ok

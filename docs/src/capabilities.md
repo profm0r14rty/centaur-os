@@ -97,9 +97,13 @@ does not close the underlying object; object lifetime is reference-counted.
 A `Net` capability may carry a remote allowlist of `CIDR:port` rules and a list
 of listen ports. Sockets inherit the scope and check it on connect/bind/listen.
 A `Spawn` capability carries program paths; a non-PID-1 `proc_spawn` must
-present one and the kernel checks the requested program before loading it. The
-manifest and policy language is documented in the
-[manifest reference](./manifests.md).
+present one and the kernel checks the requested program before loading it.
+
+A denied capability right, net-scope rule, spawn allowlist entry, or filesystem
+permission returns `ECAPDENIED` (errno 1000), distinct from `EINVAL`. Tools
+print `permission denied by policy: <rule>` so a policy denial cannot be
+confused with a malformed request. The manifest and policy language is
+documented in the [manifest reference](./manifests.md).
 
 ## Process lifecycle
 

@@ -164,10 +164,26 @@ extern "C" fn user_main() {
     }
 
     let created = [
-        sys::thread_create(counter_0, 1 << 0),
-        sys::thread_create(counter_1, 1 << 1),
-        sys::thread_create(counter_2, 1 << 2),
-        sys::thread_create(counter_3, 1 << 3),
+        sys::thread_create(
+            counter_0,
+            1 << 0,
+            centaurlib::thread::exit_trampoline as *const () as u64,
+        ),
+        sys::thread_create(
+            counter_1,
+            1 << 1,
+            centaurlib::thread::exit_trampoline as *const () as u64,
+        ),
+        sys::thread_create(
+            counter_2,
+            1 << 2,
+            centaurlib::thread::exit_trampoline as *const () as u64,
+        ),
+        sys::thread_create(
+            counter_3,
+            1 << 3,
+            centaurlib::thread::exit_trampoline as *const () as u64,
+        ),
     ];
     if created.iter().any(|id| *id < 0) {
         println!("QTEST: r4smp FAILED thread_create {created:?}");
@@ -209,9 +225,21 @@ extern "C" fn user_main() {
     }
 
     let hammers = [
-        sys::thread_create(hammer_1, 1 << 1),
-        sys::thread_create(hammer_2, 1 << 2),
-        sys::thread_create(hammer_3, 1 << 3),
+        sys::thread_create(
+            hammer_1,
+            1 << 1,
+            centaurlib::thread::exit_trampoline as *const () as u64,
+        ),
+        sys::thread_create(
+            hammer_2,
+            1 << 2,
+            centaurlib::thread::exit_trampoline as *const () as u64,
+        ),
+        sys::thread_create(
+            hammer_3,
+            1 << 3,
+            centaurlib::thread::exit_trampoline as *const () as u64,
+        ),
     ];
     if hammers.iter().any(|id| *id < 0) {
         println!("QTEST: r4smp FAILED hammer thread_create {hammers:?}");

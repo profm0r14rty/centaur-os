@@ -165,11 +165,19 @@ pub mod fetch {
             Some(address) => address,
             None => match net.resolve(&url.host) {
                 Ok(address) => address,
+                Err(error) if error == centaurlib::Error::ECAPDENIED => util::fail(&format!(
+                    "permission denied by policy: net.remote {}",
+                    url.host
+                )),
                 Err(error) => util::fail(&format!("cannot resolve {}: {error}", url.host)),
             },
         };
         let socket = match net.connect(address, url.port) {
             Ok(socket) => socket,
+            Err(error) if error == centaurlib::Error::ECAPDENIED => util::fail(&format!(
+                "permission denied by policy: net.remote {}:{}",
+                url.host, url.port
+            )),
             Err(error) => util::fail(&format!("connect: {error}")),
         };
         let request = format!(
@@ -231,6 +239,9 @@ pub mod ncat {
         };
         let listener = match net().listener(port) {
             Ok(listener) => listener,
+            Err(error) if error == centaurlib::Error::ECAPDENIED => {
+                util::fail(&format!("permission denied by policy: net.listen {port}"))
+            }
             Err(error) => util::fail(&format!("bind {port}: {error}")),
         };
         println!("ncat: listening on 0.0.0.0:{port}");
@@ -253,11 +264,17 @@ pub mod ncat {
             Some(address) => address,
             None => match net.resolve(host) {
                 Ok(address) => address,
+                Err(error) if error == centaurlib::Error::ECAPDENIED => {
+                    util::fail(&format!("permission denied by policy: net.remote {host}"))
+                }
                 Err(error) => util::fail(&format!("cannot resolve {host}: {error}")),
             },
         };
         let socket = match net.connect(address, port) {
             Ok(socket) => socket,
+            Err(error) if error == centaurlib::Error::ECAPDENIED => util::fail(&format!(
+                "permission denied by policy: net.remote {host}:{port}"
+            )),
             Err(error) => util::fail(&format!("connect: {error}")),
         };
         if let Some(message) = argv.get(3) {
@@ -335,6 +352,9 @@ pub mod chttpd {
             .unwrap_or(80);
         let listener = match net().listener(port) {
             Ok(listener) => listener,
+            Err(error) if error == centaurlib::Error::ECAPDENIED => {
+                util::fail(&format!("permission denied by policy: net.listen {port}"))
+            }
             Err(error) => util::fail(&format!("bind {port}: {error}")),
         };
         crate::qtest!("QTEST: chttpd ready port={port}");

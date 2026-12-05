@@ -105,6 +105,11 @@ whole frame before panicking.
 The 8259 PIC is remapped to vectors `0x20`/`0x28` and then fully masked. It is
 never used again. The local APIC is enabled through `IA32_APIC_BASE`, using
 x2APIC MSRs when `CPUID.1:ECX[21]` is set and memory-mapped xAPIC otherwise.
+On a multiprocessor boot the kernel deliberately stays in xAPIC mode: Limine
+releases parked application processors through the memory-mapped local APIC,
+which x2APIC mode disables, so enabling x2APIC first makes AP bring-up fault.
+Single-CPU boots still exercise the x2APIC path (the `cpu-max` qtest). A future
+phase can promote every CPU to x2APIC after all APs are online.
 The spurious vector is `0xFF`, the task priority is zero, APIC errors use
 `0xFE`, and the timer vector is `0x40`.
 

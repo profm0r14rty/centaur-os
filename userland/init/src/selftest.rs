@@ -61,6 +61,7 @@ pub fn run() {
     r4_once(root);
     r5_once(root);
     r6_once(root);
+    threadret_once(root);
     finish_boot(root);
 }
 
@@ -366,7 +367,12 @@ fn ring_once() {
     RING_SQ_OFFSET.store(setup.sq_offset as u64, Ordering::Release);
     RING_PRODUCER_DONE.store(false, Ordering::Release);
 
-    if sys::thread_create(ring_producer, 0) < 0 {
+    if sys::thread_create(
+        ring_producer,
+        0,
+        centaurlib::thread::exit_trampoline as *const () as u64,
+    ) < 0
+    {
         println!("QTEST: ring FAILED thread_create");
         return;
     }
@@ -619,7 +625,12 @@ fn wait_many_once() {
     let mut endpoints = [0u64; 2];
     if sys::channel_create(&mut endpoints) == 0 {
         WAIT_MANY_CHANNEL.store(endpoints[0], Ordering::Release);
-        if sys::thread_create(wait_many_sender, 0) >= 0 {
+        if sys::thread_create(
+            wait_many_sender,
+            0,
+            centaurlib::thread::exit_trampoline as *const () as u64,
+        ) >= 0
+        {
             let server = [endpoints[1]];
             ok &= sys::wait_many(&server, 0, 2_000_000_000) == 0;
             let mut buffer = [0u8; 4];
@@ -1183,6 +1194,25 @@ fn r6_once(root: u64) {
             println!("QTEST: r6 pipe status={status}");
         }
         Err(error) => println!("QTEST: r6 pipe FAILED spawn: {error}"),
+    }
+}
+
+/// Regression: a user thread entry that returns must exit cleanly.
+fn threadret_once(root: u64) {
+    if !exists(root, "etc/threadret") {
+        return;
+    }
+    let caps = [CapTransfer {
+        handle: root,
+        rights: RIGHT_READ | centaur_abi::RIGHT_DUP,
+    }];
+    let env: [(&str, &str); 1] = [("CENTAUR_ROOT", "0")];
+    match proc::spawn(root, "bin/threadret", &["threadret"], &env, &caps) {
+        Ok(child) => {
+            let status = child.wait().unwrap_or(-1);
+            println!("QTEST: threadret status={status}");
+        }
+        Err(error) => println!("QTEST: threadret FAILED spawn: {error}"),
     }
 }
 

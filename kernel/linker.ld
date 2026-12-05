@@ -42,6 +42,8 @@ SECTIONS
         __ex_table_start = .;
         KEEP(*(.ex_table))
         __ex_table_end = .;
+        /* ABI build tag checked by `cargo xtask abi-check`. */
+        KEEP(*(.centaur_abi))
         __rodata_end = .;
     } :rodata
 

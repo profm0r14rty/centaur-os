@@ -135,7 +135,8 @@ pub fn self_test() -> bool {
         KernelObject::Vmo(Arc::new(Vmo::new(Vec::new()))),
         Rights::READ,
     );
-    passed &= dup(process_ptr, no_dup.to_raw(), Rights::READ.bits() as u64) == Err(Error::Eperm);
+    passed &=
+        dup(process_ptr, no_dup.to_raw(), Rights::READ.bits() as u64) == Err(Error::Ecapdenied);
 
     // Dropping a handle makes it stale.
     passed &= drop_handle(process_ptr, attenuated.to_raw()) == Ok(0);

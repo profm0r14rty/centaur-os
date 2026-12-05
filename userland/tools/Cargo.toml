@@ -185,6 +185,10 @@ name = "r6pipe"
 path = "src/bin/r6pipe.rs"
 
 [[bin]]
+name = "threadret"
+path = "src/bin/threadret.rs"
+
+[[bin]]
 name = "grep"
 path = "src/bin/grep.rs"
 

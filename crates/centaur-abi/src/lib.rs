@@ -17,7 +17,47 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 16;
+pub const ABI_VERSION: u32 = 17;
+
+/// Fixed-width tag embedded in every binary compiled against this ABI.
+///
+/// The build check (`cargo xtask abi-check`) verifies that the kernel and the
+/// userland ELF both contain this exact byte sequence, so a stale userland
+/// binary cannot be booted against a newer kernel.
+pub const ABI_TAG_LEN: usize = 16;
+
+const fn abi_tag() -> [u8; ABI_TAG_LEN] {
+    let prefix = b"centaur-abi-v";
+    let mut out = [0u8; ABI_TAG_LEN];
+    let mut index = 0;
+    while index < prefix.len() {
+        out[index] = prefix[index];
+        index += 1;
+    }
+    let mut digits = [0u8; 3];
+    let mut value = ABI_VERSION;
+    let mut count = 0;
+    if value == 0 {
+        digits[0] = b'0';
+        count = 1;
+    }
+    while value > 0 && count < 3 {
+        digits[2 - count] = b'0' + (value % 10) as u8;
+        value /= 10;
+        count += 1;
+    }
+    let mut digit = 0;
+    while digit < count {
+        out[prefix.len() + digit] = digits[3 - count + digit];
+        digit += 1;
+    }
+    out
+}
+
+/// The ABI tag, placed in a kept output section by both linker scripts.
+#[used]
+#[link_section = ".centaur_abi"]
+pub static CENTAUR_ABI_TAG: [u8; ABI_TAG_LEN] = abi_tag();
 
 /// Human-readable kernel and ABI version returned by [`INFO_VERSION`].
 pub const VERSION_STRING: &str = "CentaurOS 0.1.0 (Chiron) x86_64";
@@ -341,6 +381,11 @@ pub enum Error {
     Ealready = 114,
     /// Operation cancelled.
     Ecanceled = 125,
+    /// A capability, scope, or policy rule denied the operation.
+    ///
+    /// This is distinct from [`Error::Einval`]: the request was well-formed,
+    /// but the caller did not hold the authority it asked to exercise.
+    Ecapdenied = 1000,
 }
 
 impl Error {
@@ -393,6 +438,7 @@ impl Error {
             62 => Some(Self::Etime),
             114 => Some(Self::Ealready),
             125 => Some(Self::Ecanceled),
+            1000 => Some(Self::Ecapdenied),
             _ => None,
         }
     }
@@ -789,6 +835,11 @@ pub const INFO_LOG_RING: u64 = 8;
 /// the serial port and bit 1 is the framebuffer. Only PID 1 may call it; an
 /// empty mask returns `EINVAL` and another process returns `EPERM`.
 pub const INFO_CONSOLE_SET: u64 = 9;
+/// `Info` query: ABI version, written as one little-endian `u32`.
+///
+/// Userland checks this before calling any other syscall so a kernel/userland
+/// mismatch exits with a clear message instead of misinterpreting a number.
+pub const INFO_ABI_VERSION: u64 = 10;
 /// `Info` test hook: register a user address whose `#PF` exits only the
 /// faulting thread. Compiled only into `qtest-r4` kernels; every other kernel
 /// returns `EINVAL`.
@@ -954,11 +1005,48 @@ impl core::fmt::Debug for TraceName {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_ret, Error, Syscall, ABI_VERSION};
+    use super::{decode_ret, Error, Syscall, ABI_TAG_LEN, ABI_VERSION, CENTAUR_ABI_TAG};
 
     #[test]
     fn abi_version_is_nonzero() {
         assert_ne!(ABI_VERSION, 0);
+    }
+
+    #[test]
+    fn abi_version_fits_the_tag() {
+        const { assert!(ABI_VERSION <= 999) };
+    }
+
+    #[test]
+    fn abi_tag_encodes_the_version() {
+        assert_eq!(ABI_TAG_LEN, 16);
+        assert_eq!(&CENTAUR_ABI_TAG[..13], b"centaur-abi-v");
+        let mut digits = [0u8; 3];
+        let mut value = ABI_VERSION;
+        let mut count = 0;
+        if value == 0 {
+            digits[0] = b'0';
+            count = 1;
+        }
+        while value > 0 && count < 3 {
+            digits[2 - count] = b'0' + (value % 10) as u8;
+            value /= 10;
+            count += 1;
+        }
+        for index in 0..count {
+            assert_eq!(
+                CENTAUR_ABI_TAG[13 + index],
+                digits[3 - count + index],
+                "ABI tag digit {index} does not match ABI_VERSION"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_denial_has_its_own_errno() {
+        assert_eq!(Error::Ecapdenied.errno(), 1000);
+        assert_ne!(Error::Ecapdenied, Error::Einval);
+        assert_eq!(Error::from_errno(1000), Some(Error::Ecapdenied));
     }
 
     #[test]

@@ -28,6 +28,8 @@ SECTIONS
 
     .rodata : ALIGN(4096) {
         *(.rodata .rodata.*)
+        /* ABI build tag checked by `cargo xtask abi-check`. */
+        KEEP(*(.centaur_abi))
     } :rodata
 
     .data : ALIGN(4096) {

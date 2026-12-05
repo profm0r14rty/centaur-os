@@ -655,13 +655,15 @@ pub fn nop() -> i64 {
 
 /// Create a thread in the current process at `entry`.
 ///
-/// `affinity_mask == 0` allows any online CPU.
-pub fn thread_create(entry: extern "C" fn(), affinity_mask: u64) -> i64 {
-    // SAFETY: `entry` is a function in this process's address space.
+/// `affinity_mask == 0` allows any online CPU. When `entry` returns, execution
+/// continues at `return_to`, which must eventually call `thread_exit`.
+pub fn thread_create(entry: extern "C" fn(), affinity_mask: u64, return_to: u64) -> i64 {
+    // SAFETY: `entry` and `return_to` are functions in this process's address
+    // space, and the kernel validates the stack it builds for them.
     unsafe {
         syscall(
             Syscall::ThreadCreate.number(),
-            [entry as *const () as u64, affinity_mask, 0, 0, 0, 0],
+            [entry as *const () as u64, affinity_mask, return_to, 0, 0, 0],
         ) as i64
     }
 }
@@ -812,6 +814,21 @@ pub fn memory_info() -> Option<MemoryInfo> {
 /// Read the kernel version string into a caller buffer.
 pub fn version(buffer: &mut [u8]) -> i64 {
     info(centaur_abi::INFO_VERSION, 0, buffer)
+}
+
+/// Read the kernel's ABI version.
+///
+/// Returns the version, or a negative errno when the kernel does not implement
+/// the query (an old kernel) or the buffer contract is broken.
+pub fn abi_version() -> i64 {
+    let mut bytes = [0u8; 4];
+    // SAFETY: `bytes` is a four-byte buffer and the kernel writes at most four
+    // bytes for this info kind.
+    let result = info(centaur_abi::INFO_ABI_VERSION, 0, &mut bytes);
+    if result < 0 {
+        return result;
+    }
+    i64::from(u32::from_le_bytes(bytes))
 }
 
 /// Fill `buffer` with the kernel's hardware report.

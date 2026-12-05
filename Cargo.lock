@@ -1033,6 +1033,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "centaur-abi",
  "centaur-fs",
  "centaur-gfx",
  "centaur-vfs",

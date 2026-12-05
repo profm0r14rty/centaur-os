@@ -185,7 +185,7 @@ fn random_iss() -> tcp::seq::Seq {
 /// Create an unbound TCP socket scoped by `net`.
 pub fn create(net: Arc<NetCap>) -> Option<Arc<SocketEntry>> {
     let port = allocate_port()?;
-    let socket = Socket::new_passive(
+    let socket = Socket::new_unbound(
         SocketEntry::config(),
         Endpoint::new(local_ip(), port),
         random_iss(),
@@ -296,7 +296,7 @@ pub fn handle_tcp(packet: &centaur_net::ipv4::Packet<'_>) {
 /// the handshake is still in flight. The first call starts the handshake.
 pub fn try_connect(entry: &Arc<SocketEntry>, remote: Endpoint) -> Result<bool, Error> {
     if !entry.scope.allows_connect(remote.address, remote.port) {
-        return Err(Error::Eperm);
+        return Err(Error::Ecapdenied);
     }
     start_service();
     let mut core = entry.core.lock();
@@ -340,7 +340,7 @@ pub fn connect(entry: &Arc<SocketEntry>, remote: Endpoint) -> Result<(), Error> 
 pub fn bind(entry: &Arc<SocketEntry>, port: u16) -> Result<u16, Error> {
     let port = if port == 0 { entry.port() } else { port };
     if !entry.scope.allows_listen(port) {
-        return Err(Error::Eperm);
+        return Err(Error::Ecapdenied);
     }
     let table = snapshot();
     if table
@@ -552,7 +552,7 @@ pub fn resolve_socket(
     // the table.
     let (object, rights) = unsafe { crate::process::resolve_handle_locked(process, handle) }?;
     if !rights.contains(Rights::from_bits_retain(right as u32)) {
-        return Err(Error::Eperm);
+        return Err(Error::Ecapdenied);
     }
     match object {
         KernelObject::Socket(entry) => Ok(entry),
@@ -570,7 +570,7 @@ pub fn resolve_net(process: *mut Process, raw: u64, right: u64) -> Result<Arc<Ne
     // the table.
     let (object, rights) = unsafe { crate::process::resolve_handle_locked(process, handle) }?;
     if !rights.contains(Rights::from_bits_retain(right as u32)) {
-        return Err(Error::Eperm);
+        return Err(Error::Ecapdenied);
     }
     match object {
         KernelObject::Net(net) => Ok(net),

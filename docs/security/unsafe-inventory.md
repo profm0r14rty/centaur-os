@@ -280,6 +280,7 @@ they are listed separately and included in the total.
 | `tools::bin::stat` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::sysfuzz` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::tail` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tools::bin::threadret` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::tr` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::trace` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tools::bin::tree` | 0 | 0 | 0 | 0 | 0 | 0 |
