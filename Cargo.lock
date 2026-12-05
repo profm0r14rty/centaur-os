@@ -113,6 +113,13 @@ name = "centaur-block"
 version = "0.1.0"
 
 [[package]]
+name = "centaur-bootcfg"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "centaur-cap"
 version = "0.1.0"
 dependencies = [
@@ -165,6 +172,7 @@ name = "centaur-init"
 version = "0.1.0"
 dependencies = [
  "centaur-abi",
+ "centaur-bootcfg",
  "centaur-manifest",
  "centaurlib",
 ]

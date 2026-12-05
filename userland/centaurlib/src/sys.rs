@@ -770,6 +770,13 @@ pub fn splash_done() -> i64 {
     info(centaur_abi::INFO_SPLASH_DONE, 0, &mut empty)
 }
 
+/// Select the kernel console sinks. Only PID 1 may call this.
+pub fn set_console(serial: bool, framebuffer: bool) -> i64 {
+    let mask = u64::from(serial) | (u64::from(framebuffer) << 1);
+    let mut empty = [0u8; 0];
+    info(centaur_abi::INFO_CONSOLE_SET, mask, &mut empty)
+}
+
 /// Read nanoseconds since boot.
 pub fn uptime_ns() -> i64 {
     let mut bytes = [0u8; 8];

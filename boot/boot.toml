@@ -1,0 +1,20 @@
+# CentaurOS product boot configuration. PID 1 reads this from /etc/boot.toml.
+
+[console]
+# Keep both sinks: the framebuffer console and COM1.
+serial = true
+framebuffer = true
+
+[shell]
+# Phase 18 replaces autologin with a real login prompt.
+autologin = true
+restart = true
+path = "/bin/shell"
+
+# Services start before the interactive shell. Uncomment a block to enable it.
+#
+# [[service]]
+# name = "chttpd"
+# path = "/bin/chttpd"
+# args = ["net"]
+# net = true

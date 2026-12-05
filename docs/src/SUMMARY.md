@@ -5,6 +5,7 @@
 [Architecture overview](./architecture.md)
 [Boot walkthrough](./boot-flow.md)
 - [Boot options](./boot-options.md)
+- [Boot configuration](./boot-config.md)
 
 # Core subsystems
 

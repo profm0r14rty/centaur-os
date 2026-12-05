@@ -364,6 +364,7 @@ fn kernel_in(
     command
         .args(&args)
         .env("RUSTFLAGS", rustflags)
+        .env("CENTAUR_BUILD_ID", build_id())
         .current_dir(root());
     if let Some(dir) = target_dir {
         command.env("CARGO_TARGET_DIR", dir);
@@ -402,7 +403,10 @@ fn userland_package_in(
     }
     args.extend(extra.iter().map(|s| s.to_string()));
     let mut command = Command::new("cargo");
-    command.args(&args).current_dir(root());
+    command
+        .args(&args)
+        .env("CENTAUR_BUILD_ID", build_id())
+        .current_dir(root());
     if let Some(dir) = target_dir {
         command.env("CARGO_TARGET_DIR", dir);
     }
@@ -1852,6 +1856,11 @@ expect 20\n";
     }
     files.push(dir("etc"));
     files.push(file("etc/hello.txt", hello, false));
+    if !test {
+        let boot_config = fs::read(root.join("boot/boot.toml"))
+            .map_err(|e| format!("read boot/boot.toml: {e}"))?;
+        files.push(file("etc/boot.toml", &boot_config, false));
+    }
     if test {
         files.push(dir("etc/manifests"));
         files.push(file("etc/services", services.as_bytes(), false));
@@ -2065,6 +2074,33 @@ fn parse_iso_output(args: &[String]) -> Result<Option<PathBuf>, String> {
         index += 1;
     }
     Ok(None)
+}
+
+/// Build identifier injected into the kernel and userland: short git hash and
+/// commit date. Both parts come from git so a rebuild at the same commit is
+/// reproducible; a source tarball falls back to `unknown unknown`.
+fn build_id() -> String {
+    let short = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(root())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| String::from("unknown"));
+    let date = Command::new("git")
+        .args(["show", "-s", "--format=%cs", "HEAD"])
+        .current_dir(root())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| String::from("unknown"));
+    format!("{short} {date}")
 }
 
 /// The timestamp used for reproducible ISO metadata.

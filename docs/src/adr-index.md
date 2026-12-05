@@ -52,6 +52,7 @@ they change; a later ADR supersedes an earlier one.
 | 0044 | [Kernel-owned boot options and a photo-readable framebuffer log](./../adr/0044-boot-options-and-photo-log.md) | accepted |
 | 0045 | [Boot splash rendered by a host-testable graphics crate](./../adr/0045-boot-splash.md) | accepted |
 | 0046 | [Product and test images are separate compile-time profiles](./../adr/0046-product-test-image-split.md) | accepted |
+| 0047 | [Product PID 1 is boot-config driven, with a PID-1 power broker](./../adr/0047-product-init-and-boot-config.md) | accepted |
 
 ## Adding an ADR
 

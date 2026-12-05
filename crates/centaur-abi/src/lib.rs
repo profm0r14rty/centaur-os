@@ -17,7 +17,7 @@
 #![no_std]
 
 /// The ABI version, bumped whenever the kernel/user boundary changes.
-pub const ABI_VERSION: u32 = 15;
+pub const ABI_VERSION: u32 = 16;
 
 /// Human-readable kernel and ABI version returned by [`INFO_VERSION`].
 pub const VERSION_STRING: &str = "CentaurOS 0.1.0 (Chiron) x86_64";
@@ -785,6 +785,10 @@ pub const INFO_SPLASH_DONE: u64 = 7;
 /// The ring holds the most recent records even while the splash owns the
 /// framebuffer. A buffer shorter than the ring returns `ERANGE`.
 pub const INFO_LOG_RING: u64 = 8;
+/// `Info` query: select console sinks. The argument is a bit mask: bit 0 is
+/// the serial port and bit 1 is the framebuffer. Only PID 1 may call it; an
+/// empty mask returns `EINVAL` and another process returns `EPERM`.
+pub const INFO_CONSOLE_SET: u64 = 9;
 /// `Info` test hook: register a user address whose `#PF` exits only the
 /// faulting thread. Compiled only into `qtest-r4` kernels; every other kernel
 /// returns `EINVAL`.

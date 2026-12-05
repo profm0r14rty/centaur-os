@@ -470,6 +470,18 @@ fn info(kind: u64, argument: u64, buffer: u64, length: u64) -> Result<u64, Error
             let written = crate::logring::copy_out(&mut text);
             write_value(buffer, length, &text[..written])
         }
+        centaur_abi::INFO_CONSOLE_SET => {
+            if process::getpid() != 1 {
+                return Err(Error::Eperm);
+            }
+            if argument == 0 || argument & !0b11 != 0 {
+                return Err(Error::Einval);
+            }
+            if !crate::console::set_sinks(argument & 1 != 0, argument & 2 != 0) {
+                return Err(Error::Eio);
+            }
+            Ok(0)
+        }
         #[cfg(feature = "qtest-r4")]
         centaur_abi::INFO_TLB_PROBE => {
             crate::r4test::set_probe(argument);

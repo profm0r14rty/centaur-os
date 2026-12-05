@@ -62,7 +62,9 @@ list; that is what makes `;`, `&&`, and `||` useful.
 | `bg` | `bg [%ID]` | restart a finished job in the background |
 | `kill` | `kill %ID` | terminate a job through its process capabilities |
 | `history` | `history` | command history |
-| `help` | `help` | this table, as a value |
+| `help` | `help [NAME]` | builtins and host tools, or one command |
+| `shutdown` | `shutdown` | power the machine off through PID 1 |
+| `reboot` | `reboot` | reset the machine through PID 1 |
 | `exit` | `exit [STATUS]` | leave the shell |
 
 Examples:

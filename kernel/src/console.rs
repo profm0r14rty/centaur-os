@@ -135,6 +135,14 @@ pub fn init(console: Console) {
     *CONSOLE.lock() = Some(console);
 }
 
+/// Select the console sinks at runtime.
+///
+/// The product PID 1 uses this after reading `/etc/boot.toml`. Returns `false`
+/// when no console has been installed yet.
+pub fn set_sinks(serial: bool, framebuffer: bool) -> bool {
+    with(|console| console.set_sinks(serial, framebuffer)).is_some()
+}
+
 /// Run `f` with exclusive access to the console, if it has been installed.
 ///
 /// Returns `None` when no console exists yet.

@@ -25,6 +25,7 @@ they are listed separately and included in the total.
 | `centaur-async` | 12 | 12 | 2 | 2 | 4 | 18 |
 | `centaur-async::timer` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-block` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `centaur-bootcfg` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-cap` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-cpu` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `centaur-cpu::cpuid` | 0 | 0 | 0 | 0 | 0 | 0 |

@@ -27,8 +27,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   qtest/self-test symbols, `isa_debug_exit`, `BOOTSTEP`, and `BENCH:`, and fails
   if the feature graph enables `selftest`, `qtest-*`, `checkpoints`, or
   `lockdep`.
-- ADR-0046 records the compile-time profile boundary. The product PID 1 boot
-  configuration and shell are the next micro-goal.
+- ADR-0046 records the compile-time profile boundary.
+
+### Product init, boot configuration, and welcome banner (Phase P0.2)
+
+- New `centaur-bootcfg` host-tested `no_std` crate parses `/etc/boot.toml`:
+  `[console]`, `[shell]`, and repeated `[[service]]` tables. A missing or
+  malformed file falls back to defaults with a diagnostic.
+- Product PID 1 applies the console targets through the new
+  `INFO_CONSOLE_SET` query (ABI 16, PID 1 only), starts `/bin/logd`, starts
+  configured services, then runs the shell. The shell is restarted when it
+  exits.
+- The shell welcome banner prints the kernel version, the xtask-injected
+  `git-short-hash date` build id, and `type help for a list of commands` after
+  the splash hands off.
+- `help` now lists builtins and `/bin` utilities, and `help NAME` explains one
+  command. The prompt is the contiguous `centaur> ` string.
+- `shutdown` and `reboot` are shell builtins. They signal PID-1 monitor threads
+  so the kernel's PID-1-only power syscalls remain enforced.
+- `/etc/boot.toml` ships in the product initramfs; the test image keeps its
+  existing `/etc/services` and `/etc/interactive` path.
+- New ADR-0047 documents the boot configuration and PID-1 power broker.
 
 ### Boot splash (Phase B2)
 

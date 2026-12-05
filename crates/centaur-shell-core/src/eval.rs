@@ -105,6 +105,21 @@ pub trait Host {
         Vec::new()
     }
 
+    /// Commands available outside the shell builtins, as `(name, summary)`.
+    fn tool_help(&mut self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Ask the host to power the machine off.
+    fn power_off(&mut self) -> Result<(), String> {
+        Err(String::from("shutdown is not available here"))
+    }
+
+    /// Ask the host to reset the machine.
+    fn reboot(&mut self) -> Result<(), String> {
+        Err(String::from("reboot is not available here"))
+    }
+
     /// Report a command diagnostic without aborting the command list.
     fn report(&mut self, message: &str) {
         let _ = message;
@@ -692,7 +707,34 @@ impl Shell {
                 let value = self.execute_script(&text, host)?;
                 Ok((value, self.last_status))
             }
-            "help" => Ok((Some(Value::Table(help_table())), 0)),
+            "shutdown" => {
+                host.power_off()?;
+                Ok((None, 0))
+            }
+            "reboot" => {
+                host.reboot()?;
+                Ok((None, 0))
+            }
+            "help" => {
+                let mut table = help_table();
+                for (name, summary) in host.tool_help() {
+                    table
+                        .rows
+                        .push(alloc::vec![Value::Str(name), Value::Str(summary),]);
+                }
+                if let Some(name) = argv.get(1) {
+                    if let Some(row) = table.rows.iter().find(|row| {
+                        matches!(row.first(), Some(Value::Str(candidate)) if candidate == name)
+                    }) {
+                        return Ok((
+                            Some(Value::Str(format!("{}: {}", name, row[1].display()))),
+                            0,
+                        ));
+                    }
+                    return Err(format!("help: unknown command `{name}`"));
+                }
+                Ok((Some(Value::Table(table)), 0))
+            }
             "history" => Ok((
                 Some(Value::List(
                     self.history
@@ -941,6 +983,8 @@ pub fn is_builtin(name: &str) -> bool {
             | "fg"
             | "bg"
             | "kill"
+            | "shutdown"
+            | "reboot"
             | "exit"
     )
 }
@@ -1110,6 +1154,8 @@ fn help_table() -> Table {
         ("fg", "wait for a background job"),
         ("bg", "restart a finished job in the background"),
         ("kill", "terminate a background job"),
+        ("shutdown", "power the machine off"),
+        ("reboot", "reset the machine"),
         ("exit", "leave the shell"),
     ];
     Table::new(
@@ -1296,6 +1342,10 @@ mod tests {
             vec![(String::from("HOME"), String::from("/"))]
         }
 
+        fn tool_help(&mut self) -> Vec<(String, String)> {
+            vec![(String::from("demo"), String::from("demo utility"))]
+        }
+
         fn report(&mut self, message: &str) {
             self.messages.push(String::from(message));
         }
@@ -1306,6 +1356,24 @@ mod tests {
             Value::Table(table) => table.rows.iter().map(|row| row[0].display()).collect(),
             other => panic!("expected a table, got {}", other.type_name()),
         }
+    }
+
+    #[test]
+    fn help_lists_builtins_and_host_tools() {
+        let mut shell = Shell::new();
+        let mut host = MockHost::with_files();
+        let value = shell
+            .execute("help", &mut host)
+            .expect("execute")
+            .expect("value");
+        let names = table_names(&value);
+        assert!(names.contains(&String::from("cd")));
+        assert!(names.contains(&String::from("demo")));
+        let summary = shell
+            .execute("help demo", &mut host)
+            .expect("execute")
+            .expect("value");
+        assert_eq!(summary, Value::Str(String::from("demo: demo utility")));
     }
 
     #[test]

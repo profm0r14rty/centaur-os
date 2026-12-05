@@ -29,14 +29,22 @@ qemu-system-x86_64 \
   -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.fd
 ```
 
-The serial console shows the kernel banner and, on a test image, the qtest
-markers. Product images contain no test markers or `isa-debug-exit` writes.
+The serial console shows the kernel banner and then PID 1's welcome banner:
 
-> `cargo xtask iso` builds the **product** image. The product PID 1 boot
-> configuration and interactive shell are the next micro-goal; until then the
-> product image prints a short notice. Use `cargo xtask iso --test` to build the
-> development image with the self-test driver. `cargo xtask qtest` always builds
-> test images.
+```text
+CentaurOS 0.1.0 (Chiron) x86_64
+build <git-short-hash> <date>
+type help for a list of commands
+centaur>
+```
+
+Product images contain no test markers or `isa-debug-exit` writes. PID 1 reads
+`/etc/boot.toml`, starts the log service and configured services, and restarts
+the shell if it exits. `shutdown` and `reboot` work from the shell.
+
+> `cargo xtask iso` builds the **product** image. Use `cargo xtask iso --test`
+> for the development image with the kernel and PID-1 self-test driver.
+> `cargo xtask qtest` always builds test images.
 
 ## Build from source
 

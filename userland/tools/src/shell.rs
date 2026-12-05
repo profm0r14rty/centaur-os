@@ -30,7 +30,7 @@ use crate::util;
 const MAX_CAPTURE: usize = 4 * 1024 * 1024;
 
 /// The interactive prompt, coloured with the console's ANSI SGR support.
-const PROMPT: &str = "\x1b[1;36mcentaur\x1b[0m> ";
+const PROMPT: &str = "\x1b[1;36mcentaur> \x1b[0m";
 
 /// One host-owned background job.
 struct JobEntry {
@@ -411,6 +411,43 @@ impl Host for RealHost {
         centaurlib::args::env_all()
     }
 
+    fn tool_help(&mut self) -> Vec<(String, String)> {
+        crate::help::TOOLS
+            .iter()
+            .map(|tool| (String::from(tool.name), String::from(tool.summary)))
+            .collect()
+    }
+
+    fn power_off(&mut self) -> Result<(), String> {
+        if let Some(signal) = centaurlib::args::env_u64("CENTAUR_SHUTDOWN_SIGNAL") {
+            if sys::signal_set(signal) < 0 {
+                return Err(String::from("shutdown: cannot signal PID 1"));
+            }
+            return Ok(());
+        }
+        let _ = sys::sync();
+        if sys::shutdown() < 0 {
+            Err(String::from("shutdown: permission denied"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn reboot(&mut self) -> Result<(), String> {
+        if let Some(signal) = centaurlib::args::env_u64("CENTAUR_REBOOT_SIGNAL") {
+            if sys::signal_set(signal) < 0 {
+                return Err(String::from("reboot: cannot signal PID 1"));
+            }
+            return Ok(());
+        }
+        let _ = sys::sync();
+        if sys::reboot() < 0 {
+            Err(String::from("reboot: permission denied"))
+        } else {
+            Ok(())
+        }
+    }
+
     fn report(&mut self, message: &str) {
         let line = alloc::format!("{message}\n");
         centaurlib::io::write_stderr_bytes(line.as_bytes());
@@ -657,6 +694,26 @@ fn run_script(path: &str) -> ! {
     }
 }
 
+/// Print the product welcome banner. The version comes from the kernel so the
+/// banner cannot drift from the running image.
+fn welcome() {
+    let mut buffer = [0u8; 128];
+    let count = sys::version(&mut buffer);
+    let version = if count > 0 {
+        core::str::from_utf8(&buffer[..count as usize]).unwrap_or(centaur_abi::VERSION_STRING)
+    } else {
+        centaur_abi::VERSION_STRING
+    };
+    util::out(version);
+    util::out("\n");
+    if let Some(build) = centaurlib::args::env("CENTAUR_BUILD_ID") {
+        util::out("build ");
+        util::out(build);
+        util::out("\n");
+    }
+    util::out("type help for a list of commands\n");
+}
+
 /// Read keys from the input capability and execute lines.
 fn interactive() -> ! {
     let Some(input) = centaurlib::args::env_u64("CENTAUR_INPUT") else {
@@ -674,8 +731,12 @@ fn interactive() -> ! {
     };
     crate::qtest!("QTEST: shell ready pid={}", sys::getpid());
     // PID 1 has reached an interactive shell. The kernel can retire the boot
-    // splash now; if no splash ran this is a no-op.
+    // splash now; if no splash ran this is a no-op. The welcome banner is drawn
+    // after handoff so it is visible on the framebuffer as well as serial.
     let _ = sys::splash_done();
+    if centaurlib::args::env("CENTAUR_BANNER") == Some("1") {
+        welcome();
+    }
     util::out(&editor.render(PROMPT));
     let mut finished = false;
     while !finished {

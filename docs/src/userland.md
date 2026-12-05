@@ -5,18 +5,24 @@ and what capabilities mean from the outside.
 
 ## What starts
 
-PID 1 is `/bin/init`. On a normal image it:
+PID 1 is `/bin/init`. On a product image it:
 
-1. runs the boot self-tests (IPC, rings, the async demo, the heap check);
-2. applies `/etc/policy.toml` to the manifests in `/etc/manifests/`;
-3. starts the log service (`/bin/logd`);
-4. runs `/etc/utiltest.script` through the shell;
-5. starts every service listed in `/etc/services`.
+1. reads `/etc/boot.toml` and applies its console targets;
+2. starts the log service (`/bin/logd`);
+3. starts every configured `[[service]]`;
+4. draws the welcome banner and runs the interactive shell, restarting it when
+   it exits.
 
-A service that exits non-zero is restarted with exponential backoff (50 ms,
-100 ms, 200 ms) and then given up on. On the orderly power-off path init calls
-`sync` and then `shutdown`; the `shutdown` utility does the same. The kernel
-flushes CentaurFS and powers the machine off through ACPI.
+The test image uses a separate compile-time PID 1 that runs the boot self-tests,
+the policy/manifest suite, `/etc/utiltest.script`, and the service tests. The
+two paths do not share a runtime switch. See
+[Boot configuration](./boot-config.md).
+
+On product images the shell is a child of PID 1. `shutdown` and `reboot` are
+shell builtins that signal a PID-1 monitor thread; the monitor calls `sync` and
+then the power syscall. The kernel flushes CentaurFS and powers the machine off
+through ACPI (or resets it). The test image can still use `/etc/poweroff` and
+the `/bin/shutdown` utility from PID 1 itself.
 
 ## The prompt
 
@@ -70,11 +76,13 @@ centaur> ls | where size > 1kb | select name | get name
 | `first`, `last` | First or last row/element. |
 | `length` | Count rows, elements, characters, or bytes. |
 | `echo ...` | Pass text through (or forward the input value). |
-| `help` | A table of builtins. |
+| `help [NAME]` | Table of builtins and `/bin` utilities, or help for one command. |
 | `history` | Previous command lines. |
 | `env [NAME[=VALUE]]` | Read the process environment or shell variables. |
 | `variables` | List shell variables. |
 | `jobs`, `fg` | Background jobs (`cmd &`) and running the most recent one. |
+| `shutdown` | Power the machine off through PID 1. |
+| `reboot` | Reset the machine through PID 1. |
 | `exit [STATUS]` | Leave the shell. |
 
 Tab completion covers command names and paths. The line editor supports

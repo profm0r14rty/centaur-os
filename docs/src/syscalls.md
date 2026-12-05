@@ -58,7 +58,8 @@ every buffer before use. ABI v9 changed this call from the v8
 
 `info(kind, argument, buffer, len)` writes one record: `INFO_UPTIME_NS` (u64),
 `INFO_WALLCLOCK` (`WallClock`), `INFO_MEMORY` (`MemoryInfo`), `INFO_PROCESS`
-(`ProcessInfo` + name), `INFO_VERSION` (text), or `INFO_PROCESS_COUNT` (the
+(`ProcessInfo` + name), `INFO_VERSION` (text), `INFO_CONSOLE_SET` (PID-1
+console sink mask), or `INFO_PROCESS_COUNT` (the
 return value). `mkdir` and `unlink` resolve the final component relative to the
 directory handle and require `WRITE`.
 
