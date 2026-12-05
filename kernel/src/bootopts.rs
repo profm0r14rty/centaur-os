@@ -79,22 +79,22 @@ pub fn init(cmdline: &str) {
         match (key, value) {
             ("console", Some(value)) => console = value,
             ("console", None) => {
-                crate::kprintln!("QTEST: option console-missing-value");
+                crate::kqtest!("QTEST: option console-missing-value");
             }
             ("quiet", None) => quiet = true,
             ("debug", None) => debug = true,
             ("fb-log", None) => photo = true,
             ("nomsi", None) => {
                 NOMSI.store(true, Ordering::Release);
-                crate::kprintln!("QTEST: option nomsi");
+                crate::kqtest!("QTEST: option nomsi");
             }
             ("noapic", None) => {
                 NOAPIC.store(true, Ordering::Release);
-                crate::kprintln!("QTEST: option noapic");
+                crate::kqtest!("QTEST: option noapic");
             }
             ("nox2apic", None) => {
                 NOX2APIC.store(true, Ordering::Release);
-                crate::kprintln!("QTEST: option nox2apic");
+                crate::kqtest!("QTEST: option nox2apic");
             }
             ("mitigations", Some(value)) => {
                 let policy = match value {
@@ -102,12 +102,12 @@ pub fn init(cmdline: &str) {
                     "on" => 2,
                     "auto" => 0,
                     _ => {
-                        crate::kprintln!("QTEST: option mitigations-unknown={value}");
+                        crate::kqtest!("QTEST: option mitigations-unknown={value}");
                         0
                     }
                 };
                 MITIGATIONS.store(policy, Ordering::Release);
-                crate::kprintln!("QTEST: option mitigations={value}");
+                crate::kqtest!("QTEST: option mitigations={value}");
             }
             ("splash", Some(value)) => {
                 let policy = match value {
@@ -115,15 +115,15 @@ pub fn init(cmdline: &str) {
                     "off" => 2,
                     "verbose" => 3,
                     _ => {
-                        crate::kprintln!("QTEST: option splash-unknown={value}");
+                        crate::kqtest!("QTEST: option splash-unknown={value}");
                         0
                     }
                 };
                 SPLASH.store(policy, Ordering::Release);
-                crate::kprintln!("QTEST: option splash={value}");
+                crate::kqtest!("QTEST: option splash={value}");
             }
             ("splash", None) => {
-                crate::kprintln!("QTEST: option splash-missing-value");
+                crate::kqtest!("QTEST: option splash-missing-value");
             }
             ("root" | "snapshot", _) => {}
             _ => {}
@@ -135,7 +135,8 @@ pub fn init(cmdline: &str) {
         "fb" | "framebuffer" => (false, true),
         "both" | "all" | "default" => (true, true),
         other => {
-            crate::kprintln!("QTEST: option console-unknown={other}");
+            let _ = other;
+            crate::kqtest!("QTEST: option console-unknown={other}");
             (true, true)
         }
     };
@@ -168,7 +169,7 @@ pub fn init(cmdline: &str) {
         }
     });
 
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: option console={} quiet={} debug={} fb_log={}",
         if serial && framebuffer {
             "both"
@@ -182,9 +183,9 @@ pub fn init(cmdline: &str) {
         photo
     );
     if quiet && !debug {
-        crate::kprintln!("QTEST: loglevel warn");
+        crate::kqtest!("QTEST: loglevel warn");
     } else if debug {
-        crate::kprintln!("QTEST: loglevel debug");
+        crate::kqtest!("QTEST: loglevel debug");
     }
 }
 

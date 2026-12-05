@@ -190,6 +190,7 @@ pub fn is_guard(address: u64) -> bool {
 
 /// Run the stack-guard self-test. Returns `true` when a fresh stack has a
 /// mapped body and an unmapped guard page.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let Some(stack) = alloc(IST_STACK_SIZE) else {
         return false;
@@ -200,7 +201,7 @@ pub fn self_test() -> bool {
     let recorded = is_guard(stack.guard + 1);
     let passed = body_mapped && guard_unmapped && recorded;
     if passed {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: stacks ok base={:#x} guard={:#x}",
             stack.base,
             stack.guard
@@ -217,11 +218,11 @@ pub fn self_test() -> bool {
 #[cfg(feature = "qtest-stack-overflow")]
 pub fn trigger_overflow() -> ! {
     let Some(stack) = alloc(IST_STACK_SIZE) else {
-        crate::kprintln!("QTEST: stack overflow setup failed");
+        crate::kqtest!("QTEST: stack overflow setup failed");
         cpu::isa_debug_exit(cpu::QTEST_STACK_OVERFLOW);
         cpu::halt_loop();
     };
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: stack overflow triggering base={:#x} guard={:#x}",
         stack.base,
         stack.guard
@@ -234,7 +235,7 @@ pub fn trigger_overflow() -> ! {
 #[cfg(feature = "qtest-stack-overflow")]
 extern "C" fn overflow_entry() -> ! {
     consume_stack(0);
-    crate::kprintln!("QTEST: stack overflow not reached");
+    crate::kqtest!("QTEST: stack overflow not reached");
     cpu::halt_loop();
 }
 

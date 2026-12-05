@@ -59,7 +59,7 @@ pub mod ifconfig {
             info.dns_entries,
             info.fragments_dropped
         );
-        println!(
+        crate::qtest!(
             "QTEST: ifconfig ok mac={} ip={} gateway={}",
             format_mac(info.mac),
             ip,
@@ -117,7 +117,7 @@ pub mod ping {
             address, count, received
         );
         if received > 0 {
-            println!("QTEST: ping ok sent={count} received={received} ip={address}");
+            crate::qtest!("QTEST: ping ok sent={count} received={received} ip={address}");
         } else {
             util::fail("all pings failed");
         }
@@ -200,7 +200,8 @@ pub mod fetch {
         if !body.ends_with(b"\n") {
             println!();
         }
-        println!(
+        let _ = status;
+        crate::qtest!(
             "QTEST: fetch ok status={} bytes={} host={} port={}",
             status,
             body.len(),
@@ -336,7 +337,7 @@ pub mod chttpd {
             Ok(listener) => listener,
             Err(error) => util::fail(&format!("bind {port}: {error}")),
         };
-        println!("QTEST: chttpd ready port={port}");
+        crate::qtest!("QTEST: chttpd ready port={port}");
         loop {
             let socket = match listener.accept() {
                 Ok(socket) => socket,

@@ -18,7 +18,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use centaur_lock::IrqSpinLock;
 use centaur_log::{info, warn};
-use centaur_mm::paging::{Entry, FrameAccess, MapError, PageTable, Permissions, Translation};
+#[cfg(feature = "selftest")]
+use centaur_mm::paging::Translation;
+use centaur_mm::paging::{Entry, FrameAccess, MapError, PageTable, Permissions};
 use centaur_mm::{PhysAddr, VirtAddr, PAGE_SIZE};
 
 use crate::cpu;
@@ -283,7 +285,8 @@ pub fn verify_switch() -> bool {
         );
         return false;
     }
-    crate::kprintln!("QTEST: cr3 switched old={:#x} new={:#x}", old, expected);
+    let _ = old;
+    crate::kqtest!("QTEST: cr3 switched old={:#x} new={:#x}", old, expected);
     true
 }
 
@@ -302,7 +305,7 @@ pub fn release_boot_tables() -> bool {
         frame::zero_frame(hhdm, PhysAddr::new(old));
     }
     cpu::flush_tlb();
-    crate::kprintln!("QTEST: limine tables unused");
+    crate::kqtest!("QTEST: limine tables unused");
     true
 }
 
@@ -453,6 +456,7 @@ fn unmap_pages_impl(base: VirtAddr, pages: usize, shootdown: bool) -> Result<(),
 }
 
 /// Change a 4 KiB kernel mapping's permissions.
+#[cfg(feature = "selftest")]
 pub fn protect(virtual_address: VirtAddr, permissions: Permissions) -> Result<(), MapError> {
     let result = {
         let mut guard = TABLES.lock();
@@ -468,6 +472,7 @@ pub fn protect(virtual_address: VirtAddr, permissions: Permissions) -> Result<()
 }
 
 /// Translate a kernel virtual address.
+#[cfg(feature = "selftest")]
 pub fn translate(virtual_address: VirtAddr) -> Option<Translation> {
     TABLES
         .lock()
@@ -795,9 +800,11 @@ pub fn is_ro_probe(address: u64) -> bool {
 }
 
 /// A scratch virtual slot for the page-API self-test.
+#[cfg(feature = "selftest")]
 const SCRATCH_BASE: u64 = 0xffff_a000_0000_0000;
 
 /// Exercise map, map_range, translate, protect, and unmap on live tables.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let mut passed = true;
     if let Some(frame) = frame::alloc_frame() {
@@ -841,7 +848,7 @@ pub fn self_test() -> bool {
     }
 
     if passed {
-        crate::kprintln!("QTEST: page api ok root={:#x}", root().get());
+        crate::kqtest!("QTEST: page api ok root={:#x}", root().get());
     }
     passed
 }

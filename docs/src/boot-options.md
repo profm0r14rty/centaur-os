@@ -41,7 +41,7 @@ line even in a qtest build. `splash=off` leaves the text console visible from
 the first frame. `splash=verbose` is the explicit "show me text" spelling and
 behaves like `off`; it is useful when a photograph or a serial console is the
 only way to see a failure. The default is `auto`: on when Limine reports a
-usable framebuffer, off in `qtest-checkpoints` builds so test markers are never
+usable framebuffer, off in `checkpoints` builds so test markers are never
 delayed by the splash.
 
 The framebuffer must be 32 bits per pixel, at least 640x480, and report

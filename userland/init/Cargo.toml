@@ -11,8 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 centaurlib = { path = "../centaurlib" }
-centaur-manifest = { path = "../../crates/centaur-manifest" }
+centaur-manifest = { path = "../../crates/centaur-manifest", optional = true }
 centaur-abi = { path = "../../crates/centaur-abi" }
+
+[features]
+default = []
+# Compile the legacy PID 1 self-test driver instead of the product boot path.
+selftest = ["dep:centaur-manifest"]
 
 [lints]
 workspace = true

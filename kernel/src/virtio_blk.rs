@@ -297,7 +297,7 @@ pub fn init_device(index: usize) -> bool {
         size,
         msi.as_str()
     );
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: virtio-blk ready sectors={} queue={} irq={}",
         capacity_sectors,
         size,
@@ -447,7 +447,7 @@ pub fn self_test() -> bool {
         warn!(target: "virtio-blk", "final flush failed");
         return false;
     }
-    crate::kprintln!("QTEST: virtio-blk ok sectors=1000");
+    crate::kqtest!("QTEST: virtio-blk ok sectors=1000");
     info!(
         target: "virtio-blk",
         "self-test passed: 1000 random sectors written, flushed, read back"

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - Phase R8
 
+### Product/test image split (Phase P0.1)
+
+- Product builds now enable no test feature. `selftest` compiles the kernel
+  self-tests, stress runs, and `QTEST:` markers; `qtest` implies `selftest` and
+  compiles `isa-debug-exit` writes and test fault helpers; `checkpoints`
+  enables the COM1 boot checkpoints. Every `qtest-*` case implies `qtest`.
+- `kernel/src/main.rs` gates every self-test call and marker behind
+  `selftest`; a product panic prints the banner and halts without touching the
+  QEMU debug-exit port.
+- PID 1 is split into a product path and the legacy `selftest` driver. The
+  product utility library also has a `selftest` feature, and test-only
+  utilities declare `required-features = ["selftest"]`.
+- `cargo xtask iso` builds the product image, `iso --test` builds the
+  development/test image, and `iso --features` implies `--test`. `qtest` always
+  builds a test image; `release` and `run` build product images.
+- New `cargo xtask product-check`, also part of `check`: it builds debug and
+  release product artifacts in isolated target directories, rejects `QTEST:`,
+  qtest/self-test symbols, `isa_debug_exit`, `BOOTSTEP`, and `BENCH:`, and fails
+  if the feature graph enables `selftest`, `qtest-*`, `checkpoints`, or
+  `lockdep`.
+- ADR-0046 records the compile-time profile boundary. The product PID 1 boot
+  configuration and shell are the next micro-goal.
+
 ### Boot splash (Phase B2)
 
 - New `centaur-gfx` `no_std` crate: mask-validated `PixelFormat`, rectangle,

@@ -39,7 +39,7 @@ pub fn init(fadt: Option<&Fadt>) -> bool {
         return false;
     };
     info!(target: "rtc", "CMOS wall clock: {}", clock);
-    crate::kprintln!("QTEST: rtc ok {}", clock);
+    crate::kqtest!("QTEST: rtc ok {}", clock);
     true
 }
 

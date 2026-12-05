@@ -38,9 +38,11 @@ const CALIBRATION_NS: u64 = 10_000_000;
 /// periodic LAPIC interrupts and making a 100 ms sample look like a slow
 /// timer. A 500 ms window averages over that jitter; the accepted ratio is
 /// unchanged.
+#[cfg(feature = "selftest")]
 pub const SELF_TEST_NS: u64 = 500_000_000;
 /// Minimum number of ticks expected in [`SELF_TEST_NS`] (50%, covering TCG
 /// jitter and a single host-scheduler preemption).
+#[cfg(feature = "selftest")]
 const SELF_TEST_MIN_TICKS: u64 = 250;
 
 /// HPET register offsets.
@@ -141,8 +143,8 @@ pub fn init(acpi: &AcpiInfo) -> bool {
             "lapic-periodic"
         },
     );
-    crate::kprintln!("QTEST: hpet {}", if hpet { "present" } else { "absent" });
-    crate::kprintln!(
+    crate::kqtest!("QTEST: hpet {}", if hpet { "present" } else { "absent" });
+    crate::kqtest!(
         "QTEST: tsc {}",
         if invariant {
             "invariant"
@@ -150,7 +152,7 @@ pub fn init(acpi: &AcpiInfo) -> bool {
             "not invariant"
         }
     );
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: timer {}",
         if TIMER_MODE.load(Ordering::Acquire) {
             "deadline"
@@ -264,6 +266,7 @@ pub fn now_ns() -> u64 {
 
 /// Result of the 100 ms timer gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(feature = "selftest")]
 pub struct SelfTest {
     /// Clock value at the start.
     pub start_ns: u64,
@@ -277,6 +280,7 @@ pub struct SelfTest {
     pub advanced: bool,
 }
 
+#[cfg(feature = "selftest")]
 impl SelfTest {
     /// Return `true` when every acceptance condition holds.
     pub fn passed(&self) -> bool {
@@ -286,6 +290,7 @@ impl SelfTest {
 
 /// Busy-wait for 100 ms while checking that ticks advance and time never moves
 /// backwards. Interrupts must be enabled before calling.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> SelfTest {
     let start_ns = now_ns();
     let start_ticks = ticks();

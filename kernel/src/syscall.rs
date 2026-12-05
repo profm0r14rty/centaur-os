@@ -129,7 +129,7 @@ fn program_syscall_msrs() -> bool {
 pub extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     crate::sched::consume_previous();
     if frame.rip == 0 {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: syscall rip0 tid={} num={}",
             crate::thread::current_id(),
             frame.rax
@@ -2428,6 +2428,7 @@ fn nanosleep(pointer: u64) -> Result<u64, Error> {
 }
 
 /// Drive the dispatcher with a synthetic frame and return the result.
+#[cfg(feature = "selftest")]
 fn dispatch(number: u64, rdi: u64, rsi: u64, rdx: u64, r10: u64, r8: u64, r9: u64) -> u64 {
     let mut frame = TrapFrame {
         rax: number,
@@ -2446,6 +2447,7 @@ fn dispatch(number: u64, rdi: u64, rsi: u64, rdx: u64, r10: u64, r8: u64, r9: u6
 /// Run the syscall self-tests: a bad number returns `ENOSYS` and a bad pointer
 /// returns `EFAULT`, both without panicking, while `yield` and `getpid` return
 /// success. Returns `true` when every result matches.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let mut passed = true;
 
@@ -2466,7 +2468,7 @@ pub fn self_test() -> bool {
     passed &= crate::percpu::kernel_stack() != 0;
 
     if passed {
-        crate::kprintln!("QTEST: syscall ok");
+        crate::kqtest!("QTEST: syscall ok");
     }
     passed
 }

@@ -141,10 +141,13 @@ fn deadline_for(timeout_ns: u64) -> Option<u64> {
 }
 
 /// Signal used by the self-test.
+#[cfg(feature = "selftest")]
 static TEST_SIGNAL: Signal = Signal::new();
 /// Set by the signal worker before it exits.
+#[cfg(feature = "selftest")]
 static SIGNAL_DONE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "selftest")]
 extern "C" fn signal_worker() -> ! {
     let result = TEST_SIGNAL.wait(centaur_abi::IPC_INFINITE);
     SIGNAL_DONE.store(result.is_ok(), Ordering::Release);
@@ -152,6 +155,7 @@ extern "C" fn signal_worker() -> ! {
 }
 
 /// Run the signal self-test. Returns `true` when every check passes.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let mut passed = true;
 
@@ -185,7 +189,7 @@ pub fn self_test() -> bool {
     // Leave the object clear for a later boot stage.
     TEST_SIGNAL.clear();
     if passed {
-        crate::kprintln!("QTEST: signal ok");
+        crate::kqtest!("QTEST: signal ok");
     }
     passed
 }

@@ -163,7 +163,7 @@ handler. The trap dispatcher also executes `CLAC` before any Rust handler.
 
 ## Self-tests
 
-The normal boot prints `QTEST:` markers for the frame allocator, page-table API,
+The test image prints `QTEST:` markers for the frame allocator, page-table API,
 guard pages, heap smoke test, 10 s mixed-size stress, address-space isolation,
 demand-zero faults, and the `EFAULT` path. Dedicated qtest cases write to a
 read-only page (`#PF` error `0x3`) and overflow a guarded kernel stack.

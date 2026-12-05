@@ -155,6 +155,7 @@ impl ChannelEnd {
     }
 
     /// Whether the peer side has no handles left.
+    #[cfg(feature = "selftest")]
     pub fn peer_closed(&self) -> bool {
         self.channel
             .endpoint(1 - self.side)
@@ -233,6 +234,7 @@ impl ChannelEnd {
     }
 
     /// Send an already-built set of handles.
+    #[cfg(feature = "selftest")]
     pub fn send_with_handles(
         &self,
         data: &[u8],
@@ -483,6 +485,7 @@ pub unsafe fn recv_into_process(
 /// objects with real handle tables, so they exercise the same move/attenuate
 /// code the syscall path uses. The close case blocks a real kernel thread in
 /// `recv` and drops the other endpoint.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     use crate::mm::address_space::AddressSpace;
     use crate::sync::WaitQueue;
@@ -651,22 +654,27 @@ pub fn self_test() -> bool {
     let _ = (alice_handle, bob_handle);
 
     if passed {
-        crate::kprintln!("QTEST: channel ok");
-        crate::kprintln!("QTEST: channel transfer ok");
-        crate::kprintln!("QTEST: channel close ok");
+        crate::kqtest!("QTEST: channel ok");
+        crate::kqtest!("QTEST: channel transfer ok");
+        crate::kqtest!("QTEST: channel close ok");
     }
     passed
 }
 
 /// Receiver endpoint for the close test.
+#[cfg(feature = "selftest")]
 static CLOSE_RX: IrqSpinLock<Option<Arc<ChannelEnd>>> = IrqSpinLock::new(None);
 /// Set once the close-test worker is about to block.
+#[cfg(feature = "selftest")]
 static CLOSE_READY: AtomicBool = AtomicBool::new(false);
 /// Set when the close-test worker returns.
+#[cfg(feature = "selftest")]
 static CLOSE_DONE: AtomicBool = AtomicBool::new(false);
 /// Whether the worker observed end-of-stream rather than an error.
+#[cfg(feature = "selftest")]
 static CLOSE_EOF: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "selftest")]
 extern "C" fn close_worker() -> ! {
     let endpoint = CLOSE_RX.lock().as_ref().map(Arc::clone);
     if let Some(endpoint) = endpoint {

@@ -45,6 +45,7 @@ pub fn enable_interrupts() {
 }
 
 /// Execute a breakpoint instruction.
+#[cfg(feature = "selftest")]
 #[inline]
 pub fn int3() {
     // SAFETY: `int3` raises vector 3 through the installed IDT. The kernel's
@@ -58,6 +59,7 @@ pub fn int3() {
 ///
 /// A software `int` is used by the trap self-test because it saves the
 /// instruction after the `int` rather than re-executing a faulting `div`.
+#[cfg(feature = "selftest")]
 #[inline]
 pub fn int0() {
     // SAFETY: `int 0` raises vector 0 through the installed IDT.
@@ -147,6 +149,7 @@ pub fn stack_top() -> u64 {
 /// QEMU maps the written byte `value` to process exit code `(value << 1) | 1`.
 /// When the device is not attached (normal interactive boots) the write is
 /// ignored by the platform.
+#[cfg(feature = "qtest")]
 pub fn isa_debug_exit(value: u8) {
     // SAFETY: port 0xf4 belongs to the `isa-debug-exit` device when QEMU is
     // started with it; otherwise the write has no effect.
@@ -161,45 +164,58 @@ pub fn isa_debug_exit(value: u8) {
 }
 
 /// QEMU exit value used by a passing boot smoke test (exit code 33).
+#[cfg(feature = "qtest")]
 #[cfg(not(any(feature = "qtest-panic", feature = "qtest-double-fault")))]
 pub const QTEST_BOOT_OK: u8 = 0x10;
 /// QEMU exit value used by a panic in test mode (exit code 35).
+#[cfg(feature = "qtest")]
 pub const QTEST_PANIC: u8 = 0x11;
 /// QEMU exit value used after the double-fault self-test (exit code 37).
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-double-fault")]
 pub const QTEST_DOUBLE_FAULT: u8 = 0x12;
 /// QEMU exit value after the read-only page test (exit code 39).
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-ro-page")]
 pub const QTEST_RO_PAGE: u8 = 0x13;
 /// QEMU exit value after the stack-overflow test (exit code 41).
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-stack-overflow")]
 pub const QTEST_STACK_OVERFLOW: u8 = 0x14;
 /// QEMU exit value after the lockdep inversion test (exit code 43).
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-lockdep")]
 pub const QTEST_LOCKDEP: u8 = 0x15;
 /// QEMU exit value after the injected-key test (exit code 45).
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-input")]
 pub const QTEST_INPUT: u8 = 0x16;
 /// QEMU exit value after the virtio-blk test (exit code 47).
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-virtio-blk")]
 pub const QTEST_VIRTIO_BLK: u8 = 0x17;
 /// QEMU exit value after the NVMe test (exit code 49).
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-nvme")]
 pub const QTEST_NVME: u8 = 0x18;
 
 /// Exit code: the virtio-net/ARP gate passed.
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-net-arp")]
 pub const QTEST_NET_ARP: u8 = 0x19;
 
 /// Exit code: the DHCP/ping/DNS gate passed.
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-net-stack")]
 pub const QTEST_NET_STACK: u8 = 0x1A;
 
 /// Exit code: the 10 MiB TCP loopback gate passed.
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-net-tcp")]
 pub const QTEST_NET_TCP: u8 = 0x1B;
 
 /// Exit code: the KASLR address-report gate passed.
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-kaslr")]
 pub const QTEST_KASLR: u8 = 0x1C;
 /// The benchmark build completed its privileged measurements.
@@ -210,25 +226,31 @@ pub const QTEST_BENCH: u8 = 0x1E;
 pub const QTEST_BOOTPROFILE: u8 = 0x1F;
 
 /// Exit code: the kernel-hardening negative gate passed.
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-negative")]
 pub const QTEST_NEGATIVE: u8 = 0x1D;
 
 /// Exit code: the PAT programming regression gate passed.
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-pat")]
 pub const QTEST_PAT: u8 = 0x20;
 
 /// Exit code after the AHCI/SATA self-test (QEMU exit 67).
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-ahci")]
 pub const QTEST_AHCI: u8 = 0x21;
 
 /// Exit code after the xHCI/USB HID input gate (QEMU exit 69).
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-usb-input")]
 pub const QTEST_USB_INPUT: u8 = 0x22;
 
 /// Exit code after the USB hub enumeration gate (QEMU exit 71).
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-usb-hub")]
 pub const QTEST_USB_HUB: u8 = 0x23;
 /// The splash screenshot case drew, held, and handed off (exit 73).
+#[cfg(feature = "qtest")]
 #[cfg(feature = "qtest-splash")]
 pub const QTEST_SPLASH: u8 = 0x24;
 

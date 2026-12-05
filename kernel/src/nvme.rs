@@ -566,7 +566,7 @@ pub fn init_device(index: usize) -> bool {
         IO_QUEUE_SIZE,
         msi.as_str(),
     );
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: nvme ready blocks={} block_size={} irq={}",
         sectors,
         block_size,
@@ -714,6 +714,6 @@ pub fn self_test() -> bool {
         warn!(target: "nvme", "self-test flush failed");
         return false;
     }
-    crate::kprintln!("QTEST: nvme ok sectors=64");
+    crate::kqtest!("QTEST: nvme ok sectors=64");
     true
 }

@@ -35,6 +35,64 @@ const KERNEL_BIN: &str = "chiron";
 /// Name of the userland `init` binary.
 const INIT_BIN: &str = "init";
 /// Every core utility built from `userland/tools`.
+/// Utilities and services shipped in a product image.
+const PRODUCT_BINS: &[&str] = &[
+    "ls",
+    "cat",
+    "echo",
+    "mkdir",
+    "rm",
+    "cp",
+    "mv",
+    "stat",
+    "ps",
+    "free",
+    "uptime",
+    "uname",
+    "hwinfo",
+    "date",
+    "clear",
+    "hexdump",
+    "snapshot",
+    "shutdown",
+    "reboot",
+    "ed",
+    "centaurfetch",
+    "logd",
+    "logcat",
+    "shell",
+    "cen",
+    "ping",
+    "ifconfig",
+    "fetch",
+    "ncat",
+    "chttpd",
+    "trace",
+    "crashlog",
+    "grep",
+    "sort",
+    "uniq",
+    "wc",
+    "head",
+    "tail",
+    "cut",
+    "tr",
+    "diff",
+    "find",
+    "tree",
+    "du",
+    "df",
+    "which",
+    "less",
+    "env",
+    "sleep",
+    "kill",
+    "watch",
+    "carc",
+    "ctop",
+];
+
+/// Every core utility built from `userland/tools` for test images.
 const USER_BINS: &[&str] = &[
     "ls",
     "cat",
@@ -268,6 +326,16 @@ fn cargo(args: &[&str]) -> Result<(), String> {
 
 /// Run a cargo subcommand against the kernel crate using the custom target.
 fn kernel(subcommand: &str, extra: &[&str], features: &[&str]) -> Result<(), String> {
+    kernel_in(None, subcommand, extra, features)
+}
+
+/// Kernel build with an optional isolated Cargo target directory.
+fn kernel_in(
+    target_dir: Option<&Path>,
+    subcommand: &str,
+    extra: &[&str],
+    features: &[&str],
+) -> Result<(), String> {
     let mut args = vec![
         subcommand.to_string(),
         "-p".to_string(),
@@ -292,10 +360,15 @@ fn kernel(subcommand: &str, extra: &[&str], features: &[&str]) -> Result<(), Str
         rustflags.push(' ');
     }
     rustflags.push_str("-Zstack-protector=strong");
-    let status = Command::new("cargo")
+    let mut command = Command::new("cargo");
+    command
         .args(&args)
         .env("RUSTFLAGS", rustflags)
-        .current_dir(root())
+        .current_dir(root());
+    if let Some(dir) = target_dir {
+        command.env("CARGO_TARGET_DIR", dir);
+    }
+    let status = command
         .status()
         .map_err(|e| format!("failed to run cargo: {e}"))?;
     if status.success() {
@@ -305,13 +378,14 @@ fn kernel(subcommand: &str, extra: &[&str], features: &[&str]) -> Result<(), Str
     }
 }
 
-/// Run a cargo subcommand against the `init` userland binary.
-fn userland(subcommand: &str, extra: &[&str]) -> Result<(), String> {
-    userland_package("centaur-init", subcommand, extra)
-}
-
-/// Run a cargo subcommand against one userland package.
-fn userland_package(package: &str, subcommand: &str, extra: &[&str]) -> Result<(), String> {
+/// Userland build with explicit features and an optional isolated target dir.
+fn userland_package_in(
+    target_dir: Option<&Path>,
+    package: &str,
+    subcommand: &str,
+    extra: &[&str],
+    features: &[&str],
+) -> Result<(), String> {
     let mut args = vec![
         subcommand.to_string(),
         "-p".to_string(),
@@ -322,8 +396,24 @@ fn userland_package(package: &str, subcommand: &str, extra: &[&str]) -> Result<(
         format!("-Zbuild-std={BUILD_STD}"),
         format!("-Zbuild-std-features={BUILD_STD_FEATURES}"),
     ];
+    if !features.is_empty() {
+        args.push("--features".to_string());
+        args.push(features.join(","));
+    }
     args.extend(extra.iter().map(|s| s.to_string()));
-    run_owned("cargo", &args)
+    let mut command = Command::new("cargo");
+    command.args(&args).current_dir(root());
+    if let Some(dir) = target_dir {
+        command.env("CARGO_TARGET_DIR", dir);
+    }
+    let status = command
+        .status()
+        .map_err(|e| format!("failed to run cargo: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("cargo exited with status {status}"))
+    }
 }
 
 /// Print a step banner so gate output is easy to skim.
@@ -346,6 +436,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("clippy") => clippy(),
         Some("test") => test(),
         Some("check") => check(),
+        Some("product-check") => product_check(),
         Some("ci-check") => ci_check(),
         Some("ci-qtest") => ci_qtest(),
         Some("ci-miri") => ci_miri(),
@@ -373,7 +464,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("release") => release(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <build|fmt|clippy|test|check|ci-check|ci-qtest|ci-miri|ci-supply-chain|ci-docs|ci-fuzz-smoke|ci-bench|ci-release-dry-run|iso|run|qtest|loom|disk|mkdisk|bench|crash-loop|symbolize|gen-syscall-docs|gen-utility-docs|docs|linkcheck|brand-check|release>"
+                "usage: cargo xtask <build|fmt|clippy|test|check|product-check|ci-check|ci-qtest|ci-miri|ci-supply-chain|ci-docs|ci-fuzz-smoke|ci-bench|ci-release-dry-run|iso|run|qtest|loom|disk|mkdisk|bench|crash-loop|symbolize|gen-syscall-docs|gen-utility-docs|docs|linkcheck|brand-check|release>"
             );
             Err("unknown or missing subcommand".to_string())
         }
@@ -472,6 +563,109 @@ fn check() -> Result<(), String> {
     brand_check()?;
     step("build (kernel)");
     kernel("build", &[], &[])?;
+    product_check()?;
+    Ok(())
+}
+
+/// `product-check` — prove a no-feature product build contains no test code.
+///
+/// Both debug and release artifacts are built into an isolated Cargo target
+/// directory so stale test binaries cannot hide a leak. The check rejects the
+/// `QTEST:` marker literal, qtest/self-test symbols, boot checkpoints, and any
+/// feature graph that enables `selftest`, `qtest-*`, `checkpoints`, or
+/// `lockdep`.
+fn product_check() -> Result<(), String> {
+    step("product-check: isolated product build");
+    let base = root().join("target/product-check");
+    if base.exists() {
+        fs::remove_dir_all(&base).map_err(|e| format!("remove product-check dir: {e}"))?;
+    }
+    fs::create_dir_all(&base).map_err(|e| format!("create product-check dir: {e}"))?;
+
+    for (label, extra) in [("debug", &[][..]), ("release", &["--release"][..])] {
+        println!("product-check: kernel ({label})");
+        kernel_in(Some(&base), "build", extra, &[])?;
+        println!("product-check: userland ({label})");
+        userland_package_in(Some(&base), "centaur-init", "build", extra, &[])?;
+        userland_package_in(Some(&base), "centaur-utils", "build", extra, &[])?;
+    }
+
+    let forbidden = [
+        "QTEST:",
+        "qtest",
+        "selftest",
+        "isa_debug_exit",
+        "BOOTSTEP",
+        "BENCH:",
+    ];
+    let mut artifacts = Vec::new();
+    for profile in ["debug", "release"] {
+        artifacts.push(
+            base.join(format!("x86_64-centaur-kernel/{profile}"))
+                .join(KERNEL_BIN),
+        );
+        artifacts.push(
+            base.join(format!("x86_64-centaur-user/{profile}"))
+                .join(INIT_BIN),
+        );
+        for binary in PRODUCT_BINS {
+            artifacts.push(
+                base.join(format!("x86_64-centaur-user/{profile}"))
+                    .join(binary),
+            );
+        }
+    }
+
+    let mut scanned = 0usize;
+    for path in &artifacts {
+        if !path.is_file() {
+            return Err(format!(
+                "product-check: missing product artifact {}",
+                path.display()
+            ));
+        }
+        let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        for token in forbidden {
+            if contains_bytes(&bytes, token.as_bytes()) {
+                return Err(format!(
+                    "product-check: {} contains forbidden test token `{token}`",
+                    path.display()
+                ));
+            }
+        }
+        scanned += 1;
+    }
+
+    step("product-check: feature graph");
+    for package in ["chiron", "centaur-init", "centaur-utils"] {
+        let output = Command::new("cargo")
+            .args(["tree", "-p", package, "-e", "features"])
+            .current_dir(root())
+            .output()
+            .map_err(|e| format!("cargo tree -p {package}: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "product-check: cargo tree failed for {package}:
+{}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let graph = String::from_utf8_lossy(&output.stdout);
+        for token in [
+            "feature \"selftest\"",
+            "feature \"qtest",
+            "feature \"checkpoints\"",
+            "feature \"lockdep\"",
+        ] {
+            if graph.contains(token) {
+                return Err(format!(
+                    "product-check: {package} feature graph enables `{token}`"
+                ));
+            }
+        }
+    }
+
+    println!("product-check: OK ({scanned} artifacts, no forbidden test tokens, no test features)");
     Ok(())
 }
 
@@ -1403,7 +1597,18 @@ fn loom() -> Result<(), String> {
 /// `iso [--features a,b] [--output PATH]` — build the kernel and assemble a
 /// hybrid BIOS+UEFI ISO.
 fn iso(args: &[String]) -> Result<(), String> {
-    let features = parse_features(args)?;
+    let mut test = args.iter().any(|arg| arg == "--test");
+    let requested = parse_features(args)?;
+    if !requested.is_empty() && !test {
+        println!("xtask: --features implies --test; building the test image");
+        test = true;
+    }
+    let mut features = Vec::new();
+    if test {
+        features.push("selftest");
+        features.push("checkpoints");
+    }
+    features.extend(requested.iter().copied());
     if let Some(output) = parse_iso_output(args)? {
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create output dir: {e}"))?;
@@ -1413,12 +1618,27 @@ fn iso(args: &[String]) -> Result<(), String> {
         }
     }
     let iso_path = current_iso();
-    step("build kernel (release)");
+    step(if test {
+        "build kernel (release, test)"
+    } else {
+        "build kernel (release, product)"
+    });
     kernel("build", &["--release"], &features)?;
 
-    step("build userland (release)");
-    userland_package("centaur-init", "build", &["--release"])?;
-    userland_package("centaur-utils", "build", &["--release"])?;
+    step(if test {
+        "build userland (release, test)"
+    } else {
+        "build userland (release, product)"
+    });
+    let user_features: &[&str] = if test { &["selftest"] } else { &[] };
+    userland_package_in(None, "centaur-init", "build", &["--release"], user_features)?;
+    userland_package_in(
+        None,
+        "centaur-utils",
+        "build",
+        &["--release"],
+        user_features,
+    )?;
 
     step("assemble ISO");
     let root = root();
@@ -1624,59 +1844,62 @@ expect 20\n";
     };
     files.push(dir("bin"));
     files.push(file("bin/init", &init_bytes, true));
-    for binary in USER_BINS {
+    let binaries = if test { USER_BINS } else { PRODUCT_BINS };
+    for binary in binaries {
         let path = root.join("target/x86_64-centaur-user/release").join(binary);
         let data = fs::read(&path).map_err(|e| format!("read {binary}: {e}"))?;
         files.push(file(&format!("bin/{binary}"), &data, true));
     }
     files.push(dir("etc"));
-    files.push(dir("etc/manifests"));
     files.push(file("etc/hello.txt", hello, false));
-    files.push(file("etc/services", services.as_bytes(), false));
-    files.push(file("etc/policy.toml", policy, false));
-    files.push(file("etc/manifests/denied.toml", denied, false));
-    files.push(file("etc/manifests/optional.toml", optional, false));
-    files.push(file("etc/manifests/hello.toml", allowed, false));
-    files.push(file("etc/manifests/chttpd.toml", service_manifest, false));
-    files.push(file("etc/utiltest.script", script, false));
-    files.push(file("big.log", &big_log, false));
-    files.push(file("wide.dat", &wide, false));
-    files.push(file("small.txt", small, false));
-    if INTERACTIVE_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/interactive", b"1\n", false));
-    }
-    if POWEROFF_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/poweroff", b"1\n", false));
-    }
-    if NETTEST_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/nettest", b"10.0.2.2:8090\n", false));
-    }
-    if SYSFUZZ_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/sysfuzz", b"300 0x5EED123456789ABC\n", false));
-    }
-    if TRACETEST_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/tracetest", b"1\n", false));
-    }
-    if BENCH_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/bench", b"1\n", false));
-    }
-    if R4FPU_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/r4fpu", b"1\n", false));
-    }
-    if R4FPU_AVX_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/r4fpu-avx", b"1\n", false));
-    }
-    if R4SMP_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/r4smp", b"1\n", false));
-    }
-    if R4KILL_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/r4kill", b"1\n", false));
-    }
-    if R5_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/r5", b"1\n", false));
-    }
-    if R6PIPE_ISO.load(Ordering::Relaxed) {
-        files.push(file("etc/r6pipe", b"1\n", false));
+    if test {
+        files.push(dir("etc/manifests"));
+        files.push(file("etc/services", services.as_bytes(), false));
+        files.push(file("etc/policy.toml", policy, false));
+        files.push(file("etc/manifests/denied.toml", denied, false));
+        files.push(file("etc/manifests/optional.toml", optional, false));
+        files.push(file("etc/manifests/hello.toml", allowed, false));
+        files.push(file("etc/manifests/chttpd.toml", service_manifest, false));
+        files.push(file("etc/utiltest.script", script, false));
+        files.push(file("big.log", &big_log, false));
+        files.push(file("wide.dat", &wide, false));
+        files.push(file("small.txt", small, false));
+        if INTERACTIVE_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/interactive", b"1\n", false));
+        }
+        if POWEROFF_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/poweroff", b"1\n", false));
+        }
+        if NETTEST_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/nettest", b"10.0.2.2:8090\n", false));
+        }
+        if SYSFUZZ_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/sysfuzz", b"300 0x5EED123456789ABC\n", false));
+        }
+        if TRACETEST_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/tracetest", b"1\n", false));
+        }
+        if BENCH_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/bench", b"1\n", false));
+        }
+        if R4FPU_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/r4fpu", b"1\n", false));
+        }
+        if R4FPU_AVX_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/r4fpu-avx", b"1\n", false));
+        }
+        if R4SMP_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/r4smp", b"1\n", false));
+        }
+        if R4KILL_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/r4kill", b"1\n", false));
+        }
+        if R5_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/r5", b"1\n", false));
+        }
+        if R6PIPE_ISO.load(Ordering::Relaxed) {
+            files.push(file("etc/r6pipe", b"1\n", false));
+        }
     }
 
     let entries: Vec<centaur_vfs::cpio::Entry<'_>> = files
@@ -3954,7 +4177,7 @@ fn net_http_case_inner() -> Result<(), String> {
     // `run_qtest_full`, so it does not get `qtest-checkpoints`. Keep the
     // splash off explicitly: qtest output must never depend on it.
     set_cmdline(Some("splash=off"));
-    let build = iso(&[]);
+    let build = iso_test(&[]);
     set_cmdline(None);
     build?;
 
@@ -4971,7 +5194,7 @@ fn splash_screenshot_case(panic: bool) -> Result<(), String> {
         &["qtest-splash"]
     };
     set_cmdline(Some("splash=on"));
-    let build = iso(&feature_args(features));
+    let build = iso_test(features);
     set_cmdline(None);
     build?;
 
@@ -5128,6 +5351,13 @@ fn feature_args(features: &[&str]) -> Vec<String> {
     }
 }
 
+/// Build the legacy test image (self-tests + checkpoints) for a qtest case.
+fn iso_test(features: &[&str]) -> Result<(), String> {
+    let mut args = vec!["--test".to_string()];
+    args.extend(feature_args(features));
+    iso(&args)
+}
+
 /// Build the ISO for one feature set, boot it headless, and check the serial
 /// markers and exit code.
 fn run_qtest_case(
@@ -5185,9 +5415,7 @@ fn run_qtest_full(
 ) -> Result<(), String> {
     let boot_existing = QTEST_ISO.lock().ok().and_then(|guard| guard.clone());
     if boot_existing.is_none() {
-        let mut all_features = features.to_vec();
-        all_features.push("qtest-checkpoints");
-        iso(&feature_args(&all_features))?;
+        iso_test(features)?;
     }
 
     let accel = QTEST_ACCEL
@@ -5377,8 +5605,14 @@ fn crash_loop(args: &[String]) -> Result<(), String> {
         index += 1;
     }
     step("build userland (release)");
-    userland("build", &["--release"])?;
-    userland_package("centaur-utils", "build", &["--release"])?;
+    userland_package_in(None, "centaur-init", "build", &["--release"], &["selftest"])?;
+    userland_package_in(
+        None,
+        "centaur-utils",
+        "build",
+        &["--release"],
+        &["selftest"],
+    )?;
     cargo(&["build", "-p", "centaur-tools", "--release"])?;
     let cfsck = root().join("target/release/cfsck");
     if !cfsck.exists() {
@@ -5396,7 +5630,7 @@ fn crash_loop(args: &[String]) -> Result<(), String> {
         "300".to_string(),
     ])?;
     step("build crash-loop ISO");
-    iso(&[])?;
+    iso_test(&[])?;
 
     let accel = default_accel();
     let mut passed = 0usize;
@@ -5583,8 +5817,14 @@ fn mkdisk(args: &[String]) -> Result<(), String> {
         index += 1;
     }
     step("build userland (release)");
-    userland("build", &["--release"])?;
-    userland_package("centaur-utils", "build", &["--release"])?;
+    userland_package_in(None, "centaur-init", "build", &["--release"], &["selftest"])?;
+    userland_package_in(
+        None,
+        "centaur-utils",
+        "build",
+        &["--release"],
+        &["selftest"],
+    )?;
     let init_elf = root()
         .join("target/x86_64-centaur-user/release")
         .join(INIT_BIN);
@@ -5972,7 +6212,7 @@ fn run_bench_vm(
     kvm: bool,
     cpu: Option<&str>,
 ) -> Result<(Duration, String), String> {
-    iso(&feature_args(features))?;
+    iso_test(features)?;
     let config = RunConfig {
         bios: false,
         headless: true,
@@ -6916,13 +7156,11 @@ fn release(args: &[String]) -> Result<(), String> {
     fs::write(&notes_path, body).map_err(|e| format!("write release notes: {e}"))?;
 
     if !skip_qtest {
-        step("qtest release ISO");
-        qtest(&[
-            "--case".to_string(),
-            "normal".to_string(),
-            "--iso".to_string(),
-            iso_path.to_string_lossy().into_owned(),
-        ])?;
+        // The old `qtest normal` path needs QTEST markers, which a product
+        // image deliberately does not contain. P0.3 adds `product-boot`; until
+        // then the release gate is the compile-time product check.
+        step("product-check (release boot test lands in P0.3)");
+        product_check()?;
     }
 
     println!("release {version}:");

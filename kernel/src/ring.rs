@@ -418,11 +418,13 @@ impl Ring {
     }
 
     /// Number of operations in flight.
+    #[cfg(feature = "selftest")]
     pub fn pending(&self) -> u32 {
         self.shared.pending()
     }
 
     /// Total completions produced so far, for diagnostics.
+    #[cfg(feature = "selftest")]
     pub fn completed(&self) -> u64 {
         self.shared.completed.load(Ordering::Acquire)
     }
@@ -1053,6 +1055,7 @@ impl Ring {
     // --- helpers used by the kernel self-test ------------------------------
 
     /// Write one SQE into the shared SQ (test only).
+    #[cfg(feature = "selftest")]
     pub fn test_write_sqe(&self, index: u32, sqe: &Sqe) -> Result<(), Error> {
         let destination = self.shared.sq_pointer(index)?;
         let bytes = sqe.encode();
@@ -1064,12 +1067,14 @@ impl Ring {
     }
 
     /// Publish an SQ tail (test only).
+    #[cfg(feature = "selftest")]
     pub fn test_set_sq_tail(&self, tail: u32) -> Result<(), Error> {
         self.shared.header()?.sq_tail.store(tail, Ordering::Release);
         Ok(())
     }
 
     /// Read one CQE (test only).
+    #[cfg(feature = "selftest")]
     pub fn test_read_cqe(&self, index: u32) -> Result<Cqe, Error> {
         let source = self.shared.cq_pointer(index)?;
         let mut bytes = [0u8; 16];
@@ -1081,17 +1086,20 @@ impl Ring {
     }
 
     /// Publish a CQ head (test only).
+    #[cfg(feature = "selftest")]
     pub fn test_set_cq_head(&self, head: u32) -> Result<(), Error> {
         self.shared.header()?.cq_head.store(head, Ordering::Release);
         Ok(())
     }
 
     /// The CQ overflow counter (test only).
+    #[cfg(feature = "selftest")]
     pub fn test_overflow(&self) -> Result<u64, Error> {
         Ok(self.shared.header()?.cq_overflow.load(Ordering::Acquire))
     }
 
     /// Submit `count` SQEs starting at absolute slot `tail` (test only).
+    #[cfg(feature = "selftest")]
     fn test_submit(
         self: &Arc<Self>,
         process: &Arc<Process>,
@@ -1362,7 +1370,9 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static TOTAL_PENDING: AtomicU32 = AtomicU32::new(0);
 /// Diagnostic counters for the pending-operation accounting.
 static RELEASES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "selftest")]
 static FINISH_DENIED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "selftest")]
 static FINISH_CAS_LOST: AtomicU64 = AtomicU64::new(0);
 static EXPIRE_BEGIN_LOST: AtomicU64 = AtomicU64::new(0);
 /// Live chains with an armed deadline.
@@ -2169,6 +2179,7 @@ impl Drop for Ring {
 }
 
 /// Build a synthetic process for the self-tests.
+#[cfg(feature = "selftest")]
 fn test_process() -> Option<Arc<Process>> {
     use centaur_cap::HandleTable;
     use core::sync::atomic::AtomicI32;
@@ -2192,6 +2203,7 @@ fn test_process() -> Option<Arc<Process>> {
 }
 
 /// Number of operations in flight across every ring.
+#[cfg(feature = "selftest")]
 pub fn total_pending() -> u32 {
     TOTAL_PENDING.load(Ordering::Acquire)
 }
@@ -2201,6 +2213,7 @@ pub fn total_pending() -> u32 {
 /// A completion becomes visible in the queue just before its slot is released,
 /// so a waiter can observe the completion while the release is still in flight.
 /// The self-tests use this to assert the release without racing it.
+#[cfg(feature = "selftest")]
 fn wait_for_pending(ring: &Arc<Ring>, spins: u32) -> bool {
     let mut count = 0;
     while ring.pending() != 0 && count < spins {
@@ -2218,6 +2231,7 @@ pub(crate) fn expire_chain(chain: &Arc<ChainRuntime>) {
 }
 
 /// Run the ring self-tests. Returns `true` when every check passes.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let mut passed = true;
     let mut section = 0u32;
@@ -2274,7 +2288,7 @@ pub fn self_test() -> bool {
     passed &= ring.test_set_cq_head(9).is_ok();
     let released = wait_for_pending(&ring, 10_000);
     if !waited.is_ok() || timer::ticks().saturating_sub(started) < 10 || !released {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: ring timeout mismatch wait={:?} elapsed={} pending={} avail={}",
             waited,
             timer::ticks().saturating_sub(started),
@@ -2572,8 +2586,7 @@ pub fn self_test() -> bool {
     let elapsed_ms = timer::ticks().saturating_sub(started);
     let released = wait_for_pending(&wide, 10_000);
     if seen != total || !released {
-        crate::kprintln!(
-            "QTEST: ring 10k mismatch seen={} pending={} elapsed={} posted={} overflow={:?} stash={}",
+        crate::kqtest!("QTEST: ring 10k mismatch seen={} pending={} elapsed={} posted={} overflow={:?} stash={}",
             seen,
             wide.pending(),
             elapsed_ms,
@@ -2581,7 +2594,7 @@ pub fn self_test() -> bool {
             wide.test_overflow(),
             wide.shared.stash.lock().len()
         );
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: ring 10k counters releases={} denied={} cas_lost={} expire_lost={}",
             RELEASES.load(Ordering::Acquire),
             FINISH_DENIED.load(Ordering::Acquire),
@@ -2702,19 +2715,19 @@ pub fn self_test() -> bool {
     }
 
     if !passed {
-        crate::kprintln!("QTEST: ring self-test failed at section {}", section);
+        crate::kqtest!("QTEST: ring self-test failed at section {}", section);
     }
     if passed {
-        crate::kprintln!("QTEST: ring ok");
-        crate::kprintln!("QTEST: ring malformed ok");
-        crate::kprintln!("QTEST: ring overflow ok");
-        crate::kprintln!("QTEST: ring async ok");
-        crate::kprintln!("QTEST: ring cancel ok");
-        crate::kprintln!("QTEST: ring link ok");
-        crate::kprintln!("QTEST: ring pending ok");
-        crate::kprintln!("QTEST: ring teardown ok");
-        crate::kprintln!("QTEST: ring register ok");
-        crate::kprintln!("QTEST: ring sqpoll ok");
+        crate::kqtest!("QTEST: ring ok");
+        crate::kqtest!("QTEST: ring malformed ok");
+        crate::kqtest!("QTEST: ring overflow ok");
+        crate::kqtest!("QTEST: ring async ok");
+        crate::kqtest!("QTEST: ring cancel ok");
+        crate::kqtest!("QTEST: ring link ok");
+        crate::kqtest!("QTEST: ring pending ok");
+        crate::kqtest!("QTEST: ring teardown ok");
+        crate::kqtest!("QTEST: ring register ok");
+        crate::kqtest!("QTEST: ring sqpoll ok");
     }
     passed
 }

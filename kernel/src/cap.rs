@@ -74,6 +74,7 @@ fn non_null(process: *mut Process) -> Result<*mut Process, Error> {
 }
 
 /// Run the capability self-test against a synthetic process.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
@@ -142,7 +143,7 @@ pub fn self_test() -> bool {
     passed &= drop_handle(process_ptr, attenuated.to_raw()) == Err(Error::Ebadf);
 
     if passed {
-        crate::kprintln!("QTEST: cap ok");
+        crate::kqtest!("QTEST: cap ok");
     }
     passed
 }

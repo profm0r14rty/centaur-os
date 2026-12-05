@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use centaur_shell_core::value::{format_duration, format_size};
 use centaurlib::fs::{Dir, File};
-use centaurlib::{println, sys, Error};
+use centaurlib::{sys, Error};
 
 use crate::keys::KeyMapper;
 use crate::util;
@@ -759,6 +759,7 @@ pub mod logcat {
 }
 
 /// Capability-policy test application.
+#[cfg(feature = "selftest")]
 pub mod captest {
     use super::*;
 
@@ -804,16 +805,17 @@ pub mod captest {
             }
             None => String::from("none"),
         };
-        println!("QTEST: captest running name={name} root={caps}");
+        crate::qtest!("QTEST: captest running name={name} root={caps}");
         centaurlib::exit(0);
     }
 }
 
 /// A service that always fails, used to exercise restart backoff.
+#[cfg(feature = "selftest")]
 pub mod crasher {
     /// Entry point.
     pub fn main() {
-        centaurlib::println!("QTEST: crasher running pid={}", centaurlib::sys::getpid());
+        crate::qtest!("QTEST: crasher running pid={}", centaurlib::sys::getpid());
         centaurlib::exit(1);
     }
 }

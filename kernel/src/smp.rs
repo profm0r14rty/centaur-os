@@ -192,7 +192,7 @@ pub fn init(response: &'static MpResponse) -> Topology {
         mask & expected_mask,
     );
     if online == present {
-        crate::kprintln!("QTEST: smp ok cpus={}", present);
+        crate::kqtest!("QTEST: smp ok cpus={}", present);
     } else {
         warn!(target: "smp", "SMP bring-up incomplete");
     }

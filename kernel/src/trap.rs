@@ -32,12 +32,13 @@ static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 /// divide error must be caught by the test hook.
 ///
 /// Returns `true` when both counters advanced as expected.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let breakpoints = BREAKPOINTS.load(Ordering::Acquire);
     cpu::int3();
     let breakpoint_ok = BREAKPOINTS.load(Ordering::Acquire) == breakpoints + 1;
     if breakpoint_ok {
-        crate::kprintln!("QTEST: int3 ok");
+        crate::kqtest!("QTEST: int3 ok");
     }
 
     let divide_errors = DIVIDE_ERRORS.load(Ordering::Acquire);
@@ -46,7 +47,7 @@ pub fn self_test() -> bool {
     let divide_ok = DIVIDE_ERRORS.load(Ordering::Acquire) == divide_errors + 1
         && !EXPECT_DIVIDE_ERROR.load(Ordering::Acquire);
     if divide_ok {
-        crate::kprintln!("QTEST: divide-error caught");
+        crate::kqtest!("QTEST: divide-error caught");
     }
     breakpoint_ok && divide_ok
 }
@@ -203,7 +204,7 @@ fn page_fault(frame: &mut TrapFrame) {
     }
     #[cfg(feature = "qtest-ro-page")]
     if mm::paging::is_ro_probe(cr2) {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: ro page fault error={:#x} present={} write={} user={}",
             frame.error,
             frame.error & 1 != 0,
@@ -241,7 +242,7 @@ fn general_protection(frame: &mut TrapFrame) {
 /// and what the MG 12.1 SMEP/user-access negative tests assert.
 fn user_fault(frame: &TrapFrame, cr2: u64) -> ! {
     #[cfg(feature = "qtest-negative")]
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: user page fault pid={} cr2={:#x} rip={:#x} error={:#x}",
         crate::process::getpid(),
         cr2,
@@ -267,7 +268,7 @@ fn stack_overflow(frame: &TrapFrame, cr2: u64) -> ! {
     emit(format_args!("  guard page fault at cr2={cr2:#018x}\n"));
     emit(format_args!("  rip={:#018x}\n", frame.rip));
     dump(frame);
-    crate::kprintln!("QTEST: stack overflow");
+    crate::kqtest!("QTEST: stack overflow");
     #[cfg(feature = "qtest-stack-overflow")]
     {
         cpu::isa_debug_exit(cpu::QTEST_STACK_OVERFLOW);
@@ -288,7 +289,7 @@ fn double_fault(frame: &TrapFrame) -> ! {
     dump(frame);
     #[cfg(feature = "qtest-double-fault")]
     {
-        crate::kprintln!("QTEST: double fault diagnostic");
+        crate::kqtest!("QTEST: double fault diagnostic");
         cpu::isa_debug_exit(cpu::QTEST_DOUBLE_FAULT);
         cpu::halt_loop();
     }

@@ -180,6 +180,7 @@ pub fn ioremap_page(physical: u64) -> Option<IoMapping> {
 /// drops the mapping, and checks that the virtual range is handed out again.
 /// The frame is returned to the allocator afterwards; the device unmap path
 /// deliberately does not free it.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let Some(frame) = crate::mm::frame::alloc_frame() else {
         return false;

@@ -151,7 +151,7 @@ pub fn init(acpi: &AcpiInfo) -> bool {
         LAPIC_BASE.load(Ordering::Acquire),
     );
 
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: apic {}",
         match mode {
             Mode::X2Apic => "x2apic",
@@ -160,7 +160,7 @@ pub fn init(acpi: &AcpiInfo) -> bool {
         }
     );
     init_ioapic(acpi);
-    crate::kprintln!("QTEST: ioapic count={}", acpi.ioapics.len());
+    crate::kqtest!("QTEST: ioapic count={}", acpi.ioapics.len());
     true
 }
 

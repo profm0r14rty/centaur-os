@@ -19,6 +19,11 @@ centaur-shell-core = { path = "../../crates/centaur-shell-core" }
 centaur-trace = { path = "../../crates/centaur-trace" }
 centaurlib = { path = "../centaurlib" }
 
+[features]
+default = []
+# Compile test-only utilities and QTEST markers; test images enable this.
+selftest = []
+
 [lints]
 workspace = true
 
@@ -92,9 +97,11 @@ path = "src/bin/logd.rs"
 name = "logcat"
 path = "src/bin/logcat.rs"
 [[bin]]
+required-features = ["selftest"]
 name = "captest"
 path = "src/bin/captest.rs"
 [[bin]]
+required-features = ["selftest"]
 name = "crasher"
 path = "src/bin/crasher.rs"
 [[bin]]
@@ -126,6 +133,7 @@ name = "chttpd"
 path = "src/bin/chttpd.rs"
 
 [[bin]]
+required-features = ["selftest"]
 name = "sysfuzz"
 path = "src/bin/sysfuzz.rs"
 
@@ -138,33 +146,41 @@ name = "crashlog"
 path = "src/bin/crashlog.rs"
 
 [[bin]]
+required-features = ["selftest"]
 name = "bench"
 path = "src/bin/bench.rs"
 [[bin]]
+required-features = ["selftest"]
 name = "fsstress"
 path = "src/bin/fsstress.rs"
 
 [[bin]]
+required-features = ["selftest"]
 name = "r4fpu"
 path = "src/bin/r4fpu.rs"
 
 [[bin]]
+required-features = ["selftest"]
 name = "r4smp"
 path = "src/bin/r4smp.rs"
 
 [[bin]]
+required-features = ["selftest"]
 name = "r4kill"
 path = "src/bin/r4kill.rs"
 
 [[bin]]
+required-features = ["selftest"]
 name = "r4spin"
 path = "src/bin/r4spin.rs"
 
 [[bin]]
+required-features = ["selftest"]
 name = "r5test"
 path = "src/bin/r5test.rs"
 
 [[bin]]
+required-features = ["selftest"]
 name = "r6pipe"
 path = "src/bin/r6pipe.rs"
 

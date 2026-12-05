@@ -155,9 +155,10 @@ xorriso, mtools, and Limine 12.11.1.
 ```sh
 git clone https://github.com/profm0r14rty/centaur-os.git
 cd centaur-os
-cargo xtask check     # fmt, clippy, host tests, kernel build
-cargo xtask run       # build the ISO and boot it (UEFI)
-cargo xtask qtest     # the full boot/test matrix
+cargo xtask check       # fmt, clippy, host tests, kernel build, product-check
+cargo xtask run         # build the product ISO and boot it (UEFI)
+cargo xtask iso --test  # development/test image with the self-test driver
+cargo xtask qtest       # the full boot/test matrix (always test images)
 ```
 
 See [Build from source](docs/src/developer/build.md),

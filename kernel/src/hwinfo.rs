@@ -137,19 +137,20 @@ fn frames_to_mib(frames: u64) -> u64 {
 ///
 /// Returns the report length on success and zero on failure. Prints a qtest
 /// marker so the boot gate can assert it.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> usize {
     let mut text = alloc::string::String::new();
     if write_report(&mut text).is_err() {
-        crate::kprintln!("QTEST: hwinfo render failed");
+        crate::kqtest!("QTEST: hwinfo render failed");
         return 0;
     }
     let sections = [
         "cpu:", "memory:", "acpi:", "pci:", "storage:", "usb:", "input:",
     ];
     if !sections.iter().all(|section| text.contains(section)) {
-        crate::kprintln!("QTEST: hwinfo incomplete");
+        crate::kqtest!("QTEST: hwinfo incomplete");
         return 0;
     }
-    crate::kprintln!("QTEST: hwinfo ok bytes={}", text.len());
+    crate::kqtest!("QTEST: hwinfo ok bytes={}", text.len());
     text.len()
 }

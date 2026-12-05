@@ -140,8 +140,10 @@ they are listed separately and included in the total.
 | `fuzz::shell_parse` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fuzz::tcp_segment` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fuzz::value_wire` | 0 | 0 | 0 | 0 | 0 | 0 |
-| `init` | 6 | 6 | 0 | 0 | 0 | 6 |
+| `init` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `init::build` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `init::product` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `init::selftest` | 6 | 6 | 0 | 0 | 0 | 6 |
 | `kernel` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `kernel::acpi` | 1 | 1 | 0 | 0 | 0 | 1 |
 | `kernel::ahci` | 0 | 0 | 0 | 0 | 0 | 0 |

@@ -10,6 +10,7 @@
 //! `wake` cannot slip in between the check and the block and be lost. Waiters
 //! are woken in FIFO order.
 
+#[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use centaur_abi::Error;
@@ -189,17 +190,23 @@ pub fn wake(process: *mut Process, address: u64, n: u32) -> Result<u64, Error> {
 }
 
 /// Key used by the kernel-side ordering test.
+#[cfg(feature = "selftest")]
 const TEST_KEY: u64 = 0xF00D_0000_0000_0000;
 /// Three waiter threads.
+#[cfg(feature = "selftest")]
 const TEST_THREADS: usize = 3;
 
 /// Waiters record their thread id here in wake order.
+#[cfg(feature = "selftest")]
 static TEST_ORDER: [AtomicU64; TEST_THREADS] = [const { AtomicU64::new(0) }; TEST_THREADS];
 /// Next slot in [`TEST_ORDER`].
+#[cfg(feature = "selftest")]
 static TEST_INDEX: AtomicU64 = AtomicU64::new(0);
 /// Number of waiter threads that have finished.
+#[cfg(feature = "selftest")]
 static TEST_DONE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "selftest")]
 extern "C" fn futex_worker() -> ! {
     let _ = wait_key(TEST_KEY, centaur_abi::IPC_INFINITE);
     let index = TEST_INDEX.fetch_add(1, Ordering::AcqRel) as usize;
@@ -211,6 +218,7 @@ extern "C" fn futex_worker() -> ! {
 }
 
 /// Run the futex self-test. Returns `true` when every check passes.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let mut passed = true;
 
@@ -278,9 +286,9 @@ pub fn self_test() -> bool {
     passed &= TEST_DONE.load(Ordering::Acquire) == TEST_THREADS as u64;
 
     if passed {
-        crate::kprintln!("QTEST: futex ok");
+        crate::kqtest!("QTEST: futex ok");
     } else {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: futex FAILED first={} order=({},{}) expected=({},{}) done={}",
             first_wake,
             actual[0],

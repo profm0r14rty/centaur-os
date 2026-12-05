@@ -66,6 +66,7 @@ pub(crate) fn spawn(ring: &Arc<Ring>) -> Result<(), Error> {
 }
 
 /// Number of live poll threads, for diagnostics and tests.
+#[cfg(feature = "selftest")]
 pub fn live() -> u32 {
     u32::from(LIVE.load(Ordering::Acquire))
 }

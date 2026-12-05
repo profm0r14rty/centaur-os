@@ -69,6 +69,9 @@ fn panic(info: &PanicInfo) -> ! {
     crate::splash::hold_ms(3_000);
 
     cpu::disable_interrupts();
+    // Product images must never program the QEMU test port. Only a qtest build
+    // (which always enables `qtest`) reports the panic to the harness.
+    #[cfg(feature = "qtest")]
     cpu::isa_debug_exit(cpu::QTEST_PANIC);
     cpu::halt_loop();
 }

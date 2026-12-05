@@ -10,6 +10,18 @@
 
 extern crate alloc;
 
+/// Print a `QTEST:` marker only in userland self-test builds.
+///
+/// The format string is compiled out of product utilities, so no test marker
+/// literal survives in a shipped binary.
+#[macro_export]
+macro_rules! qtest {
+    ($($arg:tt)*) => {{
+        #[cfg(feature = "selftest")]
+        centaurlib::println!($($arg)*);
+    }};
+}
+
 pub mod bench_cmds;
 pub mod carc;
 pub mod cmds;

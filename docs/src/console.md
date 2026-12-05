@@ -118,8 +118,9 @@ aligned, at or above the panicking stack pointer, and leave room for the saved
 RBP and return address below the stack top captured at entry. A second panic
 while the first is printing halts immediately instead of recursing.
 
-After printing, the handler disables interrupts, writes `0x11` to the QEMU
-`isa-debug-exit` port, and halts. `cargo xtask symbolize <addr>...` resolves the
+After printing, the handler disables interrupts and halts. A qtest build (which
+enables `qtest`) also writes `0x11` to the QEMU `isa-debug-exit` port; a product
+panic never touches the test port. `cargo xtask symbolize <addr>...` resolves the
 raw return addresses with `llvm-symbolizer` or `addr2line`. Because a saved
 return address points just after the call instruction, `symbolize` subtracts
 one byte before looking it up; pass `--exact` for literal addresses.

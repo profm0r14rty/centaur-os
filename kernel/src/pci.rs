@@ -48,6 +48,7 @@ pub struct Device {
     /// Identification and location.
     pub info: DeviceInfo,
     /// Command register after enabling decode and bus mastering.
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))] // read by Debug/self-tests
     pub command: u16,
     /// Sized BARs; slot `i` is `None` for an empty or consumed slot.
     pub bars: [Option<Bar>; 6],
@@ -611,6 +612,7 @@ pub fn enable_msi(device: &Device, vector: u8) -> Option<MsiKind> {
 }
 
 /// Validate that enumeration produced plausible devices.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let devices = DEVICES.lock();
     if devices.is_empty() {
@@ -633,7 +635,7 @@ pub fn self_test() -> bool {
         .filter(|device| device.command & COMMAND_BUS_MASTER != 0)
         .count();
     if passed {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: pci ok devices={} bridges={} bus_master={}",
             devices.len(),
             bridges,

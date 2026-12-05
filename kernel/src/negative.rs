@@ -121,9 +121,9 @@ pub fn run() -> bool {
     passed &= check_user_kernel_read();
     passed &= check_user_stack_guard();
     if passed {
-        crate::kprintln!("QTEST: negative ok");
+        crate::kqtest!("QTEST: negative ok");
     } else {
-        crate::kprintln!("QTEST: negative FAILED");
+        crate::kqtest!("QTEST: negative FAILED");
     }
     passed
 }
@@ -140,7 +140,7 @@ fn check_write_rodata() -> bool {
     // fault is redirected by the exception table.
     let faulted = unsafe { probe_write(address) } == 1;
     if faulted {
-        crate::kprintln!("QTEST: negative rodata write fault");
+        crate::kqtest!("QTEST: negative rodata write fault");
     } else {
         warn!(target: "negative", "write to rodata did not fault");
     }
@@ -185,7 +185,7 @@ fn check_smap_read() -> bool {
     let faulted = unsafe { probe_read(address as *const u8) } == 1;
     mm::address_space::uninstall();
     if faulted {
-        crate::kprintln!("QTEST: negative smap read fault");
+        crate::kqtest!("QTEST: negative smap read fault");
     } else {
         warn!(target: "negative", "supervisor read of a user page did not fault");
     }
@@ -238,7 +238,7 @@ fn check_smep_execute() -> bool {
     EXEC_PROBE.store(0, Ordering::Release);
     mm::address_space::uninstall();
     if faulted {
-        crate::kprintln!("QTEST: negative smep execute fault");
+        crate::kqtest!("QTEST: negative smep execute fault");
     } else {
         warn!(target: "negative", "supervisor execution of a user page did not fault");
     }
@@ -276,7 +276,7 @@ fn check_heap_execute() -> bool {
     // SAFETY: the allocation came from the same layout and is no longer used.
     unsafe { alloc::alloc::dealloc(pointer, layout) };
     if faulted {
-        crate::kprintln!("QTEST: negative heap execute fault");
+        crate::kqtest!("QTEST: negative heap execute fault");
     } else {
         warn!(target: "negative", "execution from the heap did not fault");
     }
@@ -298,7 +298,7 @@ fn check_user_kernel_read() -> bool {
     let status = run_user_code(CODE, "neg-kernel-read");
     let faulted = status == Some(-process::SIGSEGV);
     if faulted {
-        crate::kprintln!("QTEST: negative user kernel access fault");
+        crate::kqtest!("QTEST: negative user kernel access fault");
     } else {
         warn!(target: "negative", "user read of a kernel address: status {:?}", status);
     }
@@ -316,7 +316,7 @@ fn check_user_stack_guard() -> bool {
     let status = run_user_code(CODE, "neg-stack-guard");
     let faulted = status == Some(-process::SIGSEGV);
     if faulted {
-        crate::kprintln!("QTEST: negative user stack guard fault");
+        crate::kqtest!("QTEST: negative user stack guard fault");
     } else {
         warn!(target: "negative", "user stack overflow: status {:?}", status);
     }

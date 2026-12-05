@@ -123,7 +123,7 @@ pub fn init() -> bool {
     let enable = match crate::bootopts::splash_mode() {
         SplashMode::On => true,
         SplashMode::Off | SplashMode::Verbose => false,
-        SplashMode::Auto => !cfg!(feature = "qtest-checkpoints"),
+        SplashMode::Auto => !cfg!(feature = "checkpoints"),
     };
     if !enable {
         return false;
@@ -214,7 +214,7 @@ pub fn init() -> bool {
     SUPPRESSED.store(true, Ordering::Release);
     DRAW_CYCLES.store(draw_cycles, Ordering::Relaxed);
     hoofprint::record_now(events::SPLASH_START, [start as u32, width, height]);
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: splash first-frame width={} height={} mark={} scale={}",
         width,
         height,
@@ -313,7 +313,8 @@ pub fn step(done: u32, total: u32) {
             .saturating_mul(1_000_000_000)
             .checked_div(hz)
             .unwrap_or(0);
-        crate::kprintln!("QTEST: splash cost_cycles={} cost_ns={}", cycles, nanos);
+        let _ = nanos;
+        crate::kqtest!("QTEST: splash cost_cycles={} cost_ns={}", cycles, nanos);
     }
 }
 
@@ -367,7 +368,7 @@ pub fn handoff() {
     drop(guard);
     SUPPRESSED.store(false, Ordering::Release);
     crate::console::with(|console| console.resume_from_splash(true));
-    crate::kprintln!("QTEST: splash handoff");
+    crate::kqtest!("QTEST: splash handoff");
 }
 
 /// Stop the splash immediately and clear the framebuffer for the panic text.

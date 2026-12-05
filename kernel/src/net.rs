@@ -160,7 +160,8 @@ pub fn bring_up() {
         return;
     }
     if let Some(lease) = dhcp_acquire(5_000) {
-        crate::kprintln!(
+        let _ = lease;
+        crate::kqtest!(
             "QTEST: dhcp ok ip={} prefix={} gateway={} dns={} server={} lease={}",
             lease.address,
             lease.prefix,
@@ -773,7 +774,7 @@ pub fn self_test_arp() -> bool {
         warn!(target: "net", "no interface for the ARP self-test");
         return false;
     };
-    crate::kprintln!("QTEST: arp requesting {}", Ipv4Addr::QEMU_GATEWAY);
+    crate::kqtest!("QTEST: arp requesting {}", Ipv4Addr::QEMU_GATEWAY);
     let Some(mac) = resolve(Ipv4Addr::QEMU_GATEWAY, 3_000) else {
         warn!(target: "net", "ARP resolution timed out");
         return false;
@@ -782,7 +783,7 @@ pub fn self_test_arp() -> bool {
         warn!(target: "net", "ARP returned an invalid MAC {mac}");
         return false;
     }
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: net arp ok ip={} mac={} local={}",
         Ipv4Addr::QEMU_GATEWAY,
         mac,
@@ -795,10 +796,10 @@ pub fn self_test_arp() -> bool {
 /// Run the MG 11.1 network gate.
 pub fn run_arp_qtest() {
     if !init() || !self_test_arp() {
-        crate::kprintln!("QTEST: net arp FAILED");
+        crate::kqtest!("QTEST: net arp FAILED");
         crate::cpu::halt_loop();
     }
-    crate::kprintln!("QTEST: boot ok");
+    crate::kqtest!("QTEST: boot ok");
     crate::cpu::isa_debug_exit(crate::cpu::QTEST_NET_ARP);
 }
 
@@ -806,14 +807,14 @@ pub fn run_arp_qtest() {
 /// MG 11.2 gate: DHCP, ping the gateway, and resolve a name.
 pub fn run_stack_qtest() {
     if !init() {
-        crate::kprintln!("QTEST: net stack FAILED no interface");
+        crate::kqtest!("QTEST: net stack FAILED no interface");
         crate::cpu::halt_loop();
     }
     let Some(lease) = dhcp_acquire(10_000) else {
-        crate::kprintln!("QTEST: net stack FAILED dhcp");
+        crate::kqtest!("QTEST: net stack FAILED dhcp");
         crate::cpu::halt_loop();
     };
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: dhcp ok ip={} prefix={} gateway={} dns={} server={} lease={}",
         lease.address,
         lease.prefix,
@@ -824,10 +825,10 @@ pub fn run_stack_qtest() {
     );
     let rtt = ping(Ipv4Addr::QEMU_GATEWAY, 0xCAFE, 1, 3_000);
     let Some(rtt) = rtt else {
-        crate::kprintln!("QTEST: net stack FAILED ping");
+        crate::kqtest!("QTEST: net stack FAILED ping");
         crate::cpu::halt_loop();
     };
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: ping ok dst={} rtt_us={}",
         Ipv4Addr::QEMU_GATEWAY,
         rtt
@@ -838,22 +839,22 @@ pub fn run_stack_qtest() {
     set_resolver(Ipv4Addr::QEMU_GATEWAY, TEST_DNS_PORT);
     let name = TEST_DNS_NAME;
     let Some(address) = resolve_name(name, 8_000) else {
-        crate::kprintln!("QTEST: net stack FAILED dns");
+        crate::kqtest!("QTEST: net stack FAILED dns");
         crate::cpu::halt_loop();
     };
     if address != Ipv4Addr::new([192, 0, 2, 10]) {
-        crate::kprintln!("QTEST: net stack FAILED dns answer {}", address);
+        crate::kqtest!("QTEST: net stack FAILED dns answer {}", address);
         crate::cpu::halt_loop();
     }
-    crate::kprintln!("QTEST: dns ok name={} ip={}", name, address);
+    crate::kqtest!("QTEST: dns ok name={} ip={}", name, address);
     let stats = statistics();
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: net stack ok arp={} dns={} fragments={}",
         stats.arp_entries,
         stats.dns_entries,
         stats.fragments_dropped
     );
-    crate::kprintln!("QTEST: boot ok");
+    crate::kqtest!("QTEST: boot ok");
     crate::cpu::isa_debug_exit(crate::cpu::QTEST_NET_STACK);
 }
 
@@ -980,13 +981,13 @@ pub fn run_tcp_qtest() {
             break;
         }
         if client.state() == State::Closed || server.state() == State::Closed {
-            crate::kprintln!("QTEST: tcp loopback FAILED reason=handshake");
+            crate::kqtest!("QTEST: tcp loopback FAILED reason=handshake");
             crate::cpu::halt_loop();
         }
         now = now.saturating_add(if progress { 1 } else { 1_000 });
     }
     if client.state() != State::Established {
-        crate::kprintln!("QTEST: tcp loopback FAILED reason=handshake_timeout");
+        crate::kqtest!("QTEST: tcp loopback FAILED reason=handshake_timeout");
         crate::cpu::halt_loop();
     }
 
@@ -1041,7 +1042,7 @@ pub fn run_tcp_qtest() {
         let count = server.recv(&mut rx);
         for byte in &rx[..count] {
             if *byte != tcp_pattern(received) {
-                crate::kprintln!("QTEST: tcp loopback FAILED reason=byte offset={}", received);
+                crate::kqtest!("QTEST: tcp loopback FAILED reason=byte offset={}", received);
                 crate::cpu::halt_loop();
             }
             fnv ^= u64::from(*byte);
@@ -1050,7 +1051,7 @@ pub fn run_tcp_qtest() {
         }
         now = now.saturating_add(1_000);
         if now > 30_000_000 {
-            crate::kprintln!(
+            crate::kqtest!(
                 "QTEST: tcp loopback FAILED reason=timeout sent={} received={}",
                 sent,
                 received
@@ -1118,8 +1119,7 @@ pub fn run_tcp_qtest() {
         received,
         transfer_cycles
     );
-    crate::kprintln!(
-        "QTEST: tcp loopback ok bytes={} fnv={:#018x} checksums={} retransmits={} segments={} states={:?}/{:?}",
+    crate::kqtest!("QTEST: tcp loopback ok bytes={} fnv={:#018x} checksums={} retransmits={} segments={} states={:?}/{:?}",
         received,
         fnv,
         checksum_errors,
@@ -1129,10 +1129,10 @@ pub fn run_tcp_qtest() {
         server.state()
     );
     if checksum_errors != 0 || received != TOTAL {
-        crate::kprintln!("QTEST: tcp loopback FAILED reason=checksum");
+        crate::kqtest!("QTEST: tcp loopback FAILED reason=checksum");
         crate::cpu::halt_loop();
     }
-    crate::kprintln!("QTEST: boot ok");
+    crate::kqtest!("QTEST: boot ok");
     crate::cpu::isa_debug_exit(crate::cpu::QTEST_NET_TCP);
 }
 

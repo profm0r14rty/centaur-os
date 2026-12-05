@@ -743,9 +743,9 @@ pub fn init_from_cfs(device: &'static dyn BlockDevice) -> bool {
             *ROOT.lock() = Some(fs.node(centaur_fs::ROOT_INO));
             *CFS.lock() = Some(fs);
             if crate::crash::configure(device, blocks) {
-                crate::kprintln!("QTEST: crash record present");
+                crate::kqtest!("QTEST: crash record present");
             }
-            crate::kprintln!("QTEST: centaurfs mounted");
+            crate::kqtest!("QTEST: centaurfs mounted");
             true
         }
         Err(error) => {
@@ -833,7 +833,7 @@ pub fn init_from_cpio(data: &[u8]) -> bool {
         Ok(filesystem) => {
             let root = filesystem.root_arc();
             *ROOT.lock() = Some(root);
-            crate::kprintln!("QTEST: initramfs ok");
+            crate::kqtest!("QTEST: initramfs ok");
             true
         }
         Err(error) => {
@@ -908,6 +908,7 @@ pub fn map_error(error: FsError) -> Error {
 ///
 /// This runs before PID 1 starts and does not create any capability, so it is a
 /// pure check of the parsed tree and path resolver.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let Some(root) = root() else {
         return false;
@@ -939,6 +940,6 @@ pub fn self_test() -> bool {
     {
         return false;
     }
-    crate::kprintln!("QTEST: vfs ok root-resolution=mount-relative");
+    crate::kqtest!("QTEST: vfs ok root-resolution=mount-relative");
     true
 }

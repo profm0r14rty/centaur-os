@@ -32,7 +32,7 @@ pub fn run() -> bool {
         passed &= preemption_test();
     }
     passed &= synchronisation_test();
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: scheduler stats switches={} threads={}",
         sched::switches(),
         sched::thread_count()
@@ -149,12 +149,12 @@ fn threads_test() -> bool {
             None | Some(thread::ThreadState::Dead)
         );
     if passed {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: thread switch ok yields={} alternation=ok states=ok",
             a_count + b_count
         );
     } else {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: thread switch FAILED a={} b={} alternation={} states={}",
             a_count,
             b_count,
@@ -232,14 +232,14 @@ fn fairness_test() -> bool {
     let tolerance = average / 2 + 16;
     let passed = average > 0 && max <= average + tolerance && min + tolerance >= average;
     if passed {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: scheduler fairness ok avg={} min={} max={}",
             average,
             min,
             max
         );
     } else {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: scheduler fairness FAILED avg={} min={} max={} counts={}",
             average,
             min,
@@ -260,9 +260,9 @@ fn sleep_test() -> bool {
     // The wheel is exact in ticks; one extra tick covers the wakeup path.
     let passed = timed_out && (20..=22).contains(&elapsed);
     if passed {
-        crate::kprintln!("QTEST: sleep ok ticks={}", elapsed);
+        crate::kqtest!("QTEST: sleep ok ticks={}", elapsed);
     } else {
-        crate::kprintln!("QTEST: sleep FAILED ticks={}", elapsed);
+        crate::kqtest!("QTEST: sleep FAILED ticks={}", elapsed);
     }
     passed
 }
@@ -325,14 +325,14 @@ fn preemption_test() -> bool {
     let stolen = STOLEN_COUNT.load(Ordering::Acquire);
     let passed = before > 0 && after > before && stolen == 0;
     if passed {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: preempt ok before={} after={} stolen={}",
             before,
             after,
             stolen
         );
     } else {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: preempt FAILED before={} after={} stolen={}",
             before,
             after,
@@ -461,12 +461,12 @@ fn synchronisation_test() -> bool {
 
     let passed = mutex_ok && sem_ok && condvar_ok && once_ok && lazy_ok;
     if passed {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: sync ok mutex={} sem=ok condvar=ok once=1 lazy=ok",
             total
         );
     } else {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: sync FAILED mutex={} sem={} condvar={} once={} lazy={}",
             total,
             sem_ok,

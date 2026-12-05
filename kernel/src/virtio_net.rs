@@ -368,7 +368,7 @@ pub fn init_device(index: usize) -> bool {
         tx_queue_size,
         msi.as_str(),
     );
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: virtio-net ready mac={} rx={} tx={} irq={}",
         mac,
         RX_BUFFER_COUNT,

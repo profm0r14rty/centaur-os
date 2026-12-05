@@ -413,6 +413,7 @@ pub unsafe fn set_kernel_stack(top: u64) {
 }
 
 /// The current thread's kernel stack top recorded by the scheduler.
+#[cfg(feature = "selftest")]
 pub fn kernel_stack() -> u64 {
     let value: u64;
     // SAFETY: offset 40 holds the `kernel_stack` field installed by `install`.

@@ -160,6 +160,7 @@ unsafe fn resolve(process: *mut Process, raw: u64) -> Result<(KernelObject, Righ
 }
 
 /// Run a small wait-many self-test with a synthetic process.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
@@ -207,7 +208,7 @@ pub fn self_test() -> bool {
     passed &= wait_many(process_ptr, &handles, 0, 0) == Err(Error::Ebadf);
 
     if passed {
-        crate::kprintln!("QTEST: wait_many ok");
+        crate::kqtest!("QTEST: wait_many ok");
     }
     passed
 }

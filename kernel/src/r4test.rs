@@ -23,6 +23,6 @@ pub fn is_probe(address: u64) -> bool {
 
 /// Report the expected fault and retire only the faulting thread.
 pub fn fault() -> ! {
-    crate::kprintln!("QTEST: r4smp tlb fault");
+    crate::kqtest!("QTEST: r4smp tlb fault");
     crate::sched::exit_current()
 }

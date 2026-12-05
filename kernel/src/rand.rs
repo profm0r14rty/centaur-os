@@ -54,6 +54,7 @@ pub fn next_u64() -> u64 {
 }
 
 /// Generate two buffers and check that the generator advances.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let mut first = [0u8; 32];
     let mut second = [0u8; 32];

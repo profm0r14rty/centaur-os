@@ -65,6 +65,7 @@ pub extern "C" fn reseed() {
 }
 
 /// The current canary (test-only accessor).
+#[cfg(feature = "selftest")]
 pub fn guard() -> usize {
     // SAFETY: the guard is a plain `usize` written only during boot and read
     // here on the boot CPU; there is no outstanding mutable reference.
@@ -73,6 +74,7 @@ pub fn guard() -> usize {
 
 /// Whether the canary was seeded. It must be nonzero: a zero canary makes a
 /// zeroed stack buffer look intact.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     guard() != 0 && guard() & 1 == 1
 }

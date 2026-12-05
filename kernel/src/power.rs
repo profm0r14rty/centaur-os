@@ -56,9 +56,9 @@ pub fn init(fadt: Option<&Fadt>, sleep_types: Option<SleepTypes>) {
             types.sleep_a,
             types.sleep_b
         );
-        crate::kprintln!("QTEST: s5 a={} b={}", types.sleep_a, types.sleep_b);
+        crate::kqtest!("QTEST: s5 a={} b={}", types.sleep_a, types.sleep_b);
     } else {
-        crate::kprintln!("QTEST: s5 fallback");
+        crate::kqtest!("QTEST: s5 fallback");
     }
     let Some(fadt) = fadt else {
         warn!(target: "power", "no FADT; shutdown uses the QEMU fallback port");

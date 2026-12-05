@@ -40,7 +40,7 @@ pub fn init() -> usize {
     if count == 0 {
         info!(target: "block", "no block devices present");
     } else {
-        crate::kprintln!("QTEST: block devices={count}");
+        crate::kqtest!("QTEST: block devices={count}");
     }
     count
 }

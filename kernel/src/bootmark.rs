@@ -56,7 +56,7 @@ pub fn put_str(text: &str) {
 }
 
 /// Write `value` as lowercase hexadecimal.
-#[cfg(feature = "qtest-checkpoints")]
+#[cfg(feature = "checkpoints")]
 pub fn put_hex(value: u64) {
     let mut started = false;
     for shift in (0..16).rev() {
@@ -76,7 +76,7 @@ pub fn put_hex(value: u64) {
 }
 
 /// Write `value` in decimal.
-#[cfg(feature = "qtest-checkpoints")]
+#[cfg(feature = "checkpoints")]
 pub fn put_dec(mut value: u64) {
     let mut buffer = [0u8; 20];
     let mut index = buffer.len();
@@ -104,7 +104,7 @@ impl fmt::Write for RawSerial {
 }
 
 /// Emit one checkpoint line: `BOOTSTEP <n> <name>`.
-#[cfg(feature = "qtest-checkpoints")]
+#[cfg(feature = "checkpoints")]
 pub fn checkpoint(number: u32, name: &str) {
     put_str("BOOTSTEP ");
     put_dec(u64::from(number));
@@ -133,7 +133,19 @@ pub extern "C" fn early_exception(vector: u64, error: u64, rip: u64, cr2: u64) -
 #[macro_export]
 macro_rules! bootstep {
     ($number:expr, $name:expr) => {{
-        #[cfg(feature = "qtest-checkpoints")]
+        #[cfg(feature = "checkpoints")]
         $crate::bootmark::checkpoint($number, $name);
+    }};
+}
+
+/// Print a `QTEST:` marker only in self-test builds.
+///
+/// The format string is compiled out of product images, so no test marker
+/// literal survives in the shipped kernel.
+#[macro_export]
+macro_rules! kqtest {
+    ($($arg:tt)*) => {{
+        #[cfg(feature = "selftest")]
+        $crate::kprintln!($($arg)*);
     }};
 }

@@ -203,6 +203,7 @@ pub const fn frames_to_mib(frames: u64) -> u64 {
 
 /// Exercise allocation, zeroing, contiguous allocation, and double-free
 /// detection. Returns `true` when every check passed.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let Some(frame) = alloc_frame() else {
         return false;
@@ -227,7 +228,7 @@ pub fn self_test() -> bool {
 
     let passed = zeroed && freed && double_free && contiguous_ok;
     if passed {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: frame allocator ok frame={:#x} contiguous={}",
             frame.get(),
             contiguous_ok,

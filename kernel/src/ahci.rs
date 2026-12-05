@@ -523,7 +523,7 @@ fn init_device(index: usize) -> bool {
             msi,
             vector
         );
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: ahci ready blocks={} block_size={} port={} irq={}",
             sectors,
             SECTOR_SIZE,
@@ -697,6 +697,6 @@ pub fn self_test() -> bool {
         warn!(target: "ahci", "final flush failed");
         return false;
     }
-    crate::kprintln!("QTEST: ahci ok sectors=1000");
+    crate::kqtest!("QTEST: ahci ok sectors=1000");
     true
 }

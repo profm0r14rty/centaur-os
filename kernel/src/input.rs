@@ -28,6 +28,7 @@ use centaur_input::{Event, EventQueue, Modifiers, RepeatState, ScancodeDecoder};
 use centaur_lock::IrqSpinLock;
 use centaur_log::{info, warn};
 
+#[cfg(feature = "selftest")]
 use crate::kobject::KernelObject;
 use crate::sync::LazyLock;
 use crate::{apic, cpu, timer};
@@ -389,6 +390,7 @@ pub fn to_abi(event: Event) -> centaur_abi::InputEvent {
 }
 
 /// Run a synthetic decode-through-capability self-test.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let device = device();
     let mut state = device.state.lock();
@@ -415,7 +417,7 @@ pub fn self_test() -> bool {
         && events[2].flags & centaur_abi::INPUT_FLAG_PRESSED == 0
         && !modifiers.shift;
     if passed {
-        crate::kprintln!("QTEST: input decode ok events={count}");
+        crate::kqtest!("QTEST: input decode ok events={count}");
     }
     passed
 }

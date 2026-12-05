@@ -497,6 +497,7 @@ pub fn sleep_until(deadline: u64) {
 }
 
 /// Sleep for at least `milliseconds`.
+#[cfg(feature = "selftest")]
 pub fn sleep_ms(milliseconds: u64) {
     sleep_ns(milliseconds.saturating_mul(1_000_000));
 }
@@ -531,12 +532,14 @@ pub fn exit_current() -> ! {
 }
 
 /// Return the state of a thread, for tests and diagnostics.
+#[cfg(feature = "selftest")]
 pub fn state_of(id: u64) -> Option<ThreadState> {
     // SAFETY: the table publishes live threads only.
     lookup(id).map(|thread| unsafe { (*thread).state() })
 }
 
 /// Number of live thread objects in the registry.
+#[cfg(feature = "selftest")]
 pub fn thread_count() -> usize {
     SCHED
         .lock()
@@ -545,6 +548,7 @@ pub fn thread_count() -> usize {
 }
 
 /// Number of completed context switches.
+#[cfg(feature = "selftest")]
 pub fn switches() -> u64 {
     SWITCHES.load(Ordering::Acquire)
 }
@@ -789,7 +793,7 @@ fn schedule() {
     let current = percpu::current();
     let cpu = percpu::cpu_id();
     if !is_ready() || current.is_null() {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: schedule early ready={} current={:#x}",
             is_ready(),
             current as usize

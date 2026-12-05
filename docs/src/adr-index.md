@@ -51,6 +51,7 @@ they change; a later ADR supersedes an earlier one.
 | 0043 | [Polled xHCI with boot-protocol HID and one hub level](./../adr/0043-polled-xhci-hid.md) | accepted |
 | 0044 | [Kernel-owned boot options and a photo-readable framebuffer log](./../adr/0044-boot-options-and-photo-log.md) | accepted |
 | 0045 | [Boot splash rendered by a host-testable graphics crate](./../adr/0045-boot-splash.md) | accepted |
+| 0046 | [Product and test images are separate compile-time profiles](./../adr/0046-product-test-image-split.md) | accepted |
 
 ## Adding an ADR
 

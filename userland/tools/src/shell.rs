@@ -647,11 +647,12 @@ fn run_script(path: &str) -> ! {
         buffer.push('\n');
     }
     run_buffer(&mut shell, &mut host, &mut buffer, &mut last, &mut failures);
+    let _ = checks;
     if failures == 0 {
-        println!("QTEST: utilities ok checks={checks}");
+        crate::qtest!("QTEST: utilities ok checks={checks}");
         centaurlib::exit(0);
     } else {
-        println!("QTEST: utilities FAILED checks={checks} failures={failures}");
+        crate::qtest!("QTEST: utilities FAILED checks={checks} failures={failures}");
         centaurlib::exit(1);
     }
 }
@@ -671,7 +672,7 @@ fn interactive() -> ! {
         root: host.root,
         cwd: host.cwd.clone(),
     };
-    println!("QTEST: shell ready pid={}", sys::getpid());
+    crate::qtest!("QTEST: shell ready pid={}", sys::getpid());
     // PID 1 has reached an interactive shell. The kernel can retire the boot
     // splash now; if no splash ran this is a no-op.
     let _ = sys::splash_done();
@@ -713,7 +714,8 @@ fn interactive() -> ! {
                                     Value::Table(table) => table.rows.len(),
                                     _ => 0,
                                 };
-                                println!("QTEST: shell pipeline ok rows={rows}");
+                                let _ = rows;
+                                crate::qtest!("QTEST: shell pipeline ok rows={rows}");
                                 if let Some(signal) = done {
                                     let _ = sys::signal_set(signal);
                                 }

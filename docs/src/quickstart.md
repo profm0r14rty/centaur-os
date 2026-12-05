@@ -29,18 +29,14 @@ qemu-system-x86_64 \
   -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.fd
 ```
 
-The serial console shows the kernel banner and the QEMU smoke marker. If the
-ISO was built with the interactive image profile, the shell prompt appears:
+The serial console shows the kernel banner and, on a test image, the qtest
+markers. Product images contain no test markers or `isa-debug-exit` writes.
 
-```text
-CentaurOS 0.1.0 (Chiron) x86_64
-centaur>
-```
-
-> The public release ISO boots the self-test image and exits QEMU through
-> `isa-debug-exit` when the tests finish. The source tree's `cargo xtask run`
-> boots an interactive image and is the recommended path for exploring the
-> shell.
+> `cargo xtask iso` builds the **product** image. The product PID 1 boot
+> configuration and interactive shell are the next micro-goal; until then the
+> product image prints a short notice. Use `cargo xtask iso --test` to build the
+> development image with the self-test driver. `cargo xtask qtest` always builds
+> test images.
 
 ## Build from source
 
@@ -76,8 +72,9 @@ Then:
 git clone https://github.com/profm0r14rty/centaur-os.git
 cd centaur-os
 cargo xtask check     # format, clippy, host tests, kernel build
-cargo xtask run       # build the ISO and boot it under QEMU (UEFI)
+cargo xtask run       # build the product ISO and boot it under QEMU (UEFI)
 cargo xtask run --bios  # legacy BIOS instead
+cargo xtask iso --test  # development/test image with the self-test driver
 ```
 
 `cargo xtask run` keeps the serial console on stdio and opens a graphical

@@ -452,6 +452,7 @@ fn allocation_failed(layout: Layout) -> ! {
 
 /// Allocate a `Box`, `Vec`, `Arc`, and `BTreeMap` to exercise every size class
 /// and the large path. Returns `true` when all values survived.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     use alloc::boxed::Box;
     use alloc::collections::BTreeMap;
@@ -483,7 +484,7 @@ pub fn self_test() -> bool {
     drop(vector);
     drop(boxed);
     if passed {
-        crate::kprintln!("QTEST: heap ok box vec arc btree");
+        crate::kqtest!("QTEST: heap ok box vec arc btree");
     }
     passed
 }
@@ -493,6 +494,7 @@ pub fn self_test() -> bool {
 /// Slots hold a `Vec` with a tag byte at both ends. Taking a slot verifies the
 /// tags before freeing, so a use-after-free or overlapping allocation shows up
 /// as a mismatch rather than silent corruption.
+#[cfg(feature = "selftest")]
 pub fn stress_test(millis: u64) -> bool {
     use alloc::vec::Vec;
 
@@ -533,7 +535,7 @@ pub fn stress_test(millis: u64) -> bool {
         operations += 1;
         if let Some(stats) = stats() {
             if stats.corruption != 0 {
-                crate::kprintln!(
+                crate::kqtest!(
                     "QTEST: heap corruption at op={} index={} live={} slabs={} large={}",
                     operations,
                     index,
@@ -553,8 +555,7 @@ pub fn stress_test(millis: u64) -> bool {
     }
 
     let stats = stats().unwrap_or_default();
-    crate::kprintln!(
-        "QTEST: heap stress ok ops={} failures={} slabs={} large_pages={} free_blocks={} live={} peak={} corruption={}",
+    crate::kqtest!("QTEST: heap stress ok ops={} failures={} slabs={} large_pages={} free_blocks={} live={} peak={} corruption={}",
         operations,
         failures,
         stats.slab_pages,

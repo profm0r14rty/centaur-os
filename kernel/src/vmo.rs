@@ -24,6 +24,9 @@ use crate::mm::frame;
 pub const MAX_VMO_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Where a VMO's bytes live.
+// The byte variant is only built by process self-tests today; keep the dead-code
+// lint quiet in product builds without pretending it is reachable there.
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 enum Backing {
     /// A kernel-owned byte vector (an ELF image).
     Bytes(Vec<u8>),
@@ -46,6 +49,7 @@ unsafe impl Sync for Vmo {}
 
 impl Vmo {
     /// Create a VMO from an existing byte buffer (used for executable images).
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))] // built by process self-tests
     pub fn new(data: Vec<u8>) -> Self {
         Self {
             backing: Backing::Bytes(data),

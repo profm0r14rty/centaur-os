@@ -38,76 +38,86 @@ centaur-virtio = { path = "../crates/centaur-virtio" }
 limine = "0.6.5"
 
 [features]
+# Product builds enable nothing: no self-tests, markers, checkpoints, or
+# debug-exit writes are compiled in.
+default = []
+# All kernel self-tests, stress runs, and `QTEST:` markers. The test image and
+# every `qtest-*` case enable this.
+selftest = []
+# QEMU harness mode: `isa-debug-exit` writes and test-only fault helpers.
+qtest = ["selftest"]
+# Allocation-free COM1 boot checkpoints for bring-up debugging.
+checkpoints = ["qtest"]
+# Backwards-compatible spelling used by older scripts.
+qtest-checkpoints = ["checkpoints"]
 # Verify that IA32_PAT is programmed with only architectural memory types
 # (regression for the KVM #GP at the PAT write; expected exit 65).
-qtest-pat = []
+qtest-pat = ["qtest"]
 # Deliberately panic during boot so `cargo xtask qtest` can exercise the panic
 # path (expected QEMU exit code 35).
-qtest-panic = []
+qtest-panic = ["qtest"]
 # Deliberately corrupt the stack so the #DF/IST path runs (expected exit 37).
-qtest-double-fault = []
+qtest-double-fault = ["qtest"]
 # Write to a read-only kernel page and expect a #PF with error code 3
 # (expected exit 39).
-qtest-ro-page = []
+qtest-ro-page = ["qtest"]
 # Overflow a guarded kernel stack and expect the guard-page diagnostic
 # (expected exit 41).
-qtest-stack-overflow = []
+qtest-stack-overflow = ["qtest"]
 # Compile the debug lock-order checker.
 lockdep = []
 # Deliberately violate the lock order and expect the checker to catch it
 # (expected exit 43).
-qtest-lockdep = ["lockdep"]
+qtest-lockdep = ["lockdep", "qtest"]
 # Inject keys through the QEMU monitor and wait for decoded events (exit 45).
-qtest-input = []
+qtest-input = ["qtest"]
 # Exercise virtio-blk with 1000 random sectors (exit 47).
-qtest-virtio-blk = []
+qtest-virtio-blk = ["qtest"]
 # Exercise the NVMe controller with interrupt-driven I/O (exit 49).
-qtest-nvme = []
+qtest-nvme = ["qtest"]
 # Exercise the AHCI/SATA driver with 1000 random sectors (exit 67).
-qtest-ahci = []
+qtest-ahci = ["qtest"]
 # Same AHCI run with MSI disabled, forcing the completion-poll fallback.
 qtest-ahci-poll = ["qtest-ahci"]
 # Exercise xHCI enumeration and USB HID keyboard/mouse input (exit 69).
-qtest-usb-input = []
+qtest-usb-input = ["qtest"]
 # Exercise one level of USB hub below an xHCI root port (exit 71).
-qtest-usb-hub = []
+qtest-usb-hub = ["qtest"]
 # Power off through ACPI and expect QEMU to exit cleanly (exit 0).
-qtest-shutdown = []
+qtest-shutdown = ["qtest"]
 # Exercise the SMP scheduler, IPIs, and TLB shootdown on 4 CPUs.
-qtest-smp-sched = []
+qtest-smp-sched = ["qtest"]
 # Run the full SMP stress suite (thread storm, locks, rings, TLB, allocator).
-qtest-stress = []
+qtest-stress = ["qtest"]
 # Repeat the stress suite for five minutes (xtask soak).
 qtest-soak = ["qtest-stress"]
 # Boot the virtio-net driver and resolve the gateway MAC with ARP (exit 51).
-qtest-net-arp = []
+qtest-net-arp = ["qtest"]
 # Acquire a DHCP lease, ping the gateway, and resolve a name (exit 53).
-qtest-net-stack = []
+qtest-net-stack = ["qtest"]
 # Run the 10 MiB in-kernel TCP loopback with checksums (exit 55).
-qtest-net-tcp = []
+qtest-net-tcp = ["qtest"]
 # Report the Limine KASLR base and exit immediately (exit 57). The base is
 # only printed by debug builds and by this explicit test build.
-qtest-kaslr = []
+qtest-kaslr = ["qtest"]
 # Run the MG 12.1 SMEP/SMAP/NX/RO/user-fault negative tests (exit 59).
-qtest-negative = []
+qtest-negative = ["qtest"]
 # Enable tracing, record a marker, and panic so the flight recorder writes the
 # reserved crash record (expected exit 35).
-qtest-crash = []
+qtest-crash = ["qtest"]
 # Run the privileged microbenchmarks and exit (expected exit 61).
-qtest-bench = []
-# Emit allocation-free COM1 boot checkpoints for KVM/TCG bring-up debugging.
-qtest-checkpoints = []
+qtest-bench = ["qtest"]
 # Enable Hoofprint for the whole boot, print the top event counts, and exit
 # (expected exit 63).
-qtest-bootprofile = []
+qtest-bootprofile = ["qtest"]
 # R4.1/R4.2 userland FPU/SMP tests: retire only the faulting thread in the
 # multithreaded unmap-while-hammering probe.
-qtest-r4 = []
+qtest-r4 = ["qtest"]
 # Force the splash on, hold the final frame for a host screenshot, hand off, and
 # exit (expected QEMU exit 73).
-qtest-splash = []
+qtest-splash = ["qtest"]
 # Force the splash on and panic while it owns the framebuffer (expected exit 35).
-qtest-splash-panic = []
+qtest-splash-panic = ["qtest"]
 
 [lints]
 workspace = true

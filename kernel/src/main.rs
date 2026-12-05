@@ -69,6 +69,7 @@ mod opwait;
 mod panic;
 mod pci;
 mod percpu;
+#[cfg(feature = "selftest")]
 mod phase4;
 mod pipe;
 mod power;
@@ -232,7 +233,7 @@ fn kmain() -> ! {
         let base = EXECUTABLE_ADDRESS
             .response()
             .map_or(0, |response| response.virtual_base);
-        crate::kprintln!("QTEST: kaslr base={:#x}", base);
+        crate::kqtest!("QTEST: kaslr base={:#x}", base);
         cpu::isa_debug_exit(cpu::QTEST_KASLR);
         cpu::halt_loop();
     }
@@ -271,11 +272,13 @@ fn kmain() -> ! {
     match MEMORY_MAP.response() {
         Some(response) => match mm::frame::init(response, hhdm) {
             Ok(stats) => {
-                crate::kprintln!(
+                let _ = stats;
+                crate::kqtest!(
                     "QTEST: memory ok usable_frames={} usable_mib={}",
                     stats.usable_frames,
                     mm::frame::frames_to_mib(stats.usable_frames),
                 );
+                #[cfg(feature = "selftest")]
                 if !mm::frame::self_test() {
                     warn!(target: "mm", "frame allocator self-test failed");
                 }
@@ -291,7 +294,7 @@ fn kmain() -> ! {
     // before the framebuffer alias is replaced.
     let _ = features::init();
     bootstep!(1, "cpu-features");
-    #[cfg(feature = "qtest-checkpoints")]
+    #[cfg(feature = "checkpoints")]
     {
         let (physical, virtual_base) = EXECUTABLE_ADDRESS.response().map_or((0, 0), |response| {
             (response.physical_base, response.virtual_base)
@@ -307,7 +310,7 @@ fn kmain() -> ! {
     let Some(mapping) = build_page_tables(hhdm) else {
         panic!("cannot build the kernel page tables");
     };
-    crate::kprintln!(
+    crate::kqtest!(
         "QTEST: page tables built root={:#x} stack={:#x}",
         mapping.root.get(),
         mapping.stack_top
@@ -326,10 +329,10 @@ extern "C" fn kmain_after_switch() -> ! {
     {
         let value = crate::mm::paging::pat_value();
         if value == crate::mm::paging::PAT_EXPECTED {
-            crate::kprintln!("QTEST: pat ok value={:#x}", value);
+            crate::kqtest!("QTEST: pat ok value={:#x}", value);
             cpu::isa_debug_exit(cpu::QTEST_PAT);
         } else {
-            crate::kprintln!("QTEST: pat mismatch value={:#x}", value);
+            crate::kqtest!("QTEST: pat mismatch value={:#x}", value);
             cpu::isa_debug_exit(cpu::QTEST_PANIC);
         }
         cpu::halt_loop();
@@ -345,11 +348,13 @@ extern "C" fn kmain_after_switch() -> ! {
     rebuild_framebuffer();
     splash::rebase(crate::mm::paging::framebuffer_base() as usize);
 
+    #[cfg(feature = "selftest")]
     if !crate::mm::paging::self_test() {
         warn!(target: "paging", "page-table API self-test failed");
     }
+    #[cfg(feature = "selftest")]
     if mmio::self_test() {
-        crate::kprintln!("QTEST: ioremap ok");
+        crate::kqtest!("QTEST: ioremap ok");
     } else {
         warn!(target: "mmio", "guarded MMIO mapping self-test failed");
     }
@@ -400,20 +405,23 @@ extern "C" fn kmain_after_switch() -> ! {
     bootstep!(20, "stackprot-reseed-before");
     stackprot::reseed();
     bootstep!(21, "stackprot-reseed-after");
+    #[cfg(feature = "selftest")]
     if stackprot::self_test() {
-        crate::kprintln!("QTEST: stack canary ok");
+        crate::kqtest!("QTEST: stack canary ok");
     } else {
         warn!(target: "stackprot", "stack canary was not seeded");
     }
     bootstep!(22, "rand-selftest-before");
+    #[cfg(feature = "selftest")]
     if rand::self_test() {
-        crate::kprintln!("QTEST: rng ok");
+        crate::kqtest!("QTEST: rng ok");
     } else {
         warn!(target: "rng", "CSPRNG self-test failed");
     }
     bootstep!(23, "rand-selftest-after");
 
     bootstep!(24, "trap-selftest-before");
+    #[cfg(feature = "selftest")]
     if !trap::self_test() {
         panic!("trap self-test failed");
     }
@@ -423,6 +431,9 @@ extern "C" fn kmain_after_switch() -> ! {
         bootstep!(18, "sti-before");
         cpu::enable_interrupts();
         bootstep!(19, "sti-after");
+    }
+    #[cfg(feature = "selftest")]
+    if timer_ready {
         let result = timer::self_test();
         info!(
             target: "time",
@@ -434,8 +445,8 @@ extern "C" fn kmain_after_switch() -> ! {
             result.monotonic,
         );
         if result.passed() {
-            crate::kprintln!("QTEST: ticks ok delta={}", result.tick_delta);
-            crate::kprintln!(
+            crate::kqtest!("QTEST: ticks ok delta={}", result.tick_delta);
+            crate::kqtest!(
                 "QTEST: monotonic ok start={} end={}",
                 result.start_ns,
                 result.end_ns
@@ -446,6 +457,7 @@ extern "C" fn kmain_after_switch() -> ! {
     }
     splash::step(2, splash::MILESTONES);
 
+    #[cfg(feature = "selftest")]
     if !crate::mm::stack::self_test() {
         warn!(target: "stack", "guarded stack self-test failed");
     }
@@ -455,6 +467,7 @@ extern "C" fn kmain_after_switch() -> ! {
     if !mm::heap::init() {
         panic!("kernel heap initialisation failed");
     }
+    #[cfg(feature = "selftest")]
     if !mm::heap::self_test() {
         warn!(target: "heap", "heap smoke test failed");
     }
@@ -465,7 +478,7 @@ extern "C" fn kmain_after_switch() -> ! {
     if !sched::init() {
         panic!("scheduler initialisation failed");
     }
-    crate::kprintln!("QTEST: scheduler ready threads={}", sched::thread_count());
+    crate::kqtest!("QTEST: scheduler ready threads={}", sched::thread_count());
 
     // Release the application processors now that the heap, scheduler, and
     // per-CPU infrastructure exist. APs run from the bootloader stack until
@@ -528,15 +541,21 @@ extern "C" fn kmain_after_switch() -> ! {
         let sleep_types = acpi.as_ref().and_then(|acpi| acpi.s5);
         power::init(fadt, sleep_types);
         if let Some(acpi) = &acpi {
-            if pci::init(acpi) && !pci::self_test() {
-                warn!(target: "pci", "PCI self-test failed");
+            if pci::init(acpi) {
+                #[cfg(feature = "selftest")]
+                if !pci::self_test() {
+                    warn!(target: "pci", "PCI self-test failed");
+                }
             }
         }
         if !rtc::init(fadt) {
             warn!(target: "rtc", "no stable wall clock at boot");
         }
-        if input::init() && !input::self_test() {
-            warn!(target: "input", "input self-test failed");
+        if input::init() {
+            #[cfg(feature = "selftest")]
+            if !input::self_test() {
+                warn!(target: "input", "input self-test failed");
+            }
         }
         pci::register_driver(virtio_blk::driver());
         pci::register_driver(nvme::driver());
@@ -547,6 +566,7 @@ extern "C" fn kmain_after_switch() -> ! {
         info!(target: "driver", "{} PCI driver(s) attached", attached);
         net::bring_up();
         let _ = block::init();
+        #[cfg(feature = "selftest")]
         let _ = hwinfo::self_test();
         splash::step(3, splash::MILESTONES);
 
@@ -571,7 +591,7 @@ extern "C" fn kmain_after_switch() -> ! {
                 if let Some(device) = block::by_name("nvme") {
                     disk_root = fs::init_from_cfs(device);
                     if disk_root {
-                        crate::kprintln!("QTEST: root fell back to nvme");
+                        crate::kqtest!("QTEST: root fell back to nvme");
                     }
                 }
             }
@@ -579,7 +599,7 @@ extern "C" fn kmain_after_switch() -> ! {
         if disk_root {
             if let Some(snapshot) = cmdline_value(cmdline, "snapshot") {
                 if fs::rollback_snapshot(snapshot) {
-                    crate::kprintln!("QTEST: cfs rollback {snapshot}");
+                    crate::kqtest!("QTEST: cfs rollback {snapshot}");
                 } else {
                     warn!(target: "cfs", "snapshot '{}' rollback failed", snapshot);
                 }
@@ -589,69 +609,71 @@ extern "C" fn kmain_after_switch() -> ! {
             warn!(target: "boot", "could not mount the initramfs");
         }
         splash::step(4, splash::MILESTONES);
-        // The full 10 000-iteration allocator stress is a test workload, not a
-        // boot requirement. Keep a smoke run on ordinary boots and reserve the
-        // exhaustive run for the stress/soak gates; this removes the single
-        // largest measured boot cost without weakening test coverage.
-        let heap_stress_iterations = if cfg!(any(feature = "qtest-stress", feature = "qtest-soak"))
-        {
-            10_000
-        } else {
-            1_000
-        };
-        if !mm::heap::stress_test(heap_stress_iterations) {
-            warn!(target: "heap", "heap stress test failed");
-        }
-        if !user_memory_self_test() {
-            warn!(target: "vm", "user memory self-test failed");
-        }
-        if !phase4::run() {
-            warn!(target: "sched", "Phase 4 self-tests failed");
-        }
-        if !process::self_test() {
-            warn!(target: "process", "process self-test failed");
-        }
-        if !process::lifecycle_self_test() {
-            warn!(target: "process", "lifecycle self-test failed");
-        }
-        if !cap::self_test() {
-            warn!(target: "cap", "capability self-test failed");
-        }
-        if !syscall::self_test() {
-            warn!(target: "syscall", "syscall self-test failed");
-        }
-        if !channel::self_test() {
-            warn!(target: "channel", "channel self-test failed");
-        }
-        if !signal::self_test() {
-            warn!(target: "signal", "signal self-test failed");
-        }
-        if !futex::self_test() {
-            warn!(target: "futex", "futex self-test failed");
-        }
+        // Ring workers are part of the product runtime; the allocator and
+        // scheduler stress suites are test-only.
         if !ring::init() {
             warn!(target: "ring", "ring worker threads not started");
         }
-        if !ring::self_test() {
-            warn!(target: "ring", "ring self-test failed");
-        }
-        if !wait_many::self_test() {
-            warn!(target: "wait", "wait_many self-test failed");
+        #[cfg(feature = "selftest")]
+        {
+            // The full 10 000-iteration allocator stress is a test workload.
+            let heap_stress_iterations =
+                if cfg!(any(feature = "qtest-stress", feature = "qtest-soak")) {
+                    10_000
+                } else {
+                    1_000
+                };
+            if !mm::heap::stress_test(heap_stress_iterations) {
+                warn!(target: "heap", "heap stress test failed");
+            }
+            if !user_memory_self_test() {
+                warn!(target: "vm", "user memory self-test failed");
+            }
+            if !phase4::run() {
+                warn!(target: "sched", "Phase 4 self-tests failed");
+            }
+            if !process::self_test() {
+                warn!(target: "process", "process self-test failed");
+            }
+            if !process::lifecycle_self_test() {
+                warn!(target: "process", "lifecycle self-test failed");
+            }
+            if !cap::self_test() {
+                warn!(target: "cap", "capability self-test failed");
+            }
+            if !syscall::self_test() {
+                warn!(target: "syscall", "syscall self-test failed");
+            }
+            if !channel::self_test() {
+                warn!(target: "channel", "channel self-test failed");
+            }
+            if !signal::self_test() {
+                warn!(target: "signal", "signal self-test failed");
+            }
+            if !futex::self_test() {
+                warn!(target: "futex", "futex self-test failed");
+            }
+            if !ring::self_test() {
+                warn!(target: "ring", "ring self-test failed");
+            }
+            if !wait_many::self_test() {
+                warn!(target: "wait", "wait_many self-test failed");
+            }
         }
         #[cfg(feature = "qtest-soak")]
         {
             if stress::soak(300) {
-                crate::kprintln!("QTEST: boot ok");
+                crate::kqtest!("QTEST: boot ok");
                 cpu::isa_debug_exit(cpu::QTEST_BOOT_OK);
             }
-            crate::kprintln!("QTEST: soak FAILED");
+            crate::kqtest!("QTEST: soak FAILED");
             cpu::halt_loop();
         }
         #[cfg(all(feature = "qtest-stress", not(feature = "qtest-soak")))]
         {
             let passed = stress::run();
             if passed {
-                crate::kprintln!("QTEST: boot ok");
+                crate::kqtest!("QTEST: boot ok");
                 cpu::isa_debug_exit(cpu::QTEST_BOOT_OK);
             }
             cpu::halt_loop();
@@ -662,7 +684,7 @@ extern "C" fn kmain_after_switch() -> ! {
             if online < 2 {
                 // Cross-CPU work cannot be exercised with one CPU; say so
                 // explicitly so the matrix can treat the case as vacuous.
-                crate::kprintln!("QTEST: smp sched skipped cpus={online}");
+                crate::kqtest!("QTEST: smp sched skipped cpus={online}");
             } else {
                 match smp::sched_self_test() {
                     Some(result)
@@ -670,7 +692,7 @@ extern "C" fn kmain_after_switch() -> ! {
                             && result.shared == u64::from(online) * 512
                             && result.calls >= 2 =>
                     {
-                        crate::kprintln!(
+                        crate::kqtest!(
                             "QTEST: smp sched ok workers={} shared={} calls={}",
                             result.workers,
                             result.shared,
@@ -685,12 +707,12 @@ extern "C" fn kmain_after_switch() -> ! {
 
     #[cfg(feature = "qtest-lockdep")]
     {
-        crate::kprintln!("QTEST: lockdep probing");
+        crate::kqtest!("QTEST: lockdep probing");
         if lockdep::self_test() {
-            crate::kprintln!("QTEST: lockdep inversion caught");
+            crate::kqtest!("QTEST: lockdep inversion caught");
             cpu::isa_debug_exit(cpu::QTEST_LOCKDEP);
         } else {
-            crate::kprintln!("QTEST: lockdep inversion NOT caught");
+            crate::kqtest!("QTEST: lockdep inversion NOT caught");
             cpu::isa_debug_exit(cpu::QTEST_PANIC);
         }
         cpu::halt_loop();
@@ -699,12 +721,12 @@ extern "C" fn kmain_after_switch() -> ! {
     #[cfg(feature = "qtest-input")]
     {
         use centaur_input::KeyCode;
-        crate::kprintln!("QTEST: input ready");
+        crate::kqtest!("QTEST: input ready");
         if input::wait_for_presses(
             &[KeyCode::A, KeyCode::B, KeyCode::C, KeyCode::ArrowLeft],
             10_000,
         ) {
-            crate::kprintln!("QTEST: input ok keys=4 irqs={}", input::irq_count());
+            crate::kqtest!("QTEST: input ok keys=4 irqs={}", input::irq_count());
             cpu::isa_debug_exit(cpu::QTEST_INPUT);
             cpu::halt_loop();
         }
@@ -719,7 +741,7 @@ extern "C" fn kmain_after_switch() -> ! {
             15_000,
         ) && xhci::mouse_moved() > 0
         {
-            crate::kprintln!(
+            crate::kqtest!(
                 "QTEST: usb input ok keys={} mouse={}",
                 xhci::keyboard_events(),
                 xhci::mouse_events()
@@ -734,7 +756,7 @@ extern "C" fn kmain_after_switch() -> ! {
     {
         use centaur_input::KeyCode;
         if input::wait_for_presses(&[KeyCode::A, KeyCode::B], 15_000) {
-            crate::kprintln!("QTEST: usb hub ok keys={}", xhci::keyboard_events());
+            crate::kqtest!("QTEST: usb hub ok keys={}", xhci::keyboard_events());
             cpu::isa_debug_exit(cpu::QTEST_USB_HUB);
             cpu::halt_loop();
         }
@@ -788,7 +810,7 @@ extern "C" fn kmain_after_switch() -> ! {
                 net::run_tcp_qtest();
             }
             None => {
-                crate::kprintln!("QTEST: net gate FAILED no ACPI");
+                crate::kqtest!("QTEST: net gate FAILED no ACPI");
                 cpu::halt_loop();
             }
         }
@@ -799,7 +821,7 @@ extern "C" fn kmain_after_switch() -> ! {
         if fs::cfs_mounted() && !fs::flush() {
             warn!(target: "cfs", "flush before shutdown failed");
         }
-        crate::kprintln!("QTEST: shutdown ok");
+        crate::kqtest!("QTEST: shutdown ok");
         power::shutdown();
     }
 
@@ -808,7 +830,7 @@ extern "C" fn kmain_after_switch() -> ! {
         if negative::run() {
             cpu::isa_debug_exit(cpu::QTEST_NEGATIVE);
         } else {
-            crate::kprintln!("QTEST: negative tests did not all fault");
+            crate::kqtest!("QTEST: negative tests did not all fault");
             cpu::isa_debug_exit(cpu::QTEST_PANIC);
         }
         cpu::halt_loop();
@@ -842,16 +864,16 @@ extern "C" fn kmain_after_switch() -> ! {
     #[cfg(feature = "qtest-splash")]
     {
         if !splash::active() {
-            crate::kprintln!("QTEST: splash FAILED inactive");
+            crate::kqtest!("QTEST: splash FAILED inactive");
             cpu::isa_debug_exit(cpu::QTEST_PANIC);
             cpu::halt_loop();
         }
         splash::step(splash::MILESTONES, splash::MILESTONES);
-        crate::kprintln!("QTEST: splash hold");
+        crate::kqtest!("QTEST: splash hold");
         splash::hold_ms(5_000);
         splash::handoff();
         splash::hold_ms(1_500);
-        crate::kprintln!("QTEST: splash ok");
+        crate::kqtest!("QTEST: splash ok");
         cpu::isa_debug_exit(cpu::QTEST_SPLASH);
         cpu::halt_loop();
     }
@@ -859,12 +881,12 @@ extern "C" fn kmain_after_switch() -> ! {
     #[cfg(feature = "qtest-splash-panic")]
     {
         if !splash::active() {
-            crate::kprintln!("QTEST: splash panic FAILED inactive");
+            crate::kqtest!("QTEST: splash panic FAILED inactive");
             cpu::isa_debug_exit(cpu::QTEST_PANIC);
             cpu::halt_loop();
         }
         splash::step(splash::MILESTONES, splash::MILESTONES);
-        crate::kprintln!("QTEST: splash panic active");
+        crate::kqtest!("QTEST: splash panic active");
         splash::hold_ms(500);
         panic!("qtest splash panic");
     }
@@ -877,7 +899,7 @@ extern "C" fn kmain_after_switch() -> ! {
     #[cfg(feature = "qtest-ro-page")]
     {
         if crate::mm::paging::probe_readonly_write() {
-            crate::kprintln!("QTEST: ro page fault not taken");
+            crate::kqtest!("QTEST: ro page fault not taken");
             cpu::isa_debug_exit(cpu::QTEST_RO_PAGE);
             cpu::halt_loop();
         }
@@ -886,14 +908,14 @@ extern "C" fn kmain_after_switch() -> ! {
     #[cfg(feature = "qtest-double-fault")]
     {
         info!(target: "qtest", "double-fault: corrupting the stack pointer");
-        crate::kprintln!("QTEST: double-fault triggering");
+        crate::kqtest!("QTEST: double-fault triggering");
         trap::raise_double_fault();
     }
 
     #[cfg(feature = "qtest-panic")]
     {
         info!(target: "qtest", "panic-expected: triggering");
-        crate::kprintln!("QTEST: panic-expected");
+        crate::kqtest!("QTEST: panic-expected");
         panic!("qtest panic-expected");
     }
 
@@ -902,7 +924,7 @@ extern "C" fn kmain_after_switch() -> ! {
         crate::hoofprint::enable();
         crate::hoofprint::record_now(centaur_trace::events::SYSCALL_ENTER, [0x5154, 0, 0]);
         let _ = fs::flush();
-        crate::kprintln!("QTEST: crash panic");
+        crate::kqtest!("QTEST: crash panic");
         panic!("qtest crash panic");
     }
 
@@ -936,6 +958,7 @@ extern "C" fn kmain_after_switch() -> ! {
         if process::process_count() == 0 {
             process::reset_next_pid();
         }
+        #[cfg(feature = "selftest")]
         crate::kprintln!("BENCH: boot_to_init_ns={}", time::now_ns());
         splash::step(5, splash::MILESTONES);
         init_started = spawn_init_from_root();
@@ -954,8 +977,11 @@ extern "C" fn kmain_after_switch() -> ! {
         if fs::cfs_mounted() && !fs::flush() {
             warn!(target: "cfs", "flush before exit failed");
         }
-        crate::kprintln!("QTEST: boot ok");
-        cpu::isa_debug_exit(cpu::QTEST_BOOT_OK);
+        #[cfg(feature = "qtest")]
+        {
+            crate::kqtest!("QTEST: boot ok");
+            cpu::isa_debug_exit(cpu::QTEST_BOOT_OK);
+        }
     }
 
     cpu::halt_loop();
@@ -1082,6 +1108,7 @@ fn attach_framebuffer_at(base: usize) -> Option<FbConsole> {
 
 /// Exercise user address spaces, demand-zero faults, and the exception-table
 /// usercopy path.
+#[cfg(feature = "selftest")]
 fn user_memory_self_test() -> bool {
     use centaur_mm::paging::Permissions;
     use centaur_mm::VirtAddr;
@@ -1156,9 +1183,9 @@ fn user_memory_self_test() -> bool {
     mm::address_space::uninstall();
     passed &= !mm::address_space::is_installed();
     if passed {
-        crate::kprintln!("QTEST: address space ok");
-        crate::kprintln!("QTEST: demand-zero ok");
-        crate::kprintln!("QTEST: usercopy EFAULT");
+        crate::kqtest!("QTEST: address space ok");
+        crate::kqtest!("QTEST: demand-zero ok");
+        crate::kqtest!("QTEST: usercopy EFAULT");
     }
     passed
 }
@@ -1202,6 +1229,7 @@ fn mount_initramfs() -> bool {
         warn!(target: "boot", "could not mount the initramfs");
         return false;
     }
+    #[cfg(feature = "selftest")]
     if !fs::self_test() {
         warn!(target: "boot", "initramfs self-test failed");
         return false;

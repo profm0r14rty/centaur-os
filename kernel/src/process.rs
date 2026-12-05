@@ -18,7 +18,9 @@ use centaur_abi::{CapTransfer, Error, SpawnInfo};
 use centaur_cap::{Handle, HandleTable, Rights};
 use centaur_elf::{Elf, Segment};
 use centaur_lock::IrqSpinLock;
-use centaur_log::{info, warn};
+use centaur_log::info;
+#[cfg(feature = "selftest")]
+use centaur_log::warn;
 use centaur_mm::paging::Permissions;
 use centaur_mm::{PhysAddr, VirtAddr, PAGE_SIZE, USER_SPACE_END};
 use centaur_sched::{Class, CpuSet};
@@ -1383,6 +1385,7 @@ fn random_stack_top() -> u64 {
 }
 
 /// Read a `u64` back out of a user address space (for the self-test).
+#[cfg(feature = "selftest")]
 fn read_user_u64(space: &AddressSpace, address: u64) -> Option<u64> {
     let page_address = VirtAddr::try_new(address & !(PAGE_SIZE - 1))?;
     let within_page = (address - page_address.get()) as usize;
@@ -1396,6 +1399,7 @@ fn read_user_u64(space: &AddressSpace, address: u64) -> Option<u64> {
 
 /// Build a minimal, valid ELF64 image with one read/execute segment at
 /// `0x400000`, for the kernel-side loader self-test.
+#[cfg(feature = "selftest")]
 fn minimal_test_elf() -> [u8; 128] {
     let mut bytes = [0u8; 128];
     bytes[0..4].copy_from_slice(&centaur_elf::ELF_MAGIC);
@@ -1421,6 +1425,7 @@ fn minimal_test_elf() -> [u8; 128] {
 }
 
 /// Run the loader/process self-tests. Returns `true` when every check passes.
+#[cfg(feature = "selftest")]
 pub fn self_test() -> bool {
     let mut passed = true;
 
@@ -1448,7 +1453,7 @@ pub fn self_test() -> bool {
     }
 
     if passed {
-        crate::kprintln!("QTEST: process ok");
+        crate::kqtest!("QTEST: process ok");
     } else {
         warn!(target: "process", "process self-test failed");
     }
@@ -1457,6 +1462,7 @@ pub fn self_test() -> bool {
 
 /// Run the process-lifecycle self-tests: capabilities are the only authority,
 /// `kill` requires the `KILL` right, and `wait` returns the exit status.
+#[cfg(feature = "selftest")]
 pub fn lifecycle_self_test() -> bool {
     use crate::kobject::KernelObject;
     use crate::vmo::Vmo;
@@ -1540,7 +1546,7 @@ pub fn lifecycle_self_test() -> bool {
     passed &= find_process(child_pid).is_null();
 
     if passed {
-        crate::kprintln!("QTEST: lifecycle ok");
+        crate::kqtest!("QTEST: lifecycle ok");
     } else {
         warn!(target: "process", "lifecycle self-test failed");
     }

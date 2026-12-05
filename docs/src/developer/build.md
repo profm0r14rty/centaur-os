@@ -25,13 +25,22 @@ tool. It defaults to `/usr/share/limine`.
 ```sh
 cargo xtask build              # debug kernel ELF
 cargo xtask build --release    # release kernel ELF
-cargo xtask iso                # kernel + userland + hybrid ISO (release)
-cargo xtask iso --features qtest-panic
-cargo xtask run                # build ISO and boot under QEMU (UEFI)
+cargo xtask iso                # PRODUCT image (no test features by default)
+cargo xtask iso --test         # development/test image (self-tests + markers)
+cargo xtask iso --features qtest-panic   # --features implies --test
+cargo xtask run                # build the product ISO and boot under QEMU
 cargo xtask run --bios --headless --no-kvm
-cargo xtask check              # the local gate
-cargo xtask qtest              # the full boot/test matrix
+cargo xtask check              # the local gate, including product-check
+cargo xtask product-check      # prove the product binaries contain no tests
+cargo xtask qtest              # the full boot/test matrix (always test images)
 ```
+
+`iso` builds the product image by default. It enables no kernel or userland
+test feature and ships only the product utility set. `iso --test` builds the
+legacy development image used by the qtests, with `selftest`, `checkpoints`,
+`/etc/interactive`, `/etc/poweroff`, and the test utilities. `qtest` always
+builds a test image, even when `--iso` is not supplied. `release` and `run`
+build product images.
 
 The kernel is built with the `x86_64-centaur-kernel` target and linked by
 `kernel/linker.ld` as a static PIE at `0xffffffff80000000`. Userland is built
@@ -43,7 +52,9 @@ for `x86_64-centaur-user` and embedded in the CentaurFS/initramfs image.
 2. clippy on the host workspace and on the kernel target with `-D warnings`
 3. host unit, property, and loom tests
 4. a release kernel build
-5. the `unsafe` inventory audit
+5. `product-check`: isolated debug and release product builds, a byte/symbol
+   scan for test markers, and a `cargo tree -e features` check
+6. the `unsafe` inventory audit
 
 The gate intentionally does not run QEMU; `cargo xtask qtest` does that. See
 [Testing and the gates](./testing.md).

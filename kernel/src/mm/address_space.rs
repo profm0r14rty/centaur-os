@@ -117,6 +117,7 @@ impl AddressSpace {
     }
 
     /// Run `f` with the VMA tree while the address-space lock is held.
+    #[cfg(feature = "selftest")]
     pub fn with_vmas<R>(&self, f: impl FnOnce(&VmaTree) -> R) -> R {
         f(&self.inner.lock().vmas)
     }
@@ -337,6 +338,7 @@ impl AddressSpace {
     }
 
     /// Change permissions of an existing range.
+    #[cfg(feature = "selftest")]
     pub fn protect(
         &self,
         start: VirtAddr,
@@ -478,6 +480,7 @@ impl AddressSpace {
     }
 
     /// Consume the space after tearing it down.
+    #[cfg(feature = "selftest")]
     pub fn destroy(mut self) {
         self.teardown();
     }
@@ -500,6 +503,7 @@ fn check_mapped_limit(current: u64, additional: u64) -> Result<(), VmError> {
 static CURRENT: IrqSpinLock<Option<AddressSpace>> = IrqSpinLock::new(None);
 
 /// Install `space` and switch to it (kernel self-test only).
+#[cfg(feature = "selftest")]
 pub fn install(space: AddressSpace) -> bool {
     if CURRENT.lock().is_some() {
         warn!(target: "vm", "an address space is already installed");
@@ -512,6 +516,7 @@ pub fn install(space: AddressSpace) -> bool {
 }
 
 /// Restore the kernel `CR3` and destroy the installed space.
+#[cfg(feature = "selftest")]
 pub fn uninstall() -> bool {
     cpu::write_cr3(paging::root().get());
     let space = CURRENT.lock().take();
@@ -525,6 +530,7 @@ pub fn uninstall() -> bool {
 }
 
 /// Run `f` with the installed space (kernel self-test only).
+#[cfg(feature = "selftest")]
 pub fn with_current<R>(f: impl FnOnce(&AddressSpace) -> R) -> Option<R> {
     CURRENT.lock().as_ref().map(f)
 }
@@ -539,6 +545,7 @@ pub fn handle_page_fault(address: u64, write: bool) -> bool {
 }
 
 /// Whether a synthetic address space is currently installed.
+#[cfg(feature = "selftest")]
 pub fn is_installed() -> bool {
     CURRENT.lock().is_some()
 }

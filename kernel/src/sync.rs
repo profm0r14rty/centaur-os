@@ -11,8 +11,10 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
+#[cfg(feature = "selftest")]
+use centaur_lock::SemaphoreState;
 use centaur_lock::{
-    Acquire, IrqSpinLock, MutexState, Once as OnceAction, OnceState, SemaphoreState, WaitQueueState,
+    Acquire, IrqSpinLock, MutexState, Once as OnceAction, OnceState, WaitQueueState,
 };
 
 use crate::cpu;
@@ -116,6 +118,7 @@ impl<T> Mutex<T> {
     }
 
     /// Try to acquire the lock without blocking.
+    #[cfg(feature = "selftest")]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         let id = thread::current_id();
         let mut state = self.state.lock();
@@ -177,10 +180,12 @@ impl<T> Drop for MutexGuard<'_, T> {
 }
 
 /// A counting semaphore that blocks instead of spinning.
+#[cfg(feature = "selftest")]
 pub struct Semaphore {
     state: IrqSpinLock<SemaphoreState>,
 }
 
+#[cfg(feature = "selftest")]
 impl Semaphore {
     /// Create a semaphore with `count` permits.
     pub const fn new(count: usize) -> Self {
@@ -356,10 +361,12 @@ impl Default for WaitQueue {
 }
 
 /// A condition variable used with [`Mutex`].
+#[cfg(feature = "selftest")]
 pub struct Condvar {
     queue: WaitQueue,
 }
 
+#[cfg(feature = "selftest")]
 impl Condvar {
     /// Create an empty condition variable.
     pub const fn new() -> Self {
@@ -396,6 +403,7 @@ impl Condvar {
     }
 }
 
+#[cfg(feature = "selftest")]
 impl Default for Condvar {
     fn default() -> Self {
         Self::new()
@@ -454,6 +462,7 @@ impl Once {
     }
 
     /// Whether the initialiser has completed.
+    #[cfg(feature = "selftest")]
     pub fn is_completed(&self) -> bool {
         self.state.lock().is_done()
     }

@@ -388,7 +388,7 @@ pub fn run() -> bool {
     let tlb = tlb_correctness(&cpus);
     let passed = storm && mutex && alloc && channel && tlb;
     if passed {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: stress ok cpus={} storm={} mutex={} alloc={} channel={} tlb={}",
             cpus.len(),
             STORM_THREADS,
@@ -398,7 +398,7 @@ pub fn run() -> bool {
             tlb,
         );
     } else {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: stress FAILED storm={} mutex={} alloc={} channel={} tlb={}",
             storm,
             mutex,
@@ -421,6 +421,6 @@ pub fn soak(seconds: u64) -> bool {
         rounds += 1;
         cpu::hlt();
     }
-    crate::kprintln!("QTEST: soak ok seconds={} rounds={}", seconds, rounds);
+    crate::kqtest!("QTEST: soak ok seconds={} rounds={}", seconds, rounds);
     true
 }

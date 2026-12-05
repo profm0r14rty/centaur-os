@@ -611,7 +611,7 @@ fn init_device(index: usize) -> bool {
         controller.mice
     );
     if controller.keyboards != 0 || controller.mice != 0 {
-        crate::kprintln!(
+        crate::kqtest!(
             "QTEST: usb ready devices={} keyboards={} mice={}",
             controller.devices.len(),
             controller.keyboards,

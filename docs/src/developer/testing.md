@@ -25,8 +25,19 @@ cargo audit
 
 ## Boot tests (`qtest`)
 
-`cargo xtask qtest` builds the real ISO, boots it headless under QEMU with
-`isa-debug-exit`, and checks both serial markers and the QEMU exit code.
+`cargo xtask qtest` builds the real test ISO, boots it headless under QEMU with
+`isa-debug-exit`, and checks both serial markers and the QEMU exit code. Product
+images contain none of those markers or hooks; they are selected only by
+`cargo xtask iso --test`, `run --test-image`, and the qtest harness.
+
+## Product/test boundary
+
+`cargo xtask check` includes `product-check`. It builds the kernel and product
+userland in isolated `target/product-check` directories (debug and release),
+rejects every artifact containing `QTEST:`, qtest/self-test symbols,
+`isa_debug_exit`, `BOOTSTEP`, or `BENCH:`, and fails if `cargo tree -e features`
+shows `selftest`, any `qtest-*`, `checkpoints`, or `lockdep`. The ADR is
+[ADR-0046](../../adr/0046-product-test-image-split.md).
 
 ### Splash screenshots
 
