@@ -94,6 +94,44 @@ struct Splash {
     draw_cycles: u64,
     last_fade: u8,
     finished: bool,
+    /// Test mode: always repaint the complete scene at full opacity and never
+    /// fade, so a screenshot does not depend on boot timing.
+    #[cfg(feature = "splash-hold")]
+    hold: bool,
+    /// Whether the test marker for the frozen frame has been printed.
+    #[cfg(feature = "splash-hold")]
+    hold_reported: bool,
+}
+
+impl Splash {
+    /// Whether this is the test-only frozen-frame mode.
+    #[cfg(feature = "splash-hold")]
+    fn hold(&self) -> bool {
+        self.hold
+    }
+
+    /// Whether this is the test-only frozen-frame mode.
+    #[cfg(not(feature = "splash-hold"))]
+    fn hold(&self) -> bool {
+        false
+    }
+
+    /// Publish the hold marker exactly once, after the frozen frame is ready.
+    #[cfg(feature = "splash-hold")]
+    fn take_hold_marker(&mut self) -> bool {
+        if self.hold && !self.hold_reported {
+            self.hold_reported = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Publish the hold marker exactly once, after the frozen frame is ready.
+    #[cfg(not(feature = "splash-hold"))]
+    fn take_hold_marker(&mut self) -> bool {
+        false
+    }
 }
 
 static SPLASH: IrqSpinLock<Option<Splash>> = IrqSpinLock::new(None);
@@ -120,8 +158,15 @@ pub fn active() -> bool {
 /// Returns `true` when the first frame was drawn. Any validation failure is
 /// silent here; the caller's framebuffer warning is the authoritative message.
 pub fn init() -> bool {
-    let enable = match crate::bootopts::splash_mode() {
+    let mode = crate::bootopts::splash_mode();
+    #[cfg(feature = "splash-hold")]
+    let hold = mode == SplashMode::Hold;
+    #[cfg(not(feature = "splash-hold"))]
+    let hold = false;
+    let enable = match mode {
         SplashMode::On => true,
+        #[cfg(feature = "splash-hold")]
+        SplashMode::Hold => true,
         SplashMode::Off | SplashMode::Verbose => false,
         SplashMode::Auto => !cfg!(feature = "checkpoints"),
     };
@@ -193,7 +238,12 @@ pub fn init() -> bool {
     };
     let start = cpu::rdtsc();
     let draw_start = cpu::rdtsc();
-    if scene::render(&mut surface, mask, scale, 0, MILESTONES, 0).is_err() {
+    // Hold mode starts at the defined final step and full opacity. The screen
+    // is therefore already a valid golden frame before any milestone runs; the
+    // explicit `step` in the qtest build only re-renders the same frame.
+    let progress = if hold { MILESTONES } else { 0 };
+    let fade = if hold { 255 } else { 0 };
+    if scene::render(&mut surface, mask, scale, progress, MILESTONES, fade).is_err() {
         return false;
     }
     let draw_cycles = cpu::rdtsc().wrapping_sub(draw_start);
@@ -202,12 +252,16 @@ pub fn init() -> bool {
         mask,
         scale,
         layout,
-        progress: 0,
+        progress,
         total: MILESTONES,
         start_tsc: start,
         draw_cycles,
-        last_fade: 0,
+        last_fade: fade,
         finished: false,
+        #[cfg(feature = "splash-hold")]
+        hold,
+        #[cfg(feature = "splash-hold")]
+        hold_reported: false,
     };
     *SPLASH.lock() = Some(splash);
     ACTIVE.store(true, Ordering::Release);
@@ -237,7 +291,12 @@ pub fn rebase(base: usize) {
         splash.surface.base = base;
         // Rebuilding the text console clears the screen on the new mapping.
         // Repaint the first frame so the splash is not lost at the switch.
-        let fade = fade_alpha(splash.start_tsc, cpu::rdtsc());
+        // Hold mode always repaints the frozen frame at full opacity.
+        let fade = if splash.hold() {
+            255
+        } else {
+            fade_alpha(splash.start_tsc, cpu::rdtsc())
+        };
         let draw_start = cpu::rdtsc();
         if scene::render(
             &mut splash.surface,
@@ -266,38 +325,69 @@ pub fn step(done: u32, total: u32) {
         return;
     }
     let done = done.min(total);
+    let total = total.max(1);
     let mut report = None;
     let mut guard = SPLASH.lock();
     let Some(splash) = guard.as_mut() else {
         return;
     };
+    // The test hold is the final milestone. Earlier boot milestones must not
+    // move the frozen frame (or publish the hold marker) before the qtest
+    // explicitly asks for the final step.
+    if splash.hold() && done < total {
+        return;
+    }
     splash.progress = done;
-    splash.total = total.max(1);
+    splash.total = total;
     let now = cpu::rdtsc();
-    let fade = fade_alpha(splash.start_tsc, now);
+    let fade = if splash.hold() {
+        255
+    } else {
+        fade_alpha(splash.start_tsc, now)
+    };
     let draw_start = cpu::rdtsc();
-    // The background is already clean from the previous frame. Blending a
-    // higher opacity over the previous mark is visually a fade-in and avoids
-    // restoring the whole mark rectangle at every milestone.
-    if fade != splash.last_fade {
-        centaur_gfx::blend_mask_scaled(
+    if splash.hold() {
+        // Repaint the complete scene, not an overlay over the previous frame.
+        // A frozen test image must be independent of how many milestones have
+        // run or how long boot took.
+        if scene::render(
             &mut splash.surface,
             splash.mask,
-            splash.layout.mark.x,
-            splash.layout.mark.y,
             splash.scale,
-            scene::MARK_TOP,
-            scene::MARK_BOTTOM,
+            splash.progress,
+            splash.total,
             fade,
+        )
+        .is_ok()
+        {
+            splash.last_fade = fade;
+        }
+    } else {
+        // The animation path deliberately blends over the previous frame: it
+        // touches only the mark and the progress line. That is cheap but can
+        // accumulate brightness when the CR3-switch repaint lands early in the
+        // fade. `splash=hold` exists so the golden test does not depend on
+        // that timing; changing the production animation is outside this MG.
+        if fade != splash.last_fade {
+            centaur_gfx::blend_mask_scaled(
+                &mut splash.surface,
+                splash.mask,
+                splash.layout.mark.x,
+                splash.layout.mark.y,
+                splash.scale,
+                scene::MARK_TOP,
+                scene::MARK_BOTTOM,
+                fade,
+            );
+            splash.last_fade = fade;
+        }
+        scene::render_progress(
+            &mut splash.surface,
+            splash.layout,
+            splash.progress,
+            splash.total,
         );
-        splash.last_fade = fade;
     }
-    scene::render_progress(
-        &mut splash.surface,
-        splash.layout,
-        splash.progress,
-        splash.total,
-    );
     let cycles = cpu::rdtsc().wrapping_sub(draw_start);
     splash.draw_cycles = splash.draw_cycles.saturating_add(cycles);
     DRAW_CYCLES.store(splash.draw_cycles, Ordering::Relaxed);
@@ -305,7 +395,13 @@ pub fn step(done: u32, total: u32) {
         splash.finished = true;
         report = Some((splash.draw_cycles, splash.total));
     }
+    let hold_marker = splash.take_hold_marker();
     drop(guard);
+    if hold_marker {
+        // Printed only after the frozen frame has been fully repainted, so a
+        // harness that screenshots on this marker never catches a fade.
+        crate::kqtest!("QTEST: splash hold");
+    }
     if let Some((cycles, total)) = report {
         hoofprint::record_now(events::SPLASH_END, [now as u32, cycles as u32, total]);
         let hz = timer::tsc_hz();

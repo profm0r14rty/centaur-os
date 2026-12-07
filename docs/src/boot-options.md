@@ -20,6 +20,7 @@ typo cannot stop the boot.
 | `mitigations=off\|auto\|on` | parsed and reserved; no CPU mitigations are implemented yet |
 | `fb-log` | 2x glyphs and white-on-black for a readable phone photograph |
 | `splash=on\|off\|verbose` | boot splash policy; auto is on with a framebuffer and off in qtest |
+| `splash=hold` | test-image only: freeze the splash at the final step and full opacity |
 
 ## Sinks and photo mode
 
@@ -43,6 +44,13 @@ behaves like `off`; it is useful when a photograph or a serial console is the
 only way to see a failure. The default is `auto`: on when Limine reports a
 usable framebuffer, off in `checkpoints` builds so test markers are never
 delayed by the splash.
+
+`splash=hold` is accepted only by the splash qtest kernel. It paints the final
+progress step at full opacity, ignores earlier milestone animations, and prints
+`QTEST: splash hold` after the frozen frame is complete. The screenshot harness
+waits for that marker before it takes a dump, so a fast or slow boot cannot
+change the fade stage being compared against the golden image. Product kernels
+reject the option as unknown.
 
 The framebuffer must be 32 bits per pixel, at least 640x480, and report
 non-overlapping RGB masks. A missing, malformed, or too-small framebuffer is

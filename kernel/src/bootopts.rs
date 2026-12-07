@@ -19,6 +19,7 @@
 //! | `mitigations=off\|auto\|on` | parsed and reserved; no mitigations yet |
 //! | `fb-log` | 2x glyphs and white-on-black for a readable phone photo |
 //! | `splash=on\|off\|verbose` | boot splash policy (auto: on with a framebuffer, off in qtest) |
+//! | `splash=hold` | test-image only: freeze the splash at the final step and full opacity |
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -45,7 +46,7 @@ static NOX2APIC: AtomicBool = AtomicBool::new(false);
 static FB_LOG: AtomicBool = AtomicBool::new(false);
 /// Reserved mitigation policy: 0 auto, 1 off, 2 on.
 static MITIGATIONS: AtomicU8 = AtomicU8::new(0);
-/// Boot splash policy: 0 auto, 1 on, 2 off, 3 verbose (text console).
+/// Boot splash policy: 0 auto, 1 on, 2 off, 3 verbose (text console), 4 hold.
 static SPLASH: AtomicU8 = AtomicU8::new(0);
 
 /// How the boot splash should behave.
@@ -60,6 +61,11 @@ pub enum SplashMode {
     /// Same as [`SplashMode::Off`], but records that the user asked for
     /// verbose text rather than disabling the splash explicitly.
     Verbose,
+    /// Test-image only: draw the splash at the final progress step and full
+    /// opacity, then keep it there until handoff. This removes boot-time
+    /// dependent fading from screenshot comparisons.
+    #[cfg(feature = "splash-hold")]
+    Hold,
 }
 
 /// Parse and apply the command line.
@@ -114,6 +120,8 @@ pub fn init(cmdline: &str) {
                     "on" => 1,
                     "off" => 2,
                     "verbose" => 3,
+                    #[cfg(feature = "splash-hold")]
+                    "hold" => 4,
                     _ => {
                         crate::kqtest!("QTEST: option splash-unknown={value}");
                         0
@@ -234,6 +242,8 @@ pub fn splash_mode() -> SplashMode {
         1 => SplashMode::On,
         2 => SplashMode::Off,
         3 => SplashMode::Verbose,
+        #[cfg(feature = "splash-hold")]
+        4 => SplashMode::Hold,
         _ => SplashMode::Auto,
     }
 }

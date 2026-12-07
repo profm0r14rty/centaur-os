@@ -869,7 +869,6 @@ extern "C" fn kmain_after_switch() -> ! {
             cpu::halt_loop();
         }
         splash::step(splash::MILESTONES, splash::MILESTONES);
-        crate::kqtest!("QTEST: splash hold");
         splash::hold_ms(5_000);
         splash::handoff();
         splash::hold_ms(1_500);

@@ -59,15 +59,22 @@ See [ADR-0048](../../adr/0048-product-qtests.md).
 
 The `splash` and `splash-panic` cases open a QEMU monitor socket, force a
 1024x768 VGA mode, wait for a kernel marker, issue `screendump`, and decode the
-resulting binary PPM. `splash` checks that the mark has bright pixels, that its
-bounding-box centre is within 2 px of the screen centre, that the top and
-bottom background colours match the configured gradient, and that the full
-screen is within tolerance of `splash-1024x768.ppm`. It then triggers handoff
-and checks that the next dump has no bright splash pixels in the mark area.
-`splash-panic` checks that the panic dump has no mark and a predominantly red
-backdrop. `splash-shell` exercises the real `INFO_SPLASH_DONE` call from the
-interactive shell, while `splash-off` and `splash-verbose` verify the text
-console policies.
+resulting binary PPM. `splash` builds the kernel with `qtest-splash`, boots with
+the test-only `splash=hold` option, and waits for `QTEST: splash hold`; hold
+mode paints the final milestone at full opacity, so the dump cannot land at a
+different fade stage on a faster or slower run. The case checks that the mark
+has bright pixels, that its bounding-box centre is within 2 px of the screen
+centre, that the top and bottom background colours match the configured
+gradient, and that the full screen is within tolerance of
+`splash-1024x768.ppm`. It then triggers handoff and checks that the next dump
+has no bright splash pixels in the mark area. On a golden mismatch the harness
+saves `actual.ppm`, `golden.ppm`, an amplified `diff.png`, and `stats.json`
+(bounding boxes, delta histogram, affected rows) in
+`target/qtest-failures/splash-<timestamp>/` and prints the bounding box.
+`splash-panic` keeps `splash=on` and checks that the panic dump has no mark and
+a predominantly red backdrop. `splash-shell` exercises the real
+`INFO_SPLASH_DONE` call from the interactive shell, while `splash-off` and
+`splash-verbose` verify the text console policies.
 
 ### Hermetic network tests
 

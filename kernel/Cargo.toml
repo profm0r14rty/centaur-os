@@ -114,9 +114,11 @@ qtest-bootprofile = ["qtest"]
 # R4.1/R4.2 userland FPU/SMP tests: retire only the faulting thread in the
 # multithreaded unmap-while-hammering probe.
 qtest-r4 = ["qtest"]
+# Compile the test-only `splash=hold` policy and its frozen-frame marker.
+splash-hold = []
 # Force the splash on, hold the final frame for a host screenshot, hand off, and
 # exit (expected QEMU exit 73).
-qtest-splash = ["qtest"]
+qtest-splash = ["qtest", "splash-hold"]
 # Force the splash on and panic while it owns the framebuffer (expected exit 35).
 qtest-splash-panic = ["qtest"]
 

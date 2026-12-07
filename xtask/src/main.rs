@@ -3826,8 +3826,261 @@ fn save_failure_artifacts(case: &str, iteration: usize, detail: &str) -> Result<
         "case: {case}\niteration: {iteration}\naccelerator: {accelerator}\ncpu: {cpu}\nsmp: {smp}\nfiles copied: {copied}\n\n{detail}\n"
     );
     fs::write(dir.join("failure.txt"), summary).map_err(|e| format!("write failure.txt: {e}"))?;
+    if case == "splash" {
+        // A splash failure is only useful with the actual frame, the golden it
+        // was compared against, and where they differ. Those three files plus
+        // a machine-readable summary make the diagnosis reproducible without
+        // re-running QEMU.
+        if let Err(error) = save_splash_diff_evidence(&dir) {
+            eprintln!("qtest: could not save splash diff evidence: {error}");
+        }
+    }
     eprintln!("qtest: failure evidence saved to {}", dir.display());
     Ok(())
+}
+
+/// Write the actual frame, golden frame, amplified diff, and diff statistics
+/// next to the serial log for a failed splash comparison.
+///
+/// The statistics intentionally separate "any different pixel" from "over
+/// tolerance" so a small deterministic shift (anti-aliasing/rounding) can be
+/// told apart from a fade or layout difference before touching either the
+/// golden or the tolerance.
+fn save_splash_diff_evidence(dir: &Path) -> Result<(), String> {
+    let actual_path = dir.join("qtest-splash-before.ppm");
+    let actual_bytes =
+        fs::read(&actual_path).map_err(|e| format!("read {}: {e}", actual_path.display()))?;
+    let golden_bytes = SPLASH_GOLDEN.to_vec();
+    fs::write(dir.join("actual.ppm"), &actual_bytes)
+        .map_err(|e| format!("write actual.ppm: {e}"))?;
+    fs::write(dir.join("golden.ppm"), &golden_bytes)
+        .map_err(|e| format!("write golden.ppm: {e}"))?;
+
+    let actual = parse_ppm(&actual_bytes)?;
+    let golden = parse_ppm(&golden_bytes)?;
+    if (actual.width, actual.height) != (golden.width, golden.height) {
+        return Err(format!(
+            "actual {}x{} does not match golden {}x{}",
+            actual.width, actual.height, golden.width, golden.height
+        ));
+    }
+
+    const TOLERANCE: u8 = 3;
+    const AMPLIFY: u8 = 16;
+    let mut histogram = [0usize; 256];
+    let mut rows: Vec<(u32, usize)> = Vec::new();
+    let mut any = Bbox::default();
+    let mut over = Bbox::default();
+    let mut pixels_over = 0usize;
+    let mut max_diff = 0u8;
+    let mut amplified = Vec::with_capacity(actual.pixels.len() * 3);
+    for y in 0..actual.height {
+        let mut row_over = 0usize;
+        for x in 0..actual.width {
+            let actual_pixel = actual.pixel(x, y);
+            let golden_pixel = golden.pixel(x, y);
+            let diff = (0..3)
+                .map(|channel| actual_pixel[channel].abs_diff(golden_pixel[channel]))
+                .max()
+                .unwrap_or(0);
+            histogram[usize::from(diff)] += 1;
+            max_diff = max_diff.max(diff);
+            if diff != 0 {
+                any.include(x, y);
+            }
+            if diff > TOLERANCE {
+                over.include(x, y);
+                pixels_over += 1;
+                row_over += 1;
+            }
+            let value = diff.saturating_mul(AMPLIFY);
+            amplified.extend_from_slice(&[value, value, value]);
+        }
+        if row_over != 0 {
+            rows.push((y, row_over));
+        }
+    }
+
+    write_png(
+        dir.join("diff.png"),
+        actual.width,
+        actual.height,
+        &amplified,
+    )?;
+
+    let mut json = String::new();
+    let _ = writeln!(json, "{{");
+    let _ = writeln!(json, "  \"width\": {},", actual.width);
+    let _ = writeln!(json, "  \"height\": {},", actual.height);
+    let _ = writeln!(json, "  \"tolerance\": {TOLERANCE},");
+    let _ = writeln!(json, "  \"max_diff\": {max_diff},");
+    let _ = writeln!(json, "  \"pixels_over_tolerance\": {pixels_over},");
+    let _ = writeln!(
+        json,
+        "  \"pixels_different\": {},",
+        histogram[1..].iter().sum::<usize>()
+    );
+    let _ = writeln!(json, "  \"bbox_different\": {},", any.json());
+    let _ = writeln!(json, "  \"bbox_over_tolerance\": {},", over.json());
+    let _ = write!(json, "  \"histogram\": [");
+    let mut first = true;
+    for (delta, count) in histogram.iter().enumerate() {
+        if *count == 0 {
+            continue;
+        }
+        if !first {
+            json.push(',');
+        }
+        first = false;
+        let _ = write!(json, "[{delta},{count}]");
+    }
+    let _ = writeln!(json, "],");
+    let _ = write!(json, "  \"affected_rows\": [");
+    for (index, (y, count)) in rows.iter().enumerate() {
+        if index != 0 {
+            json.push(',');
+        }
+        let _ = write!(json, "[{y},{count}]");
+    }
+    let _ = writeln!(json, "]");
+    let _ = writeln!(json, "}}");
+    fs::write(dir.join("stats.json"), json).map_err(|e| format!("write stats.json: {e}"))?;
+
+    println!(
+        "qtest: splash diff bbox={} over-bbox={} max={max_diff} over={pixels_over}",
+        any.describe(),
+        over.describe()
+    );
+    Ok(())
+}
+
+/// Inclusive pixel bounding box accumulated while scanning an image.
+#[derive(Clone, Copy, Default)]
+struct Bbox {
+    min_x: Option<u32>,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+}
+
+impl Bbox {
+    fn include(&mut self, x: u32, y: u32) {
+        match self.min_x {
+            None => {
+                self.min_x = Some(x);
+                self.min_y = y;
+                self.max_x = x;
+                self.max_y = y;
+            }
+            Some(min_x) => {
+                self.min_x = Some(min_x.min(x));
+                self.min_y = self.min_y.min(y);
+                self.max_x = self.max_x.max(x);
+                self.max_y = self.max_y.max(y);
+            }
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self.min_x {
+            Some(min_x) => format!("({min_x},{}),({},{})", self.min_y, self.max_x, self.max_y),
+            None => "none".to_string(),
+        }
+    }
+
+    fn json(&self) -> String {
+        match self.min_x {
+            Some(min_x) => format!(
+                "{{\"min_x\":{min_x},\"min_y\":{},\"max_x\":{},\"max_y\":{}}}",
+                self.min_y, self.max_x, self.max_y
+            ),
+            None => "null".to_string(),
+        }
+    }
+}
+
+/// Encode an RGB buffer as a PNG using stored (uncompressed) deflate blocks.
+///
+/// The diff is written by humans and tooling on the same machine, so a small
+/// dependency-free encoder is preferable to adding an image crate (and a
+/// transitive dependency tree) to `xtask`.
+fn write_png(path: PathBuf, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().map(|h| w * h * 3))
+        .ok_or("image is too large")?;
+    if rgb.len() != expected {
+        return Err(format!(
+            "PNG buffer has {} bytes, expected {expected}",
+            rgb.len()
+        ));
+    }
+    let row_bytes = usize::try_from(width).map_err(|_| "width does not fit")? * 3;
+    let mut raw = Vec::with_capacity(expected + usize::try_from(height).unwrap_or(0));
+    for row in rgb.chunks(row_bytes) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+
+    let mut zlib = vec![0x78, 0x01];
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let length = (raw.len() - offset).min(65_535);
+        let final_block = offset + length == raw.len();
+        zlib.push(u8::from(final_block));
+        let length_u16 = length as u16;
+        zlib.extend_from_slice(&length_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!length_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + length]);
+        offset += length;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &header);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    fs::write(&path, png).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(kind);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for chunk in data.chunks(5_552) {
+        for byte in chunk {
+            a = (a + u32::from(*byte)) % MOD;
+            b = (b + a) % MOD;
+        }
+    }
+    (b << 16) | a
 }
 
 /// Print the per-case pass table for a repeat run.
@@ -6886,7 +7139,11 @@ fn splash_screenshot_case(panic: bool) -> Result<(), String> {
     } else {
         &["qtest-splash"]
     };
-    set_cmdline(Some("splash=on"));
+    // The normal screenshot uses the test-only hold policy: it freezes the
+    // splash at the final milestone and full opacity, so the screendump cannot
+    // land part-way through the TSC-driven fade. The panic case needs the real
+    // fade path and is verified by its red backdrop, not the golden image.
+    set_cmdline(Some(if panic { "splash=on" } else { "splash=hold" }));
     let build = iso_test(features);
     set_cmdline(None);
     build?;

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - Phase R8
 
+### Splash golden regression (Phase S1)
+
+- Added the test-image-only `splash=hold` boot option. It paints the final
+  milestone at full opacity, ignores earlier milestone animations, and prints
+  `QTEST: splash hold`; the `splash` qtest screenshots only after that marker.
+  This removes the boot-timing dependence from the golden comparison.
+- Failed splash comparisons now save the actual frame, golden frame, an
+  amplified diff PNG, and a JSON summary with both bounding boxes, the delta
+  histogram, and affected rows instead of only the serial log.
+- Known issue, not fixed in this phase: the production fade still blends each
+  milestone over the previous partial mark, which can leave the final mark a
+  few levels brighter than a single render when the CR3-switch repaint lands
+  early. The hold test bypasses that animation; changing it needs its own
+  micro-goal because it changes boot-time framebuffer work.
+
 ### CI without KVM (Phase C1)
 
 - `xtask` discovers OVMF through QEMU firmware descriptors (Arch, Ubuntu 24.04,

@@ -137,7 +137,9 @@ PID 1 calls `INFO_SPLASH_DONE` when the interactive shell or login starts. The
 kernel fades out for about 150 ms, clears to the console background, and resets
 the console parser and cursor before the prompt is drawn. `splash=off`,
 `splash=verbose`, a qtest build without an explicit `splash=on`, or a missing
-framebuffer leaves the text console visible from the first frame.
+framebuffer leaves the text console visible from the first frame. The splash
+qtest kernel accepts the test-only `splash=hold`, which freezes the final step
+at full opacity before `QTEST: splash hold` is printed.
 
 A panic always wins: the panic handler calls `splash::abort` before printing,
 which drops the suppression, removes the mark, and paints a dark red backdrop

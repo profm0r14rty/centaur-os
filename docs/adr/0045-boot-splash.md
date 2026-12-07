@@ -34,7 +34,9 @@ Two constraints shape the design:
 3. **The scene is a layout plus an overlay.** `scene::render` paints the full
    background once. `scene::render_overlay` repaints only the mark and progress
    rectangles for the fade. Milestones after the fade reaches full opacity
-   repaint only the tiny progress rectangle.
+   repaint only the tiny progress rectangle. A test-image-only `splash=hold`
+   policy freezes the final step at full opacity and prints `QTEST: splash
+   hold`, so a screenshot never races the TSC-driven fade.
 4. **The console is suppressed, not disconnected.** While the splash is active
    the framebuffer text sink skips drawing. The logger still formats the record
    once, pushes it into a bounded kernel log ring, and writes it to serial.
@@ -48,8 +50,10 @@ Two constraints shape the design:
    `#PF`, `#DF`, early exception, `splash=off`, or `splash=verbose` never waits
    for the splash.
 7. **Default policy is build- and firmware-aware.** Auto mode is on when a
-   usable framebuffer exists, but off in `qtest-checkpoints` builds. The splash
-   screenshot cases pass `splash=on` and force a 1024x768 mode.
+   usable framebuffer exists, but off in `checkpoints` builds. The splash
+   screenshot cases force a 1024x768 mode; the normal `splash` case passes the
+   test-only `splash=hold`, while `splash-panic` keeps `splash=on` because its
+   assertion is the red panic backdrop, not the golden frame.
 
 ## Consequences
 
